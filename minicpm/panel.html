@@ -1,0 +1,461 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>MiniCPM-o 4.5 | 本地试用</title>
+<style>
+:root{color-scheme:light;--ink:#222822;--dim:#70776f;--line:#e2e5df;--leaf:#155c49;--mint:#e8f4ec;--red:#ac3932;font:14px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;color:var(--ink);background:#f7f8f5}
+*{box-sizing:border-box}
+body,h1,h2,p,figure{margin:0}
+header,.row,.actions,.brand,button,.pill,.time{display:flex;align-items:center;gap:9px}
+header{justify-content:space-between;padding:19px max(5vw,24px);border-bottom:1px solid var(--line);background:#fff}
+h1{font-size:19px;font-weight:660;letter-spacing:-.5px}
+h1 span{color:var(--dim);border-left:1px solid #d5d9d4;margin-left:14px;padding-left:14px;font-size:15px;font-weight:450;letter-spacing:0}
+.logo{background:var(--leaf);border-radius:10px;width:34px;height:34px;display:grid;place-items:center;margin-right:3px;color:white}
+svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;flex:none}
+.logo svg{width:23px;height:23px}
+main{max-width:1230px;margin:0 auto;padding:38px 38px 30px}
+button{font:inherit;font-weight:540;justify-content:center;white-space:nowrap;border:1px solid #dce0db;border-radius:10px;background:white;color:var(--ink);cursor:pointer;padding:11px 17px;transition:background .14s;touch-action:none;user-select:none;-webkit-user-select:none}
+button:hover{background:#f0f3ef}button:disabled{opacity:.47;cursor:default}
+button:focus-visible{outline:3px solid #88c5aa;outline-offset:2px}
+button.primary{color:#fff;background:var(--leaf);border-color:transparent}
+button.primary:hover{background:#104937}
+button.stop{color:var(--red);border-color:#f2d4ce;background:#fff1ef}
+button.primary.stop{background:var(--red);color:white}
+.muted,small,.pill{color:var(--dim);font-size:13px}
+.pill{gap:7px;font-size:12px}
+.pill:before,#progress:before{content:"";width:7px;height:7px;display:inline-block;border-radius:50%;background:#d3a04b;flex:none}
+.pill.ready:before{background:#2e966e}
+#progress:before{background:currentColor;margin-right:7px}
+.actions{gap:12px;flex-wrap:wrap;margin-bottom:20px}
+#sample{margin-right:auto}
+select{font:inherit;background:white;color:var(--ink);border:1px solid #dce0db;border-radius:10px;padding:10px;min-height:42px}
+#mic{min-width:151px;-webkit-touch-callout:none}
+.workspace{display:grid;grid-template-columns:1.16fr 1fr;background:#fff;border:1px solid var(--line);border-radius:17px;box-shadow:0 5px 17px #212c2505;overflow:hidden}
+section{padding:24px 26px;min-width:0;display:flex;flex-direction:column}
+section+section{border-left:1px solid var(--line)}
+h2{font-size:15px;font-weight:600}
+.row{justify-content:space-between;min-height:24px}
+figure{display:grid;place-items:center;position:relative;aspect-ratio:4/3;background:#f6f7f4;border-radius:10px;overflow:hidden;margin:16px 0 10px;isolation:isolate}
+figure:before{content:"";position:absolute;inset:0;background:radial-gradient(#d2d7d0 0.8px,transparent 1px) center / 15px 15px;opacity:.64;z-index:-1}
+figure img,video{position:absolute;width:100%;height:100%;object-fit:contain;background:#f0f1ed}
+.empty{text-align:center;max-width:265px;color:var(--dim);font-size:13px;padding:14px}
+.empty svg{width:49px;height:49px;stroke-width:1.05;color:#92a199;margin-bottom:9px}
+.empty strong{display:block;font-size:16px;color:#3e4a43;margin-bottom:6px;font-weight:570}
+#live{touch-action:none;user-select:none}
+#crop{position:absolute;pointer-events:none;box-shadow:0 0 0 1400px #0b1a1c80;border:2px solid #22c786}
+#whole{font-size:12px;padding:3px 8px;min-height:24px;border-radius:6px}
+#frames{display:flex;overflow:auto;gap:7px}
+#frames button{padding:2px;border-radius:6px}
+#frames button.active{border-color:var(--leaf);box-shadow:inset 0 0 0 1px var(--leaf)}
+#frames img{width:48px;height:34px;object-fit:cover;border-radius:4px}
+.audio{border-top:1px solid var(--line);padding-top:16px;margin-top:16px;display:flex;align-items:center;gap:15px;min-height:58px}
+audio{height:37px;flex:1;min-width:0}
+#meter{height:5px;background:#edf2ec;flex:1;border-radius:3px;overflow:hidden}
+#meter i{display:block;width:0;height:100%;background:#369870}
+.answerBody{flex:1;display:grid;place-items:center;min-height:255px;padding:22px 0}
+#answer{align-self:start;justify-self:stretch;white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.9;font-size:16px;max-height:60vh;overflow:auto}
+#description{background:#f4f6f2;margin-top:16px;border-radius:9px;padding:12px 14px;font-size:13px;color:#57625b}
+#progress{font-size:12px;color:var(--leaf);overflow-wrap:anywhere;max-width:68%;text-align:right}
+#progress.busy:before{animation:pulse 1s infinite alternate}
+@keyframes pulse{to{opacity:.22}}
+.time{border-top:1px solid var(--line);padding-top:18px;gap:25px;flex-wrap:wrap;color:var(--dim);font-size:13px;min-height:58px}
+.time b{font:500 14px ui-monospace,monospace;color:var(--ink);margin-left:7px}
+footer{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-top:17px;color:var(--dim);font-size:12px}
+#error{padding:12px 16px;margin-bottom:16px;background:#fff0ed;color:var(--red);border-radius:9px;overflow-wrap:anywhere}
+[hidden]{display:none!important}
+@media(max-width:820px){main{padding:24px 16px}section{padding:18px}.workspace{grid-template-columns:1fr}section+section{border:0;border-top:1px solid var(--line)}header{padding:15px;flex-wrap:wrap}.actions{gap:8px}button{padding:10px 12px}#mic{min-width:0}.answerBody{min-height:180px}h1{font-size:17px}h1 span{padding-left:10px;margin-left:10px}}
+</style></head>
+<body>
+<header>
+<div class="brand"><div class="logo"><svg viewBox="0 0 24 24"><path d="M3 10v4m4-8v12m5-15v18m5-14v10m4-7v4"/></svg></div><h1>MiniCPM-o 4.5<span>本地试用</span></h1></div>
+<span class="pill" id="status" role="status">正在连接本机服务</span>
+</header>
+<main>
+<div class="actions">
+<select id="variant" aria-label="试用示例">
+<option value="a">示例 A · 早上九点</option><option value="b">示例 B · 换画面</option><option value="c">示例 C · 换语音</option>
+</select>
+<button id="sample"><svg viewBox="0 0 24 24"><path d="m8 5 11 7-11 7Z"/></svg>运行示例</button>
+<button id="share"><svg viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v4m-4 0h8"/></svg><span>选择窗口</span></button>
+<button id="mic" class="primary"><svg viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3"/></svg><span>开始说话</span></button>
+</div>
+<p id="error" role="alert" hidden></p>
+<div class="workspace">
+<section>
+<div class="row"><h2>画面</h2><div class="row"><small id="source">未共享</small><button id="whole" hidden>恢复整窗</button></div></div>
+<figure>
+<div id="blank" class="empty">
+<svg viewBox="0 0 48 48"><rect x="5" y="8" width="38" height="29" rx="4"/><path d="M18 42h12m-6-5v5M15 24h3l3-9 5 15 3-9 2 3h3"/></svg>
+<strong>从一个示例开始</strong>用演示画面和合成语音试一下<br>无需打开麦克风或共享屏幕
+</div>
+<img id="image" alt="采样画面" hidden><video id="live" autoplay muted playsinline hidden></video><div id="crop" hidden></div>
+</figure>
+<div id="frames" hidden></div>
+<div class="audio"><h2>语音</h2><small id="audioHint">麦克风已关闭</small><div id="meter" hidden><i></i></div><audio id="play" controls hidden></audio></div>
+</section>
+<section>
+<div class="row"><h2>模型回答</h2><span id="progress" role="status">等待输入</span></div>
+<div id="description" hidden></div>
+<div class="answerBody">
+<div id="placeholder" class="empty"><svg viewBox="0 0 48 48"><path d="M11 8h26a5 5 0 0 1 5 5v19a5 5 0 0 1-5 5H21l-9 6v-6h-1a5 5 0 0 1-5-5V13a5 5 0 0 1 5-5Z"/><path d="M15 19h18m-18 7h11"/></svg><strong>回答会显示在这里</strong>也可以直接说话，画面可选</div>
+<div id="answer" aria-live="polite" hidden></div>
+</div>
+<div class="time"><span>等待首段<b id="first">—</b></span><span>回答完成<b id="total">—</b></span></div>
+</section>
+</div>
+<footer><span>本机推理 · 说话时分段处理，结束后计时并回答 · 不执行电脑操作</span><span>点按或按住说话 · 最长 12 秒 · 每秒采样 1 帧</span></footer>
+</main>
+<script>
+'use strict'
+const $ = id => document.getElementById(id)
+let ready=false, busy=false, choosing=false, display=null, rec=null, audioURL='', showingLive=false
+const stopTracks = stream => stream?.getTracks().forEach(t=>t.stop())
+function controls(){
+  $('sample').disabled=!ready||busy||!!rec||choosing
+  $('variant').disabled=$('sample').disabled
+  $('mic').disabled=!ready||busy||choosing
+  $('mic').classList.toggle('stop',!!rec)
+  $('mic').querySelector('span').textContent=rec?'结束并识别':'开始说话'
+  $('share').disabled=!display&&(!!rec||busy||choosing)
+  $('share').classList.toggle('stop',!!display)
+  $('share').querySelector('span').textContent=display?'停止共享':'选择窗口'
+}
+function progress(text){$('progress').textContent=text;$('progress').classList.toggle('busy',busy)}
+function error(text=''){$('error').hidden=!text;$('error').textContent=text}
+function failed(e){
+  error(e.name==='NotAllowedError'?'未获得授权或已取消，请检查浏览器和系统权限。':e.message||'操作未完成')
+  progress('未完成')
+}
+async function json(path){
+  const r=await fetch('./'+path,{cache:'no-store'})
+  if(!r.ok)throw Error('本机服务返回 '+r.status)
+  return r.json()
+}
+async function checkStatus(){
+  try{
+    const s=await json('status')
+    ready=!!s.ready
+    $('status').textContent=s.message||(ready?'本地模型已就绪':'模型加载中')
+  }catch{ready=false;$('status').textContent='等待本机服务连接'}
+  $('status').classList.toggle('ready',ready)
+  controls()
+  setTimeout(checkStatus,ready?10000:1500)
+}
+function showFrames(frames,label){
+  showingLive=false
+  $('live').hidden=true
+  $('image').hidden=!frames.length
+  $('blank').hidden=!!frames.length
+  $('source').textContent=label;drawCrop()
+  $('frames').replaceChildren()
+  $('frames').hidden=frames.length<2
+  function select(i){
+    $('image').src='data:image/jpeg;base64,'+frames[i]
+    Array.from($('frames').children).forEach((b,n)=>b.classList.toggle('active',n===i))
+  }
+  if(frames.length>1)frames.forEach((frame,i)=>{
+    const button=document.createElement('button'),img=new Image()
+    img.src='data:image/jpeg;base64,'+frame
+    img.alt='第 '+(i+1)+' 帧'
+    button.append(img);button.onclick=()=>select(i)
+    $('frames').append(button)
+  })
+  if(frames.length)select(frames.length-1)
+}
+let crop=null,anchor=null
+const video=$('live')
+function bounds(){
+  const box=video.getBoundingClientRect()
+  const scale=Math.min(box.width/video.videoWidth,box.height/video.videoHeight)
+  const width=scale*video.videoWidth,height=scale*video.videoHeight
+  const x=(box.width-width)/2,y=(box.height-height)/2
+  return {width,height,x,y,left:box.left+x,top:box.top+y}
+}
+function point(e){
+  const b=bounds()
+  const clamp=n=>Math.min(1,Math.max(0,n))
+  return {x:clamp((e.clientX-b.left)/b.width),y:clamp((e.clientY-b.top)/b.height)}
+}
+function drawCrop(){
+  const active=display&&showingLive
+  $('crop').hidden=!active||!crop
+  $('whole').hidden=!active||!crop||!!rec
+  video.style.cursor=active&&!rec?'crosshair':'default'
+  if(!active)return
+  $('source').textContent=rec?(crop?'正在采样选区':'正在采样窗口'):(crop?'只采样选区':'拖动框选小字，或使用整个窗口')
+  if(!crop)return
+  const b=bounds()
+  Object.assign($('crop').style,{left:(b.x+crop.x*b.width)+'px',top:(b.y+crop.y*b.height)+'px',
+    width:(crop.w*b.width)+'px',height:(crop.h*b.height)+'px'})
+}
+$('whole').onclick=()=>{if(!rec){crop=null;drawCrop()}}
+video.onpointerdown=e=>{
+  if(rec||!display||!video.videoWidth||!e.isPrimary||e.button!==0)return
+  e.preventDefault();anchor=point(e);video.setPointerCapture(e.pointerId)
+}
+video.onpointermove=e=>{
+  if(!anchor||rec||!e.isPrimary)return
+  const p=point(e)
+  const w=Math.abs(p.x-anchor.x),h=Math.abs(p.y-anchor.y)
+  if(w*video.videoWidth>=48&&h*video.videoHeight>=48){
+    crop={x:Math.min(p.x,anchor.x),y:Math.min(p.y,anchor.y),w,h}
+    drawCrop()
+  }
+}
+video.onpointerup=video.onpointercancel=()=>{anchor=null}
+video.onresize=drawCrop
+new ResizeObserver(drawCrop).observe(video)
+function preview(){
+  showFrames([],'正在共享 · 说话时采样')
+  showingLive=true
+  $('blank').hidden=true
+  $('live').hidden=false;drawCrop()
+}
+function stopShare(){
+  stopTracks(display)
+  display=null;crop=null;anchor=null;drawCrop()
+  $('live').srcObject=null
+  if(showingLive)showFrames([],'未共享')
+  controls()
+}
+$('share').onclick=async()=>{
+  if(display)return stopShare()
+  choosing=true;controls();error()
+  try{
+    if(!navigator.mediaDevices?.getDisplayMedia)throw Error('请使用支持窗口共享的浏览器，在本机打开页面。')
+    display=await navigator.mediaDevices.getDisplayMedia({video:true,audio:false})
+    const stream=display
+    stream.getVideoTracks()[0].onended=()=>{if(display===stream)stopShare()}
+    $('live').srcObject=stream
+    preview()
+    await $('live').play();drawCrop()
+  }catch(e){stopShare();failed(e)}
+  finally{choosing=false;controls()}
+}
+function frame(r){
+  const v=$('live')
+  if(!display||!v.videoWidth||v.readyState<2||r.frames.length>=12)return
+  const box=crop||{x:0,y:0,w:1,h:1}
+  const w=v.videoWidth*box.w,h=v.videoHeight*box.h
+  const scale=Math.min(1,640/w,480/h)
+  const c=document.createElement('canvas')
+  c.width=Math.max(1,Math.floor(w*scale));c.height=Math.max(1,Math.floor(h*scale))
+  c.getContext('2d').drawImage(v,box.x*v.videoWidth,box.y*v.videoHeight,w,h,0,0,c.width,c.height)
+  r.frames.push(c.toDataURL('image/jpeg',.85).split(',')[1])
+}
+function b64(bytes){
+  let s=''
+  for(let i=0;i<bytes.length;i+=8192)s+=String.fromCharCode(...bytes.subarray(i,i+8192))
+  return btoa(s)
+}
+async function encode(r,start,end){
+  const length=end-start
+  const offline=new OfflineAudioContext(1,Math.round(length*16000/r.rate),16000)
+  const input=offline.createBuffer(1,length,r.rate)
+  let pos=0
+  for(const block of r.blocks){
+    if(pos>=end)break
+    const left=Math.max(start,pos),right=Math.min(end,pos+block.length)
+    if(right>left)input.copyToChannel(block.subarray(left-pos,right-pos),0,left-start)
+    pos+=block.length
+  }
+  const src=offline.createBufferSource()
+  src.buffer=input;src.connect(offline.destination);src.start()
+  const float=(await offline.startRendering()).getChannelData(0)
+  const pcm=new DataView(new ArrayBuffer(float.length*2))
+  for(let i=0;i<float.length;i++)pcm.setInt16(i*2,Math.round(Math.max(-32768,Math.min(32767,float[i]*32768))),true)
+  return b64(new Uint8Array(pcm.buffer))
+}
+function playback(audio){
+  const raw=Uint8Array.from(atob(audio),c=>c.charCodeAt(0))
+  const h=new DataView(new ArrayBuffer(44))
+  function tag(i,s){for(const c of s)h.setUint8(i++,c.charCodeAt(0))}
+  tag(0,'RIFF');h.setUint32(4,36+raw.length,true);tag(8,'WAVEfmt ')
+  h.setUint32(16,16,true);h.setUint16(20,1,true);h.setUint16(22,1,true)
+  h.setUint32(24,16000,true);h.setUint32(28,32000,true);h.setUint16(32,2,true);h.setUint16(34,16,true)
+  tag(36,'data');h.setUint32(40,raw.length,true)
+  if(audioURL)URL.revokeObjectURL(audioURL)
+  audioURL=URL.createObjectURL(new Blob([h,raw],{type:'audio/wav'}))
+  $('play').src=audioURL;$('play').hidden=false;$('audioHint').hidden=true
+}
+function reset(){
+  error();$('play').pause();$('play').hidden=true;$('audioHint').hidden=false
+  $('audioHint').textContent='麦克风已关闭'
+  $('answer').textContent='';$('answer').hidden=true;$('placeholder').hidden=false
+  $('description').hidden=true
+  $('first').textContent=$('total').textContent='—'
+}
+function ms(n){return Number.isFinite(n)?(n<1000?Math.round(n)+' ms':(n/1000).toFixed(2)+' s'):'—'}
+function connect(visual){
+  const ws=new WebSocket('ws://'+location.host+'/listen')
+  const pending=[]
+  let done=false, endTime, firstTime, received=0
+  let resolve,reject
+  const result=new Promise((ok,no)=>{resolve=ok;reject=no})
+  const fail=message=>{
+    if(done)return
+    done=true;ws.close();reject(Error(message))
+  }
+  // A dropped connection can occur before the user releases the button.
+  result.catch(()=>{})
+  const send=x=>{
+    if(done)return
+    const line=JSON.stringify(x)
+    if(ws.readyState===WebSocket.OPEN)ws.send(line)
+    else pending.push(line)
+  }
+  ws.onopen=()=>{for(const line of pending)ws.send(line);pending.length=0}
+  ws.onerror=()=>fail('本机模型连接失败，请重新打开试用页。')
+  ws.onclose=()=>fail('模型连接中断，请再试一次。')
+  ws.onmessage=({data})=>{
+    if(done)return
+    const e=JSON.parse(data)
+    if(e.event==='loading')progress('正在唤醒模型')
+    if(e.event==='error')fail(e.message)
+    if(e.event==='encoded'){
+      received++
+      progress(endTime?'正在回答':'正在听 · 已处理 '+received+' 段')
+    }
+    if(e.event==='text'){
+      firstTime??=performance.now()
+      $('placeholder').hidden=true;$('answer').hidden=false
+      $('answer').textContent+=e.text
+      $('first').textContent=ms(firstTime-endTime)
+      progress('生成中')
+    }
+    if(e.event==='done'){
+      done=true;ws.close()
+      $('total').textContent=ms(performance.now()-endTime)
+      progress('完成')
+      resolve()
+    }
+  }
+  send({op:'start',visual})
+  return {
+    push:(audio,frame)=>send({op:'push',audio,frame}),
+    finish:time=>{endTime=time;send({op:'end'});return result},
+    abort:()=>fail('已取消'),
+    result
+  }
+}
+function idle(){busy=false;controls();$('progress').classList.remove('busy')}
+$('sample').onclick=async()=>{
+  stopShare();busy=true;controls();reset();progress('正在载入示例')
+  try{
+    const {audio,frames,description}=await json('sample?id='+$('variant').value)
+    playback(audio);showFrames(frames,'示例画面')
+    $('description').hidden=false;$('description').textContent=description
+    const started=performance.now()
+    const turn=connect(true)
+    turn.push(audio,frames[0]);progress('正在处理')
+    await turn.finish(started)
+  }catch(e){failed(e)}finally{idle()}
+}
+function release(r){
+  clearInterval(r.tick);clearTimeout(r.timer)
+  stopTracks(r.stream);r.node?.disconnect();r.source?.disconnect()
+  if(r.ctx.state!=='closed')r.ctx.close().catch(()=>{})
+  $('meter').hidden=true;$('audioHint').textContent='麦克风已关闭'
+}
+function cancel(r,e){
+  if(rec!==r)return
+  rec=null;release(r);stopShare();r.turn?.abort();idle();failed(e)
+}
+function dispatch(r,until){
+  const index=r.segments++,start=r.sent
+  const frame=r.frames[index]||''
+  r.sent=until
+  r.chain=r.chain.then(async()=>{
+    const pcm=await encode(r,start,until)
+    r.turn.push(pcm,frame)
+  })
+  r.chain.catch(e=>cancel(r,e))
+}
+async function finish(){
+  if(!rec)return
+  const endTime=performance.now()
+  const r=rec;rec=null;release(r);stopShare()
+  if(!r.turn){progress('已取消');return}
+  busy=true;controls();progress('正在理解')
+  try{
+    const n=Math.min(r.count,12*r.rate)
+    if(n<.15*r.rate)throw Error('录音太短，请再说一次。')
+    if(n-r.sent>=.1*r.rate)dispatch(r,n)
+    const frames=r.frames.slice(0,r.segments)
+    showFrames(frames,frames.length?frames.length+' 帧 · 窗口采样':'仅语音')
+    const audio=encode(r,0,n).then(playback)
+    await r.chain
+    await Promise.all([audio,r.turn.finish(endTime)])
+  }catch(e){r.turn.abort();failed(e)}finally{idle()}
+}
+async function begin(){
+  if(!ready||busy||choosing||rec)return
+  reset()
+  let r
+  try{
+    if(!navigator.mediaDevices?.getUserMedia)throw Error('浏览器无法访问麦克风。')
+    r=rec={ctx:new AudioContext(),blocks:[],frames:[],count:0,sent:0,segments:0,chain:Promise.resolve()}
+    anchor=null;controls();drawCrop();progress('等待麦克风授权')
+    const resume=r.ctx.resume();resume.catch(()=>{})
+    const input=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1},video:false})
+    if(rec!==r){stopTracks(input);return}
+    r.stream=input
+    await resume
+    if(rec!==r)return
+    r.source=r.ctx.createMediaStreamSource(input);r.rate=r.ctx.sampleRate
+    r.node=r.ctx.createScriptProcessor(1024,1,1)
+    r.node.onaudioprocess=e=>{
+      if(rec!==r||r.count>=12*r.rate)return
+      const block=e.inputBuffer.getChannelData(0).slice()
+      r.blocks.push(block);r.count+=block.length
+      if(r.count-r.sent>=r.rate){
+        dispatch(r,r.sent+r.rate)
+        if(r.segments<12)frame(r)
+      }
+      let peak=0
+      for(const f of block)peak=Math.max(peak,Math.abs(f))
+      $('meter').firstElementChild.style.width=Math.min(100,peak*220)+'%'
+    }
+    r.source.connect(r.node);r.node.connect(r.ctx.destination)
+    input.getAudioTracks()[0].onended=()=>{if(rec===r)finish()}
+    if(display)preview();else showFrames([],'仅语音')
+    frame(r)
+    if(display&&!r.frames.length)throw Error('窗口还没有画面，请再试一次。')
+    r.turn=connect(!!display)
+    r.turn.result.catch(e=>cancel(r,e))
+    $('meter').hidden=false;progress('正在听')
+    const start=performance.now()
+    r.tick=setInterval(()=>{$('audioHint').textContent=((performance.now()-start)/1000).toFixed(1)+' / 12 s'},100)
+    r.timer=setTimeout(finish,12000)
+  }catch(e){
+    if(r&&rec!==r)return
+    if(r)cancel(r,e);else failed(e)
+  }
+}
+const mic=$('mic')
+let press
+mic.onpointerdown=e=>{
+  if(e.button!==0||!e.isPrimary)return
+  mic.setPointerCapture(e.pointerId)
+  if(rec){press=null;finish();return}
+  press=performance.now();begin()
+}
+mic.onpointerup=e=>{
+  if(e.isPrimary&&press!=null&&performance.now()-press>460)finish()
+  press=null
+}
+mic.onpointercancel=()=>{press=null;finish()}
+mic.onclick=e=>{if(e.detail===0)(rec?finish():begin())}
+window.addEventListener('pagehide',()=>{
+  if(rec){rec.turn?.abort();release(rec);rec=null}
+  stopShare()
+  if(audioURL)URL.revokeObjectURL(audioURL)
+})
+controls()
+checkStatus().then(()=>{
+  if(ready&&location.search==='?demo=1')$('sample').click()
+})
+</script></body></html>

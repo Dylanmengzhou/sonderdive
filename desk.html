@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="zh">
+  <meta charset="utf-8" />
+  <title>Terra · 独立实验窗口</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      font: 14px system-ui;
+      color: #17211e;
+      background: #fafafa;
+      overflow: hidden;
+    }
+    iframe {
+      display: block;
+      border: 0;
+      background: white;
+    }
+    footer {
+      padding: 14px 24px;
+      border-top: 1px solid #ddd;
+    }
+    form,
+    aside {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    input,
+    button {
+      font: inherit;
+      border: 1px solid #d6d8d7;
+      border-radius: 9px;
+      padding: 10px 16px;
+      background: white;
+    }
+    input {
+      min-width: 0;
+      flex: 1;
+    }
+    button {
+      cursor: pointer;
+    }
+    button[type='submit'] {
+      background: #18181b;
+      color: white;
+    }
+    aside {
+      margin-bottom: 10px;
+      font-size: 13px;
+    }
+    span {
+      flex: 1;
+      color: #585d60;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    small {
+      color: #71717a;
+    }
+    button:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+  </style>
+  <iframe sandbox="allow-scripts" width="960" height="540" title="操作区"></iframe>
+  <footer>
+    <aside>
+      <b>Terra</b><span id="status" role="status">仅分享上方画面。运行中可提交新目标。</span
+      ><small>Esc 停止 · 最多 8 轮</small>
+    </aside>
+    <form>
+      <input
+        autocomplete="off"
+        aria-label="目标"
+        maxlength="600"
+        required
+        placeholder="输入目标，回车执行或替换当前目标"
+      /><button type="submit">执行 ↵</button><button type="button" disabled>停止</button>
+    </form>
+  </footer>
+  <script>
+    const input = document.querySelector('input')
+    const stopButton = document.querySelector('button[type=button]')
+    window.show = (message, busy) => {
+      document.getElementById('status').textContent = message
+      stopButton.disabled = !busy
+    }
+    document.querySelector('form').onsubmit = (e) => {
+      e.preventDefault()
+      if (input.value.trim()) window.command(input.value.trim())
+    }
+    stopButton.onclick = () => window.cancelRun()
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') window.cancelRun()
+    })
+    input.onpointerdown = () => {
+      if (!stopButton.disabled) window.cancelRun()
+    }
+  </script>
+</html>

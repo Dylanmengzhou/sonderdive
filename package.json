@@ -1,0 +1,24 @@
+{
+  "name": "terra-runtime",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node mac/live.js",
+    "test": "node --test",
+    "smoke": "node main.js --smoke",
+    "demo": "node main.js",
+    "build:mac": "bash mac/build.sh",
+    "test:stream": "swiftc mac/ChatFixture.swift -o mac/bin/chat-test && node mac/verify-stream.js",
+    "test:voice": "swiftc mac/Fixture.swift -o mac/bin/fixture && node mac/verify.js",
+    "test:review": "swiftc mac/ChatFixture.swift -o mac/bin/chat-test && node mac/verify-review.js",
+    "test:chat": "swiftc mac/ChatFixture.swift -o mac/bin/chat-test && node mac/verify-chat.js",
+    "logs": "node mac/logs.js"
+  },
+  "dependencies": {
+    "playwright": "1.64.1",
+    "ws": "^8.23.2"
+  }
+}

@@ -1,0 +1,69 @@
+<html lang="zh">
+  <style>
+    body {
+      margin: 60px auto;
+      background: #19252c;
+      color: white;
+      font: 18px system-ui;
+      width: 720px;
+    }
+    h1 {
+      font-size: 28px;
+      font-weight: 500;
+    }
+    p {
+      color: #a0b5bd;
+    }
+    section {
+      display: flex;
+      justify-content: space-between;
+      margin: 46px auto;
+    }
+    button {
+      font: inherit;
+      background: #33444e;
+      color: #eee;
+      border: 1px solid #647780;
+      border-radius: 14px;
+      padding: 35px 40px;
+      cursor: pointer;
+    }
+    b {
+      font-size: 26px;
+      display: block;
+      padding-bottom: 32px;
+    }
+    [aria-pressed='true'] {
+      color: #102821;
+      background: #87e5c5;
+    }
+  </style>
+  <h1>房间照明</h1>
+  <p>点击房间开关灯光</p>
+  <section></section>
+  <output></output>
+  <script>
+    const rooms = ['客厅', '卧室', '走廊', '书房']
+    const lights = new Set(['走廊'])
+    function update() {
+      for (const button of document.querySelectorAll('button')) {
+        const on = lights.has(button.value)
+        button.ariaPressed = String(on)
+        button.lastChild.textContent = on ? '开' : '关'
+      }
+      document.querySelector('output').textContent = '已开启 ' + lights.size + ' / ' + rooms.length
+    }
+    for (const room of rooms) {
+      const button = document.createElement('button')
+      button.value = room
+      button.innerHTML = '<b>' + room + '</b><span></span>'
+      button.onclick = () => {
+        if (lights.has(room)) lights.delete(room)
+        else lights.add(room)
+        update()
+      }
+      document.querySelector('section').append(button)
+    }
+    update()
+  </script>
+</html>
