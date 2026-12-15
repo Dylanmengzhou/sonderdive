@@ -45,14 +45,17 @@ const instructions = `Interpret a Mandarin voice-controlled drawing session. Onl
 Use draw to start or replace a picture, title must exactly match the requested item in the provided gallery if available. No changes are needed to reproduce an existing drawing. For a new subject use draw with a new title plus add strokes to construct the picture. Use edit for changes to the current drawing, including adding details. For other ops use empty title and changes. Target an exact part name, a stroke id, or * for the whole. Apply related edits to dependent parts as well. color is #RRGGBB, width and scale are relative factors, rotation clockwise in degrees, move offsets are relative in logical pixels. Recolor strokes without removing unrelated shading. No changes beyond what was spoken. Avoid scaling outside the paper.
 For original drawings, design a coherent elegant line illustration in a 1000 by 800 white page, centered with margins. Aim for 5 to 12 expressive strokes, start with the silhouette. Each stroke is one SVG path: unique short id, descriptive Chinese part, d starts with M followed by explicit absolute L Q C or Z for every command, no shorthand, no fills, width 2 to 12. For additions use the geometry supplied. If uncertain while listening, choose wait.`
 export function sketchRequest({ goal, sketch }) {
-  const { base, final, feedback } = sketch
+  const { base, final, feedback, original } = sketch
   return {
     model: 'gpt-6.1-terra',
     service_tier: 'fast',
     reasoning: { effort: 'none' },
     store: false,
     max_output_tokens: final ? 2400 : 1200,
-    instructions,
+    instructions: original
+      ? instructions +
+        '\nThis drawing workspace was selected by the desktop assistant. The workspace selection and opening are handled already. Complete the artwork requested in the transcript, including clauses after tool selection. If the only request was opening a tool, wait. No gallery is available. Construct original contour paths with purposeful details, smooth expressive curves, balanced proportions, and selective hatching or highlights. Use add for every new stroke. If the drawing has no existing content generate the whole requested subject.'
+      : instructions,
     input: [
       {
         role: 'user',
@@ -60,7 +63,7 @@ export function sketchRequest({ goal, sketch }) {
           {
             type: 'input_text',
             text: JSON.stringify({
-              library,
+              library: original ? [] : library,
               original: info(base),
               geometry: base.strokes.map(({ id, part, d }) => [id, part, d.slice(0, 90)]),
               transcript: goal,
@@ -95,11 +98,11 @@ function expand(changes) {
     return change
   })
 }
-export function desired(base, action, previous, next) {
+export function desired(base, action, previous, next, original = false) {
   if (!Array.isArray(action?.changes)) throw Error('画笔计划无效')
   switch (action.op) {
     case 'draw': {
-      const template = gallery.find((d) => d.title === action.title)
+      const template = original ? undefined : gallery.find((d) => d.title === action.title)
       const doc = editDocument(template ?? { title: action.title, strokes: [] }, expand(action.changes))
       if (!doc.strokes.length) throw Error('缺少新画稿的笔画')
       return doc

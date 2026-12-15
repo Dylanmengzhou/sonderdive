@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { Studio } from './studio.js'
+import { Studio, prepareSketch } from './studio.js'
 import { gallery } from './plan.js'
 const fake = () => {
   const lines = [],
@@ -110,4 +110,86 @@ test('compound paths lift the pen between separate contours', async () => {
     lines.map((s) => s.d),
     ['M 20 30 L 100 200 Z', 'M 400 500 L 410 510'],
   )
+})
+
+test('an original drawing never falls back to stock paths, even for a matching title', async () => {
+  const { studio, lines, finish, set } = fake()
+  studio.original = true
+  let attempts = 0
+  set(({ sketch }) => {
+    assert.deepEqual(sketch.base.strokes, [])
+    assert.equal(sketch.original, true)
+    if (++attempts === 1) return draw
+    assert.ok(sketch.feedback)
+    return {
+      ...draw,
+      changes: [
+        {
+          op: 'add',
+          stroke: {
+            id: 'arch',
+            part: '弧线',
+            color: '#789ABC',
+            width: 5,
+            d: 'M 100 400 Q 500 100 900 400',
+          },
+        },
+      ],
+    }
+  })
+  studio.begin(1)
+  await finish('从空白画布画一条拱形曲线')
+  assert.equal(attempts, 2)
+  assert.deepEqual(
+    lines.map((l) => l.id),
+    ['arch'],
+  )
+})
+
+test('the web plan can stream ahead of the browser but cannot paint until attached', async () => {
+  const { studio, lines, events } = fake()
+  studio.original = true
+  const goal = '一段山脊线'
+  const action = {
+    op: 'draw',
+    title: '山脊',
+    changes: [
+      {
+        op: 'add',
+        stroke: {
+          id: 'ridge',
+          part: '山脊',
+          color: '#666666',
+          width: 3,
+          d: 'M 150 470 L 420 180 L 570 310 L 800 150',
+        },
+      },
+    ],
+  }
+  const result = Promise.withResolvers()
+  const controller = new AbortController()
+  const prepared = prepareSketch(
+    {
+      plan({ goal: input, sketch, onDelta }) {
+        assert.equal(input, goal)
+        assert.equal(sketch.original, true)
+        onDelta(JSON.stringify({ action }).slice(0, -3))
+        return result.promise
+      },
+    },
+    goal,
+    controller.signal,
+  )
+  await sleep(2)
+  assert.deepEqual(lines, [])
+  studio.begin(1)
+  const pending = studio.finish(goal, controller.signal, prepared)
+  await sleep(5)
+  assert.equal(lines.length, 1)
+  assert.ok(events.some((e) => e.event === 'pen_visible'))
+  assert.equal(studio.doc.strokes.length, 0)
+  result.resolve({ action })
+  await pending
+  assert.equal(lines.length, 1)
+  assert.equal(studio.doc.strokes.length, 1)
 })

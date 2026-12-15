@@ -3,7 +3,9 @@
 import { fork } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { openSurface } from './surface.js'
+import { tabMedia } from './record-example.js'
 const file = fileURLToPath(import.meta.url)
+const operations = ['stroke', 'rewind', 'verify', 'check', 'front', 'record', 'exportRecording', 'snapshot']
 if (process.argv[1] === file && process.send) {
   const post = (payload) => {
     if (process.connected) process.send(payload, () => {})
@@ -15,11 +17,28 @@ if (process.argv[1] === file && process.send) {
         if (process.connected) process.disconnect()
       },
     })
+    const media = tabMedia(surface)
+    process.once('disconnect', () => media.discard().catch(() => {}))
+    let drawingStarted = false
+    const handlers = {
+      ...surface,
+      front: () => surface.page.bringToFront(),
+      record: () => {
+        if (drawingStarted) throw Error('仅可在第一笔之前启动验收录像')
+        return media.record()
+      },
+      exportRecording: media.exportRecording,
+      snapshot: media.snapshot,
+    }
     post({ ready: true, pid: surface.pid })
     process.on('message', async ({ id, op, args }) => {
       try {
-        if (!['stroke', 'rewind', 'verify', 'check', 'front'].includes(op)) throw Error('无效的画笔命令')
-        const value = op === 'front' ? await surface.page.bringToFront() : await surface[op](...args)
+        if (!operations.includes(op)) throw Error('无效的画笔命令')
+        if (op === 'stroke') {
+          if (media.starting) throw Error('请等待空白首帧')
+          drawingStarted = true
+        }
+        const value = await handlers[op](...args)
         post({ id, value })
       } catch (e) {
         post({ id, error: e.message.split('\n')[0].slice(0, 140) })
@@ -32,7 +51,11 @@ if (process.argv[1] === file && process.send) {
   }
 }
 export function connectWindow(onClose) {
-  const child = fork(file, [], { detached: true, stdio: ['ignore', 'ignore', 'ignore', 'ipc'] })
+  const child = fork(file, [], {
+    detached: true,
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    serialization: 'advanced', // Send the synthesized PCM as a Buffer.
+  })
   const pending = new Map()
   let seq = 0
   const ready = Promise.withResolvers()
@@ -44,15 +67,18 @@ export function connectWindow(onClose) {
       child.unref()
     },
   }
-  for (const op of ['stroke', 'rewind', 'verify', 'check', 'front']) {
+  for (const op of operations) {
     surface[op] = (...args) =>
       new Promise((resolve, reject) => {
         if (!child.connected || surface.closed) return reject(Error('Kleki 窗口已关'))
         const id = ++seq
-        const timeout = setTimeout(() => {
-          pending.delete(id)
-          reject(Error('Kleki 暂时无响应，已停笔'))
-        }, 4500)
+        const timeout = setTimeout(
+          () => {
+            pending.delete(id)
+            reject(Error('Kleki 暂时无响应，已停笔'))
+          },
+          op === 'exportRecording' ? 100000 : 4500,
+        )
         pending.set(id, ({ error, value }) => {
           clearTimeout(timeout)
           pending.delete(id)
@@ -70,7 +96,7 @@ export function connectWindow(onClose) {
     clearTimeout(timer)
     ready.reject(Error('Kleki 窗口已关'))
     for (const reply of pending.values()) reply({ error: 'Kleki 窗口已关' })
-    if (surface.pid) onClose(surface)
+    if (surface.pid) onClose?.(surface)
   }
   child.on('message', (msg) => {
     if (msg.ready) {

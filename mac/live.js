@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process'
 import { existsSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import { readKey } from '../terra.js'
 import { Brain } from './brain.js'
 import { Bridge, speech } from './bridge.js'
-import { Control, stopWords } from './control.js'
+import { Control, stopWords, localAction } from './control.js'
 import { Dialog } from './dialog.js'
 import { createAudit } from './audit.js'
 import { Archive, archiveRoot, ensureSpace } from './archive.js'
@@ -13,10 +13,14 @@ import { ReviewGate } from './review.js'
 import { SpeechStream } from './stream.js'
 import { AVInput } from './av.js'
 import { connectWindow } from '../kleki/host.js'
-import { Studio } from '../kleki/studio.js'
-import { gallery } from '../kleki/plan.js'
+import { Studio, prepareSketch } from '../kleki/studio.js'
+import { WorkspacePicker, webTools } from './workspace.js'
+import { fixtureSource } from './voice-fixture.js'
 
 process.umask(0o077)
+const voiceFile = process.argv.find((a) => a.startsWith('--voice-file='))?.slice('--voice-file='.length)
+let oneShot = voiceFile ? fixtureSource(voiceFile) : undefined
+let playback
 const secret = await readKey()
 const brain = new Brain(secret)
 const navigator = new Brain(secret)
@@ -53,45 +57,106 @@ const show = (text, reviewId) =>
   bridge.send({ op: 'status', text, reviewId, listening, recording, drawing, opening, turns: dialog.turns })
 const av = new AVInput({ bridge, trace, scope: (frame) => !drawing || frame.pid === studio?.surface.pid })
 const penBrain = new Brain(secret)
-async function toggleStudio(initial) {
+const workspaceBrain = new Brain(secret)
+function windowClosed(closed) {
+  if (studio?.surface !== closed || exiting) return
+  studio.cancel('window_closed')
+  studio = undefined
+  if (drawing) {
+    drawing = false
+    penBrain.close()
+    pause('画布已关闭，语音已暂停')
+  }
+}
+async function prepareWorkspace(tool, id, signal) {
+  const resume = tool === 'resume_canvas'
+  const prior = studio
+  if (resume && (!prior || prior.surface.closed)) throw Error('之前的画布已经关闭')
+  if (!resume && tool !== 'web_canvas') throw Error('没有可用的网页工具')
+  const site = webTools.web_canvas
+  trace({ event: 'workspace_opening', tool, url: site.url }, id)
+  show(resume ? '正在回到画布…' : '正在打开 ' + site.name + ' 空白画布…')
+  penBrain.warm()
+  const surface = resume ? prior.surface : await connectWindow(windowClosed)
+  try {
+    signal.throwIfAborted()
+    await surface.front()
+    await surface.check()
+    const proof = await surface.verify()
+    signal.throwIfAborted()
+    if (resume) {
+      if (studio !== prior || proof.count !== prior.brush.painted.length)
+        throw Error('画布已改变，请重新选择')
+      trace({ event: 'workspace_resume', pid: surface.pid, ...proof }, id)
+      return prior
+    }
+    if (proof.count !== 0 || proof.ink !== 0) throw Error('网页画布不为空，已保留原稿')
+    trace({ event: 'workspace_blank', pid: surface.pid, ...proof }, id)
+    if (playback) {
+      const recording = await surface.record()
+      signal.throwIfAborted()
+      playback.recordStart = recording.startedAt
+      trace({ event: 'tab_recording', offsetMs: recording.startedAt - playback.start }, id)
+    }
+    signal.throwIfAborted()
+    const draft = new Studio({ surface, brain: penBrain, trace, show, original: true })
+    signal.addEventListener(
+      'abort',
+      () => {
+        if (studio !== draft) surface.detach()
+      },
+      { once: true },
+    )
+    return draft
+  } catch (e) {
+    if (!resume) surface.detach()
+    throw e
+  }
+}
+const picker = new WorkspacePicker({
+  planner: workspaceBrain,
+  open: prepareWorkspace,
+  trace,
+  current: () =>
+    studio && !studio.surface.closed
+      ? { title: studio.doc.title, parts: [...new Set(studio.doc.strokes.map((s) => s.part))] }
+      : null,
+  available: () =>
+    listening &&
+    !reviews.current &&
+    !stream.current?.attempts &&
+    !stream.current?.pending &&
+    !ignoredSpeech,
+})
+function adopt(draft) {
+  if (studio && studio !== draft) {
+    studio.cancel('new_document')
+    studio.surface.detach()
+  }
+  studio = draft
+}
+async function toggleStudio() {
   if (opening || listening || stopping || exiting) return
   if (drawing) {
     drawing = false
     studio?.cancel('desktop')
     penBrain.close()
-    show('桌面模式 · 点击去画画可回到 Kleki')
+    show('桌面模式 · 可以直接说想画什么')
     return
   }
   opening = true
   show('正在打开独立 Kleki 画布…')
   try {
     if (!studio || studio.surface.closed) {
-      const surface = await connectWindow((closed) => {
-        if (studio?.surface !== closed || exiting) return
-        studio.cancel('window_closed')
-        studio = undefined
-        if (drawing) {
-          drawing = false
-          penBrain.close()
-          pause('画布已关闭，语音已暂停')
-        }
-      })
+      const surface = await connectWindow(windowClosed)
       if (exiting) {
         surface.detach()
         return
       }
-      studio = new Studio({ surface, brain: penBrain, trace, show, available: () => av.paired })
+      adopt(new Studio({ surface, brain: penBrain, trace, show, available: () => av.paired }))
     }
     await studio.surface.front()
     drawing = true
-    if (initial && !studio.doc.strokes.length) {
-      const project = gallery.find((doc) => doc.title === initial)
-      if (project) {
-        show('打开可编辑画稿 · ' + project.title)
-        await studio.brush.render(project, (e) => trace(e))
-        studio.doc = project
-      }
-    }
     trace({ event: 'studio_ready', title: studio.doc.title, pid: studio.surface.pid })
     opening = false
     show('Kleki 已打开 · 点开始语音，可以边画边改')
@@ -133,6 +198,10 @@ async function pause(message = '已暂停 · 继续语音可接着说') {
   listening = false
   studio?.cancel('pause')
   penBrain.close()
+  picker.cancel()
+  workspaceBrain.close()
+  playback?.controller.abort()
+  playback = undefined
   stream.cancel('pause')
   av.close()
   cancel('pause')
@@ -189,7 +258,7 @@ const stream = new SpeechStream({
   trace,
   show,
   beforeDispatch: () => {
-    if (!av.paired) return false
+    if (playback || picker.state?.prepared || !av.paired) return false
     cancel('early_navigation')
   },
 })
@@ -203,6 +272,7 @@ async function command(goal, endpoint) {
     return
   }
   if (!drawing && reviews.final(goal)) {
+    picker.cancel()
     stream.cancel('review')
     av.cancel('review')
     return
@@ -215,6 +285,8 @@ async function command(goal, endpoint) {
   }
   const controller = (active = new AbortController())
   const signal = controller.signal
+  let managed, prepared
+  const sample = playback
   try {
     const liveAV = av.finishLive(endpoint, signal)
     if (drawing) {
@@ -231,6 +303,42 @@ async function command(goal, endpoint) {
       return
     }
     const early = stream.finish(goal)
+    trace({ event: 'speech_final', text: goal }, id)
+    show('Terra · ' + goal)
+    if (localAction(goal, apps) || (await early).length) picker.cancel()
+    else
+      managed = await picker.finish(goal, signal, (tool, windowSignal) => {
+        if (tool === 'web_canvas') {
+          trace({ event: 'workspace_sketch_start' }, id)
+          prepared = prepareSketch(penBrain, goal, AbortSignal.any([signal, windowSignal]))
+        }
+      })
+    signal.throwIfAborted()
+    if (managed) {
+      adopt(managed)
+      dialog.input(goal)
+      trace({ event: 'utterance', text: goal, role: 'desktop', workspace: 'web_canvas' }, id)
+      managed.begin(id)
+      const feedback = await managed.finish(goal, signal, prepared)
+      signal.throwIfAborted()
+      if (!feedback) throw Error('画布已中断')
+      dialog.finish('drawing', feedback)
+      trace({ event: 'end', state: 'drawing', result: feedback }, id)
+      show(feedback)
+      if (sample?.recordStart) {
+        const surface = managed.surface
+        await surface.snapshot(resolve('.debug/workspace.png'))
+        const offset = Math.max(0, sample.recordStart - sample.start)
+        const audio = sample.source.pcm.subarray(32 * offset)
+        const video = await surface.exportRecording(
+          audio.length ? audio : Buffer.alloc(3200),
+          resolve('.debug/workspace.mp4'),
+        )
+        trace({ event: 'tab_saved', ...video, offsetMs: offset }, id)
+      }
+      return
+    }
+    if (sample) throw Error('测试语音未选择网页工具，已禁止操作其它窗口')
     const result = runTurn({
       control,
       dialog,
@@ -240,18 +348,22 @@ async function command(goal, endpoint) {
       liveAV,
       trace: (e) => trace(e, id),
     })
-    show('Terra · ' + goal)
     const text = await result
     if (!signal.aborted) show(text)
   } catch (error) {
     if (!signal.aborted) {
-      if (drawing) studio?.cancel('failed')
+      if (drawing || managed) studio?.cancel('failed')
+      picker.cancel()
+      if (managed) dialog.finish('failed', error.message)
+      if (dialog.hold) reviews.empty()
+      trace({ event: 'command_failed', reason: error.message }, id)
       show('暂停 · ' + error.message)
     }
   } finally {
     if (active === controller) {
       active = undefined
       bridge.send({ op: 'forget' })
+      if (sample && sample === playback) await pause('语音测试已结束 · 点击开始语音可以接着说')
     }
   }
 }
@@ -261,6 +373,8 @@ async function start() {
   clearTimeout(preheatRelease)
   listening = true
   const id = ++generation
+  const sample = oneShot
+  oneShot = undefined
   show('正在检查录音、录屏和控制权限…')
   const p = await bridge.ask('permissions')
   if (id !== generation) return
@@ -318,18 +432,38 @@ async function start() {
               : '请切到要操作的窗口再说 · 当前没有窗口视频',
           )
           refresh()
+          if (sample) {
+            const controller = new AbortController()
+            playback = { controller, source: sample, start: Date.now() }
+            trace({ event: 'fixture_start', durationMs: sample.pcm.length / 32 })
+            sample
+              .play((chunk) => {
+                if (id !== generation) return
+                captureAudio(chunk)
+                recognizer.stdin.write(chunk)
+              }, controller.signal)
+              .then(() => {
+                if (id === generation) trace({ event: 'fixture_end' })
+              })
+              .catch((err) => {
+                if (id === generation) pause(err.message)
+              })
+          }
         })
         .catch((err) => {
           if (id === generation) pause(err.message)
         })
     } else if (e.event === 'onset') {
-      if (drawing) cancel('new_speech')
+      if (drawing || studio?.turn || picker.state?.final) cancel('new_speech')
       reviews.onset()
       ignoredSpeech = false
       speechRequest = reviews.spokenId ? request : request + 1
       av.begin(speechRequest, e)
       if (drawing) studio.begin(speechRequest)
-      else if (!reviews.current && !dialog.question) stream.begin(speechRequest)
+      else if (!reviews.current) {
+        picker.begin(speechRequest)
+        if (!dialog.question) stream.begin(speechRequest)
+      }
       refresh()
       if (!drawing) brain.warm()
       trace({ event: 'onset', reviewId: reviews.spokenId }, speechRequest)
@@ -344,6 +478,15 @@ async function start() {
           show('画笔 · ' + e.text)
         } else {
           stream.partial(e)
+          if (!dialog.question && !e.speculative && !e.flushing) {
+            let local
+            try {
+              local = localAction(e.text || '', apps)
+            } catch {
+              local = true
+            }
+            if (!local) picker.partial(e)
+          }
           show(stream.caption(e.text))
         }
       }
@@ -351,6 +494,7 @@ async function start() {
       command(e.text.trim(), e)
     } else if (e.event === 'empty' || e.event === 'final') {
       studio?.cancel('empty')
+      picker.cancel()
       stream.cancel('empty')
       av.cancel('empty')
       reviews.empty()
@@ -359,9 +503,11 @@ async function start() {
         show(active ? '继续执行…' : dialog.question ? '请回答 · ' + dialog.lines.at(-1).text : '正在听…')
     }
   }))
-  bridge.audio.on('data', captureAudio)
-  bridge.audio.pipe(recognizer.stdin)
-  const audioStarted = bridge.ask('listen')
+  if (!sample) {
+    bridge.audio.on('data', captureAudio)
+    bridge.audio.pipe(recognizer.stdin)
+  }
+  const audioStarted = sample ? Promise.resolve() : bridge.ask('listen')
   audioStarted.catch((e) => {
     if (id === generation) pause(e.message)
   })
@@ -402,9 +548,15 @@ bridge.on('event', ({ event, message, reviewId }) => {
   else if (event === 'approve') reviews.button(reviewId)
   else if (event === 'replay') replay()
   else if (event === 'reset') {
+    picker.cancel()
     stream.cancel('reset')
     cancel('reset')
     dialog.clear()
+    if (!drawing && studio) {
+      studio.cancel('reset')
+      studio.surface.detach()
+      studio = undefined
+    }
     trace({ event: 'reset' })
     if (listening) pause('记忆已清空 · 录制已保存，点击开始语音')
     else show('记忆已清空 · 之前的本机回放仍保留')
@@ -412,6 +564,7 @@ bridge.on('event', ({ event, message, reviewId }) => {
     if (dialog.hold) ignoredSpeech = true
     const changed = Boolean(active || stream.current) || dialog.lines.at(-1)?.boundary !== 'manual'
     studio?.cancel('manual')
+    picker.cancel()
     stream.cancel('manual')
     av.cancel('manual')
     cancel('manual')
@@ -427,6 +580,8 @@ bridge.on('closed', async () => {
     studio?.cancel('closed')
     studio?.surface.detach()
     penBrain.close()
+    picker.cancel()
+    workspaceBrain.close()
     stream.cancel('closed')
     av.close()
     cancel('closed')
@@ -466,6 +621,6 @@ av.warm()
   .catch(() => {
     if (!listening && !exiting && !stopping) show('本机模型未加载 · 点击开始语音重试')
   })
-if (process.argv.includes('--kleki'))
-  toggleStudio(process.argv.find((arg) => arg.startsWith('--project='))?.slice(10))
+if (oneShot) start().catch((e) => pause(e.message))
+else if (process.argv.includes('--kleki')) toggleStudio()
 console.log('Terra Voice ready · ⌃⌥Space / Esc')

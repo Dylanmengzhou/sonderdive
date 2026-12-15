@@ -1,6 +1,35 @@
 import { blank, desired } from './plan.js'
+import { collectStrokes } from './stream-paths.js'
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 const ms = (start) => Math.round(performance.now() - start)
+
+// Generate from a blank document while the browser loads. No browser or
+// brush is available here. Bind the stream only after the live blank check.
+export function prepareSketch(brain, goal, signal) {
+  let pending = '',
+    consume
+  const result = brain.plan({
+    goal,
+    signal,
+    sketch: { base: blank(), final: true, original: true },
+    onDelta(delta) {
+      if (signal.aborted) return
+      if (consume) consume(delta)
+      else if (pending.length + delta.length <= 128 * 1024) pending += delta
+    },
+  })
+  result.catch(() => {})
+  return {
+    goal,
+    attach(onDelta) {
+      signal.throwIfAborted()
+      consume = onDelta
+      if (pending) consume(pending)
+      pending = ''
+      return result
+    },
+  }
+}
 
 // One owner of the native brush. Superseding a drawing fences unfinished
 // batches; the next revision diffs against strokes actually acknowledged.
@@ -66,8 +95,8 @@ export class Studio {
   doc = blank()
   back = []
   forward = []
-  constructor({ surface, brain, show, trace, available = () => true }) {
-    Object.assign(this, { surface, brain, show, trace, available })
+  constructor({ surface, brain, show, trace, available = () => true, original = false }) {
+    Object.assign(this, { surface, brain, show, trace, available, original })
     this.brush = new Brush(surface)
   }
   begin(id) {
@@ -113,7 +142,7 @@ export class Studio {
     const text = (t.issued = t.prefix)
     t.requests++
     t.lastCall = performance.now()
-    const signal = AbortSignal.any([t.controller.signal, AbortSignal.timeout(final ? 12000 : 3200)])
+    const signal = AbortSignal.any([t.controller.signal, AbortSignal.timeout(final ? 24000 : 3200)])
     const task = this.decide(t, text, final, signal)
       .catch((err) => {
         if (t.controller.signal.aborted) return
@@ -131,11 +160,32 @@ export class Studio {
     t.log({ event: 'pen_plan', text, final })
     let action, doc, feedback
     for (let i = 0; i < (final ? 2 : 1); i++) {
-      const result = await this.brain.plan({
-        goal: text,
-        sketch: { base: t.base, final, feedback },
-        signal,
-      })
+      const fresh = this.original && final && !t.base.strokes.length
+      const onDelta = fresh
+        ? collectStrokes((partial) => {
+            if (signal.aborted || this.turn !== t) return
+            let preview
+            try {
+              preview = desired(t.base, partial, undefined, undefined, true)
+            } catch {
+              return
+            } // The complete plan has its own validation and retry.
+            t.log({ event: 'pen_preview', count: preview.strokes.length })
+            t.preview = preview
+            t.paint = this.brush.render(preview, t.log, { fast: true }).catch((error) => {
+              t.drawError = error
+            })
+          })
+        : undefined
+      const result =
+        i === 0 && fresh && t.prepared?.goal === text
+          ? await t.prepared.attach(onDelta)
+          : await this.brain.plan({
+              goal: text,
+              sketch: { base: t.base, final, feedback, original: this.original },
+              onDelta,
+              signal,
+            })
       signal.throwIfAborted()
       if (this.turn !== t) return
       if (t.prefix !== text && !t.prefix.startsWith(text)) {
@@ -144,7 +194,7 @@ export class Studio {
       }
       action = result.action
       try {
-        doc = desired(t.base, action, this.back.at(-1), this.forward.at(-1))
+        doc = desired(t.base, action, this.back.at(-1), this.forward.at(-1), this.original)
         break
       } catch (e) {
         if (i || !final) throw e
@@ -153,7 +203,7 @@ export class Studio {
     }
     t.log({ event: 'pen_decision', op: action.op, title: action.title, changes: action.changes })
     if (action.op === 'wait') {
-      if (!final || !t.applied) return
+      if (!final || (!t.applied && !t.preview)) return
       // A correction can withdraw a provisional interpretation.
       doc = t.base
     }
@@ -169,7 +219,7 @@ export class Studio {
     t.stopped = false
     t.action = action
     t.applied = text
-    if (same(doc, t.target) && !t.drawError) return
+    if (same(doc, t.target) && !t.drawError && !t.preview) return
     const restart = !t.target && action.op === 'draw' && same(t.base, doc)
     t.target = doc
     t.drawError = null
@@ -196,10 +246,11 @@ export class Studio {
     if (this.back.length > 32) this.back.shift()
     this.doc = doc
   }
-  async finish(text, signal) {
+  async finish(text, signal, prepared) {
     const t = this.turn
     if (!t) throw Error('没有活动画布语音')
     t.final = true
+    t.prepared = prepared
     t.prefix = text
     clearTimeout(t.timer)
     const abort = () => {

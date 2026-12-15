@@ -1,4 +1,5 @@
 import WebSocket from 'ws'
+import { workspaceRequest, routes } from './workspace.js'
 import { contextWindow } from './context.js'
 
 const url = 'https://api.openai.com/v1/responses'
@@ -193,7 +194,7 @@ export function request({ goal, context, history, image, width, height, app, can
 
 class TransportError extends Error {}
 
-function exchange(socket, body, signal) {
+function exchange(socket, body, signal, onDelta) {
   return new Promise((resolve, reject) => {
     const finish = (error, result) => {
       socket.off('message', receive)
@@ -216,6 +217,15 @@ function exchange(socket, body, signal) {
         return finish(new TransportError('OpenAI WebSocket 数据无效'))
       }
       switch (event.type) {
+        case 'response.output_text.delta':
+          if (typeof event.delta === 'string' && onDelta) {
+            try {
+              onDelta(event.delta)
+            } catch {
+              onDelta = undefined
+            }
+          }
+          return
         case 'response.completed':
           return finish(null, event.response)
         case 'response.incomplete':
@@ -283,9 +293,11 @@ export class Brain {
     const signal = AbortSignal.any(
       [active.signal, options.signal, AbortSignal.timeout(18000)].filter(Boolean),
     )
-    const body = options.sketch
-      ? (await import('../kleki/plan.js')).sketchRequest(options)
-      : request(options)
+    const body = options.workspace
+      ? workspaceRequest(options)
+      : options.sketch
+        ? (await import('../kleki/plan.js')).sketchRequest(options)
+        : request(options)
     let response
     try {
       signal.throwIfAborted()
@@ -298,7 +310,7 @@ export class Brain {
       signal.throwIfAborted()
       if (connected && socket.readyState === WebSocket.OPEN) {
         try {
-          response = await exchange(socket, body, signal)
+          response = await exchange(socket, body, signal, options.onDelta)
         } catch (error) {
           signal.throwIfAborted()
           if (!(error instanceof TransportError)) throw error
@@ -333,11 +345,13 @@ export class Brain {
       } catch {
         throw Object.assign(Error('Terra 未返回可解析的动作'), { retryDecision: true })
       }
-      const valid = options.sketch
-        ? Array.isArray(action?.changes) && typeof action.op === 'string'
-        : options.candidate
-          ? ['open', 'wait'].includes(action?.op) && Object.keys(action).length === 1
-          : validate(action, options.width, options.height)
+      const valid = options.workspace
+        ? routes.includes(action?.op) && Object.keys(action).length === 1
+        : options.sketch
+          ? Array.isArray(action?.changes) && typeof action.op === 'string'
+          : options.candidate
+            ? ['open', 'wait'].includes(action?.op) && Object.keys(action).length === 1
+            : validate(action, options.width, options.height)
       if (response.status !== 'completed' || !valid) {
         throw Object.assign(Error('Terra 动作无效，已拒绝执行'), {
           retryDecision: true,
