@@ -63,8 +63,13 @@ export class AVInput {
     if (n < data.length) b.copy(data, n)
     return data
   }
+  // Both devices produced matching data for this utterance. GPU submission
+  // and the later model result are separately acknowledged via finishLive.
+  get paired() {
+    return !!this.turn?.paired && !this.turn?.error
+  }
   get connected() {
-    return !!this.turn?.available && !this.turn?.error
+    return !!this.turn?.sent && !this.turn?.error
   }
   begin(request, e) {
     this.cancel('new_onset')
@@ -74,14 +79,19 @@ export class AVInput {
       began: performance.now(),
       frames: 0,
       segments: 0,
+      queued: 0,
+      sent: 0,
       encoded: 0,
       visual: 0,
       text: '',
-      units: [],
       trace: (ev) => this.trace(ev, request),
       chain: Promise.resolve(),
+      ready: Promise.withResolvers(),
       result: Promise.withResolvers(),
     })
+    // A caller can legitimately consume just one promise, or cancel during
+    // speech before either is ever requested.
+    t.ready.promise.catch(() => {})
     t.result.promise.catch(() => {})
     t.trace({ event: 'av_begin', startSample: t.start })
     try {
@@ -118,7 +128,6 @@ export class AVInput {
       if (!this.scope(frame)) throw Error('视频窗口已切换')
       permitted(frame.bundle ?? '')
       if (!frame.jpeg || !frame.pid || !frame.seq) throw Error('没有有效的窗口视频')
-      t.available = true
       return frame
     } catch (error) {
       if (this.turn === t && !t.error) t.trace({ event: 'av_frame_missed', reason: error.message })
@@ -140,11 +149,13 @@ export class AVInput {
     const start = t.next
     if (end <= start || end - t.start > rate * 32) return this.fail(t, Error('语音长度超出单次处理范围'))
     t.next = end
+    t.queued++
     t.chain = t.chain
       .then(async () => {
+        if (this.turn !== t || t.error) return
         let input = await frame
         if (this.turn !== t || t.error) return
-        if (!input || last) {
+        if (!input) {
           const latest = await this.capture(t)
           if (this.turn !== t || t.error) return
           input = latest
@@ -155,15 +166,24 @@ export class AVInput {
         const pcm = this.read(start, end)
         // Do not queue every animation frame on a slow GPU. Preserve all audio,
         // the initial view, and the last view at the end of speech.
-        const include = newView(t.last, input) && (last || t.segments - t.encoded < 2)
+        const include = newView(t.last, input) && (!t.last || last || t.queued - t.segments <= 2)
         const image = include ? input.jpeg : undefined
+        // Set the acknowledgement before push: a local transport can report
+        // 'encoded' synchronously. Only this acknowledgement unlocks the
+        // next segment and, after the last segment, actual text generation.
+        const ack = Promise.withResolvers()
+        t.waiting = { visual: include, index: ++t.segments, resolve: ack.resolve }
+        if (image && pcm.length && !t.paired) {
+          t.paired = true
+          t.trace({ event: 'av_paired', samples: pcm.length / 2, videoSeq: input.seq, ms: ms(t.began) })
+        }
+        await t.session.push(pcm, image)
+        if (this.turn !== t || t.error) return
         if (image) {
           t.last = input
           t.frames++
         }
-        t.units.push({ visual: include })
-        t.segments++
-        t.session.push(pcm, image)
+        t.sent = end - t.start
         t.trace({
           event: 'av_input',
           index: t.segments,
@@ -178,15 +198,19 @@ export class AVInput {
           image,
           ms: ms(t.began),
         })
+        this.notifyReady(t)
+        await ack.promise
       })
       .catch((error) => this.fail(t, error))
   }
   receive(t, msg) {
     if (this.turn !== t || t.error) return
     if (msg.event === 'encoded') {
-      const u = t.units[t.encoded]
-      if (!u || msg.index !== t.encoded + 1 || u.visual !== msg.visual || !(msg.added > 0))
+      const u = t.waiting
+      if (!u || msg.index !== u.index || u.visual !== msg.visual || !(msg.added > 0))
         return this.fail(t, Error('模型没有确认本段音视频'))
+      t.waiting = undefined
+      u.resolve()
       t.encoded++
       if (msg.visual) t.visual++
       t.trace({
@@ -211,15 +235,32 @@ export class AVInput {
         ms: ms(t.began),
       })
       this.clear(t)
+      t.ready.resolve(result)
       t.result.resolve(result)
     }
   }
   finish(e, signal) {
+    return this.finishLive(e, signal).result
+  }
+  notifyReady(t) {
+    if (!t.final || !t.frames || !t.sent || t.announced || t.error || this.turn !== t) return
+    t.announced = true
+    const evidence = { frames: t.frames, samples: t.sent, pending: true }
+    t.trace({ event: 'av_submitted', ...evidence, afterSpeechMs: ms(t.final) })
+    t.ready.resolve(evidence)
+  }
+  finishLive(e, signal) {
     const t = this.turn
-    if (!t) return Promise.reject(Error('未收到本轮音视频'))
+    if (!t) {
+      const failed = Promise.reject(Error('未收到本轮音视频'))
+      failed.catch(() => {})
+      return { ready: failed, result: failed }
+    }
+    const handle = { ready: t.ready.promise, result: t.result.promise }
+    if (t.final) return handle
     if (t.error) {
       this.clear(t)
-      return t.result.promise
+      return handle
     }
     if (
       !boundary(e) ||
@@ -229,21 +270,22 @@ export class AVInput {
     ) {
       this.fail(t, Error('语音末尾与音频不一致'))
       this.clear(t)
-      return t.result.promise
+      return handle
     }
     t.final = performance.now()
     t.signal = signal
     t.abort = () => this.fail(t, signal.reason)
     if (signal.aborted) {
       t.abort()
-      return t.result.promise
+      return handle
     }
     signal.addEventListener('abort', t.abort, { once: true })
     t.timer = setTimeout(() => {
       this.fail(t, Error('MiniCPM 处理超时，已停止本轮操作'))
-      this.model.close()
     }, this.timeout)
-    this.enqueue(t, e.endSample, t.frame, true)
+    // Sample at speech end, not when a potentially slow GPU reaches the tail.
+    this.enqueue(t, e.endSample, this.capture(t), true)
+    this.notifyReady(t)
     t.chain
       .then(() => {
         if (this.turn === t && !t.error) {
@@ -252,12 +294,13 @@ export class AVInput {
         }
       })
       .catch((error) => this.fail(t, error))
-    return t.result.promise
+    return handle
   }
   clear(t) {
     if (this.turn === t) this.turn = undefined
     clearTimeout(t.timer)
     t.signal?.removeEventListener('abort', t.abort)
+    t.waiting?.resolve()
     t.session?.cancel()
   }
   fail(t, error) {
@@ -265,7 +308,11 @@ export class AVInput {
     t.error = error
     t.trace({ event: 'av_failed', reason: error.message })
     if (t.final) this.clear(t)
-    else t.session?.cancel()
+    else {
+      t.waiting?.resolve()
+      t.session?.cancel()
+    }
+    t.ready.reject(error)
     t.result.reject(error)
   }
   cancel(reason) {
@@ -273,7 +320,9 @@ export class AVInput {
     if (!t) return
     this.clear(t)
     t.trace({ event: 'av_cancelled', reason })
-    t.result.reject(Error('本次音视频已中断'))
+    const error = Error('本次音视频已中断')
+    t.ready.reject(error)
+    t.result.reject(error)
   }
   close() {
     this.cancel('close')

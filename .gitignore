@@ -7,3 +7,5 @@ node_modules/
 mac/bin/
 
 .debug/
+
+/演示/*.mp4

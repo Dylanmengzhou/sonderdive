@@ -12,6 +12,9 @@ import { runTurn } from './turn.js'
 import { ReviewGate } from './review.js'
 import { SpeechStream } from './stream.js'
 import { AVInput } from './av.js'
+import { connectWindow } from '../kleki/host.js'
+import { Studio } from '../kleki/studio.js'
+import { gallery } from '../kleki/plan.js'
 
 process.umask(0o077)
 const secret = await readKey()
@@ -43,16 +46,67 @@ function trace(event, id = request) {
     if (listening) queueMicrotask(() => pause('本地日志写入失败，录制已暂停'))
   }
 }
+let studio,
+  drawing = false,
+  opening = false
 const show = (text, reviewId) =>
-  bridge.send({ op: 'status', text, reviewId, listening, recording, turns: dialog.turns })
-const av = new AVInput({ bridge, trace })
+  bridge.send({ op: 'status', text, reviewId, listening, recording, drawing, opening, turns: dialog.turns })
+const av = new AVInput({ bridge, trace, scope: (frame) => !drawing || frame.pid === studio?.surface.pid })
+const penBrain = new Brain(secret)
+async function toggleStudio(initial) {
+  if (opening || listening || stopping || exiting) return
+  if (drawing) {
+    drawing = false
+    studio?.cancel('desktop')
+    penBrain.close()
+    show('桌面模式 · 点击去画画可回到 Kleki')
+    return
+  }
+  opening = true
+  show('正在打开独立 Kleki 画布…')
+  try {
+    if (!studio || studio.surface.closed) {
+      const surface = await connectWindow((closed) => {
+        if (studio?.surface !== closed || exiting) return
+        studio.cancel('window_closed')
+        studio = undefined
+        if (drawing) {
+          drawing = false
+          penBrain.close()
+          pause('画布已关闭，语音已暂停')
+        }
+      })
+      if (exiting) {
+        surface.detach()
+        return
+      }
+      studio = new Studio({ surface, brain: penBrain, trace, show, available: () => av.paired })
+    }
+    await studio.surface.front()
+    drawing = true
+    if (initial && !studio.doc.strokes.length) {
+      const project = gallery.find((doc) => doc.title === initial)
+      if (project) {
+        show('打开可编辑画稿 · ' + project.title)
+        await studio.brush.render(project, (e) => trace(e))
+        studio.doc = project
+      }
+    }
+    trace({ event: 'studio_ready', title: studio.doc.title, pid: studio.surface.pid })
+    opening = false
+    show('Kleki 已打开 · 点开始语音，可以边画边改')
+  } catch (error) {
+    opening = false
+    show('画布未就绪 · ' + error.message)
+  }
+}
 let preheatRelease
 const reviews = new ReviewGate({ dialog, trace, show })
 function cancel(reason) {
   if (active) {
     trace({ event: 'interrupted', reason })
     active.abort()
-    dialog.finish('interrupted', reason)
+    if (!drawing) dialog.finish('interrupted', reason)
     bridge.send({ op: 'forget' })
   }
   active = undefined
@@ -77,6 +131,8 @@ async function pause(message = '已暂停 · 继续语音可接着说') {
   }
   ++generation
   listening = false
+  studio?.cancel('pause')
+  penBrain.close()
   stream.cancel('pause')
   av.close()
   cancel('pause')
@@ -133,7 +189,7 @@ const stream = new SpeechStream({
   trace,
   show,
   beforeDispatch: () => {
-    if (!av.connected) return false
+    if (!av.paired) return false
     cancel('early_navigation')
   },
 })
@@ -146,7 +202,7 @@ async function command(goal, endpoint) {
     reviews.empty()
     return
   }
-  if (reviews.final(goal)) {
+  if (!drawing && reviews.final(goal)) {
     stream.cancel('review')
     av.cancel('review')
     return
@@ -160,22 +216,38 @@ async function command(goal, endpoint) {
   const controller = (active = new AbortController())
   const signal = controller.signal
   try {
+    const liveAV = av.finishLive(endpoint, signal)
+    if (drawing) {
+      reviews.empty()
+      trace({ event: 'utterance', text: goal, role: 'drawing' })
+      show('Kleki · ' + goal)
+      if (!av.paired) await liveAV.ready
+      signal.throwIfAborted()
+      const feedback = await studio.finish(goal, signal)
+      if (!signal.aborted && feedback) {
+        trace({ event: 'end', state: 'drawing', result: feedback }, id)
+        show(feedback)
+      }
+      return
+    }
     const early = stream.finish(goal)
-    const audiovisual = av.finish(endpoint, signal)
     const result = runTurn({
       control,
       dialog,
       goal,
       signal,
       early,
-      audiovisual,
+      liveAV,
       trace: (e) => trace(e, id),
     })
-    show('MiniCPM · 正在理解原声与视频 · ' + goal)
+    show('Terra · ' + goal)
     const text = await result
     if (!signal.aborted) show(text)
   } catch (error) {
-    if (!signal.aborted) show('暂停 · ' + error.message)
+    if (!signal.aborted) {
+      if (drawing) studio?.cancel('failed')
+      show('暂停 · ' + error.message)
+    }
   } finally {
     if (active === controller) {
       active = undefined
@@ -184,7 +256,7 @@ async function command(goal, endpoint) {
   }
 }
 async function start() {
-  if (stopping || exiting) return
+  if (stopping || exiting || opening) return
   if (listening) return pause()
   clearTimeout(preheatRelease)
   listening = true
@@ -196,6 +268,11 @@ async function start() {
     await pause('请授予辅助功能和屏幕录制权限后重启')
     await bridge.ask('request')
     return
+  }
+  if (drawing) {
+    await studio.surface.front()
+    await studio.surface.check()
+    if (id !== generation) return
   }
   show('正在加载本机 MiniCPM · 尚未开始录制')
   await av.warm()
@@ -214,7 +291,8 @@ async function start() {
       pause(e.message)
     }
   }, 5000)
-  brain.warm()
+  if (drawing) penBrain.warm()
+  else brain.warm()
   // Ensure the initial SCStream has delivered a real window sample before
   // advertising video readiness. Its bytes are discarded, not sent to Terra.
   const firstVideo = await bridge.ask('videoFrame').catch((error) => {
@@ -223,6 +301,7 @@ async function start() {
   })
   if (id !== generation) return
   const videoReady = !!firstVideo?.jpeg
+  if (drawing && firstVideo?.pid !== studio?.surface.pid) return pause('请切回 Terra 打开的 Kleki 窗口再试')
   trace({ event: 'av_ready', videoReady })
   const recognizer = (asr = speech((e) => {
     if (id !== generation) return
@@ -233,7 +312,9 @@ async function start() {
           trace({ event: 'ready' })
           show(
             videoReady
-              ? '正在听 · MiniCPM 原声 + 窗口视频 · Esc 暂停'
+              ? drawing
+                ? '画笔正在听 · 说想画什么，或直接说怎么改'
+                : '正在听 · MiniCPM 原声 + 窗口视频 · Esc 暂停'
               : '请切到要操作的窗口再说 · 当前没有窗口视频',
           )
           refresh()
@@ -242,13 +323,15 @@ async function start() {
           if (id === generation) pause(err.message)
         })
     } else if (e.event === 'onset') {
+      if (drawing) cancel('new_speech')
       reviews.onset()
       ignoredSpeech = false
       speechRequest = reviews.spokenId ? request : request + 1
       av.begin(speechRequest, e)
-      if (!reviews.current && !dialog.question) stream.begin(speechRequest)
+      if (drawing) studio.begin(speechRequest)
+      else if (!reviews.current && !dialog.question) stream.begin(speechRequest)
       refresh()
-      brain.warm()
+      if (!drawing) brain.warm()
       trace({ event: 'onset', reviewId: reviews.spokenId }, speechRequest)
       if (!reviews.current) show('正在听…')
     } else if (e.event === 'position') {
@@ -256,12 +339,18 @@ async function start() {
     } else if (e.event === 'partial') {
       trace({ ...e, reviewId: reviews.spokenId }, speechRequest)
       if (!reviews.current && !ignoredSpeech) {
-        stream.partial(e)
-        show(stream.caption(e.text))
+        if (drawing) {
+          studio.partial(e)
+          show('画笔 · ' + e.text)
+        } else {
+          stream.partial(e)
+          show(stream.caption(e.text))
+        }
       }
     } else if (e.event === 'final' && e.text?.trim()) {
       command(e.text.trim(), e)
     } else if (e.event === 'empty' || e.event === 'final') {
+      studio?.cancel('empty')
       stream.cancel('empty')
       av.cancel('empty')
       reviews.empty()
@@ -286,6 +375,8 @@ async function exit() {
   if (exiting) return
   exiting = true
   await pause()
+  studio?.surface.detach()
+  penBrain.close()
   av.close()
   dialog.clear()
   trace({ event: 'quit' })
@@ -306,6 +397,7 @@ bridge.on('event', ({ event, message, reviewId }) => {
   if (event === 'quit') exit()
   else if (event === 'stop' && listening) pause()
   else if (event === 'micError' || event === 'recordError') pause(message)
+  else if (event === 'drawing') toggleStudio()
   else if (event === 'toggle') start().catch((e) => pause(e.message))
   else if (event === 'approve') reviews.button(reviewId)
   else if (event === 'replay') replay()
@@ -319,6 +411,7 @@ bridge.on('event', ({ event, message, reviewId }) => {
   } else if (event === 'takeover' && listening && (active || dialog.turns || stream.current || av.turn)) {
     if (dialog.hold) ignoredSpeech = true
     const changed = Boolean(active || stream.current) || dialog.lines.at(-1)?.boundary !== 'manual'
+    studio?.cancel('manual')
     stream.cancel('manual')
     av.cancel('manual')
     cancel('manual')
@@ -331,6 +424,9 @@ bridge.on('event', ({ event, message, reviewId }) => {
 })
 bridge.on('closed', async () => {
   if (!exiting) {
+    studio?.cancel('closed')
+    studio?.surface.detach()
+    penBrain.close()
     stream.cancel('closed')
     av.close()
     cancel('closed')
@@ -353,7 +449,12 @@ av.warm()
   .then(() => {
     if (!listening && !exiting && !stopping) {
       trace({ event: 'av_warm' })
-      show('MiniCPM 已就绪 · 开始后保存原声、录屏和操作日志')
+      if (!opening)
+        show(
+          drawing
+            ? 'Kleki 已就绪 · 点开始语音，说出你的修改'
+            : 'MiniCPM 已就绪 · 开始后保存原声、录屏和操作日志',
+        )
       preheatRelease = setTimeout(() => {
         if (listening || exiting) return
         av.close()
@@ -365,4 +466,6 @@ av.warm()
   .catch(() => {
     if (!listening && !exiting && !stopping) show('本机模型未加载 · 点击开始语音重试')
   })
+if (process.argv.includes('--kleki'))
+  toggleStudio(process.argv.find((arg) => arg.startsWith('--project='))?.slice(10))
 console.log('Terra Voice ready · ⌃⌥Space / Esc')

@@ -23,7 +23,7 @@ if !quiet {
   }
 }
 let panel = NSPanel(
-  contentRect: NSRect(x: 0, y: 0, width: 472, height: 110),
+  contentRect: NSRect(x: 0, y: 0, width: 560, height: 110),
   styleMask: [.nonactivatingPanel, .titled, .fullSizeContentView], backing: .buffered, defer: false)
 panel.isFloatingPanel = true
 panel.hidesOnDeactivate = false
@@ -36,13 +36,13 @@ panel.backgroundColor = NSColor(calibratedRed: 0.075, green: 0.095, blue: 0.12, 
 panel.appearance = NSAppearance(named: .darkAqua)
 panel.contentView?.wantsLayer = true
 let status = NSTextField(labelWithString: "正在准备…")
-status.frame = NSRect(x: 16, y: 31, width: 440, height: 23)
+status.frame = NSRect(x: 16, y: 31, width: 528, height: 23)
 status.font = .systemFont(ofSize: 14, weight: .medium)
 status.lineBreakMode = .byTruncatingTail
 panel.contentView!.addSubview(status)
 var rememberedTurns = 0
 let sessionInfo = NSTextField(labelWithString: "")
-sessionInfo.frame = NSRect(x: 16, y: 9, width: 354, height: 18)
+sessionInfo.frame = NSRect(x: 16, y: 9, width: 440, height: 18)
 sessionInfo.font = .systemFont(ofSize: 12)
 sessionInfo.textColor = .secondaryLabelColor
 sessionInfo.lineBreakMode = .byTruncatingTail
@@ -72,8 +72,8 @@ func button(_ title: String, _ id: String, _ x: Int, _ w: Int) -> NSButton {
   panel.contentView!.addSubview(b)
   return b
 }
-let replay = button("回放日志", "replay", 374, 86)
-replay.frame = NSRect(x: 374, y: 1, width: 86, height: 30)
+let replay = button("回放日志", "replay", 462, 86)
+replay.frame = NSRect(x: 462, y: 1, width: 86, height: 30)
 replay.toolTip = "查看上一次录屏、原声与操作时间线"
 let start = button("开始语音", "toggle", 101, 104)
 start.toolTip = "暂停或继续麦克风，保留当前会话（⌃⌥空格）"
@@ -84,9 +84,10 @@ reset.setAccessibilityHelp("先前的指令将不再用于后续对话。")
 let approve = button("确认执行", "approve", 207, 89)
 approve.isHidden = true
 let stop = button("停止 Esc", "stop", 298, 94)
-let quit = button("退出", "quit", 394, 66)
+let draw = button("去画画", "drawing", 394, 88)
+let quit = button("退出", "quit", 483, 66)
 if let r = NSScreen.main?.visibleFrame {
-  panel.setFrameOrigin(CGPoint(x: r.midX - 236, y: r.minY + 12))
+  panel.setFrameOrigin(CGPoint(x: r.midX - 280, y: r.minY + 12))
 }
 if !quiet { panel.orderFrontRegardless() }
 
@@ -143,6 +144,12 @@ mic.onFailure = { message in emit(["event": "micError", "message": message]) }
       status.stringValue = r["text"] as? String ?? ""
       status.toolTip = status.stringValue
       let listening = r["listening"] as? Bool == true
+      let drawing = r["drawing"] as? Bool == true
+      draw.title = drawing ? "回到桌面" : "去画画"
+      title.stringValue = drawing ? "Terra · 画笔" : "Terra · 音视频"
+      draw.isEnabled = !listening && r["opening"] as? Bool != true
+      start.isEnabled = r["opening"] as? Bool != true
+      draw.toolTip = "先暂停语音，再切换 Kleki 画笔和通用桌面控制"
       if let turns = r["turns"] as? Int { rememberedTurns = max(0, turns) }
       start.title = listening ? "暂停语音" : (rememberedTurns > 0 ? "继续语音" : "开始语音")
       start.bezelColor = listening ? .systemGreen : nil

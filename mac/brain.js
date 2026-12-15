@@ -283,7 +283,9 @@ export class Brain {
     const signal = AbortSignal.any(
       [active.signal, options.signal, AbortSignal.timeout(18000)].filter(Boolean),
     )
-    const body = request(options)
+    const body = options.sketch
+      ? (await import('../kleki/plan.js')).sketchRequest(options)
+      : request(options)
     let response
     try {
       signal.throwIfAborted()
@@ -331,9 +333,11 @@ export class Brain {
       } catch {
         throw Object.assign(Error('Terra 未返回可解析的动作'), { retryDecision: true })
       }
-      const valid = options.candidate
-        ? ['open', 'wait'].includes(action?.op) && Object.keys(action).length === 1
-        : validate(action, options.width, options.height)
+      const valid = options.sketch
+        ? Array.isArray(action?.changes) && typeof action.op === 'string'
+        : options.candidate
+          ? ['open', 'wait'].includes(action?.op) && Object.keys(action).length === 1
+          : validate(action, options.width, options.height)
       if (response.status !== 'completed' || !valid) {
         throw Object.assign(Error('Terra 动作无效，已拒绝执行'), {
           retryDecision: true,

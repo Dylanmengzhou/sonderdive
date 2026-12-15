@@ -11,6 +11,8 @@
     "smoke": "node main.js --smoke",
     "demo": "node main.js",
     "build:mac": "bash mac/build.sh",
+    "test:draw": "node kleki/verify.js",
+    "draw": "node mac/live.js --kleki",
     "test:av": "swiftc mac/Fixture.swift -o mac/bin/fixture && node mac/verify-av.js",
     "test:stream": "swiftc mac/ChatFixture.swift -o mac/bin/chat-test && node mac/verify-stream.js",
     "test:voice": "swiftc mac/Fixture.swift -o mac/bin/fixture && node mac/verify.js",

@@ -15,18 +15,35 @@ function dispose(path) {
   } catch {}
 }
 
+function launch(dir) {
+  return spawn(join(local, 'build/bin/terra-omni'), [join(local, 'model'), '--desktop'], {
+    cwd: dir,
+    stdio: ['pipe', 'pipe', 'ignore'],
+    env: { HOME: process.env.HOME, PATH: '/usr/bin:/bin', TMPDIR: dir },
+  })
+}
+
+// The native read loop is serial. Keep exactly one operation in flight, even
+// across cancellations. An obsolete in-flight op must drain, but nothing else
+// from the obsolete turn (including 'end' / token generation) can follow it.
 export class Omni {
   sequence = 0
+  constructor({ spawnWorker = launch, stallMs = 30000 } = {}) {
+    Object.assign(this, { spawnWorker, stallMs })
+  }
   warm() {
     if (this.instance) return this.instance.ready.promise
     const dir = mkdtempSync(join(tmpdir(), 'terra-omni-'))
-    const child = spawn(join(local, 'build/bin/terra-omni'), [join(local, 'model'), '--desktop'], {
-      cwd: dir,
-      stdio: ['pipe', 'pipe', 'ignore'],
-      env: { HOME: process.env.HOME, PATH: '/usr/bin:/bin', TMPDIR: dir },
-    })
+    let child
+    try {
+      child = this.spawnWorker(dir)
+    } catch (error) {
+      dispose(dir)
+      throw error
+    }
     const ready = Promise.withResolvers()
-    const instance = (this.instance = { child, dir, ready, files: new Map() })
+    ready.promise.catch(() => {})
+    const instance = (this.instance = { child, dir, ready })
     const lost = () => {
       if (instance === this.instance) this.close(Error('MiniCPM 进程不可用，请重启语音'))
     }
@@ -42,64 +59,108 @@ export class Omni {
       try {
         const msg = JSON.parse(line)
         if (msg.event === 'ready') {
+          if (instance.loaded) return
           clearTimeout(instance.timer)
+          instance.loaded = true
           ready.resolve()
+          this.startNext(instance)
           return
         }
-        const { turnId, index } = msg
-        for (const [key, entry] of instance.files) {
-          // Native stdin is ordered. A new start also fences a cancelled turn.
-          if (
-            entry.turnId < turnId ||
-            (entry.turnId === turnId &&
-              (msg.event === 'error' || (msg.event === 'encoded' && entry.index === index)))
-          ) {
-            dispose(key)
-            instance.files.delete(key)
-          }
+        const op = instance.busy
+        if (!op || msg.turnId !== op.id) return
+        const current = instance.active?.id === op.id ? instance.active : undefined
+        if (msg.event === 'text' && op.kind === 'end') {
+          current?.receive(msg)
+          return
         }
-        if (turnId === instance.active?.id) instance.active.receive(msg)
+        if (msg.event !== 'error' && msg.event !== op.expected) return lost()
+        clearTimeout(instance.timer)
+        instance.busy = undefined
+        if (op.path) dispose(op.path)
+        if (msg.event === 'started') current?.started.resolve()
+        else current?.receive(msg)
+        this.startNext(instance)
       } catch {
         lost()
       }
     })
     return ready.promise
   }
+  startNext(instance) {
+    const turn = instance.active
+    if (!instance.loaded || instance.busy || !turn?.queued) return
+    turn.queued = false
+    this.send(instance, turn, { op: 'start', visual: true }, 'started')
+  }
+  send(instance, turn, payload, expected, path, written) {
+    if (
+      this.instance !== instance ||
+      instance.active !== turn ||
+      instance.busy ||
+      !instance.child.stdin.writable
+    )
+      throw Error('音视频通道不可用')
+    const id = turn.id
+    const op = (instance.busy = { id, kind: payload.op, expected, path })
+    // Ordinary cancellations and client deadlines leave the loaded model intact.
+    // Only an actual native operation stalled with no completion triggers recovery.
+    instance.timer = setTimeout(() => {
+      if (instance === this.instance && instance.busy === op) this.close(Error('MiniCPM 进程未响应'))
+    }, this.stallMs)
+    instance.child.stdin.write(JSON.stringify({ turnId: id, ...payload }) + '\n', written)
+  }
   begin(receive) {
-    // A prior worker crash only fails that turn. The new process accepts
-    // queued stdin while it reloads, within the same bounded turn timeout.
     if (!this.instance) this.warm().catch(() => {})
     const instance = this.instance
-    if (!instance) throw Error('MiniCPM 未就绪')
-    const id = ++this.sequence
-    instance.active = { id, receive }
-    function send(payload) {
-      if (instance.active?.id !== id || !instance.child.stdin.writable) throw Error('音视频已中断')
-      instance.child.stdin.write(JSON.stringify({ turnId: id, ...payload }) + '\n')
-    }
-    send({ op: 'start', visual: true })
-    let index = 0
-    return {
-      push(pcm, image) {
-        const path = mkdtempSync(join(instance.dir, 'chunk-'))
-        instance.files.set(path, { turnId: id, index: ++index })
-        const audio = join(path, 'audio.wav')
-        writeFileSync(audio, wave(pcm), { mode: 0o600 })
-        let frame = ''
-        if (image) {
-          const b = Buffer.from(image, 'base64')
-          checkFrame(b)
-          frame = join(path, 'video.jpg')
-          writeFileSync(frame, b, { mode: 0o600 })
-        }
-        send({ op: 'push', units: [{ audio, frame }] })
-      },
-      end() {
-        send({ op: 'end' })
-      },
+    instance.active?.cancel()
+    const started = Promise.withResolvers()
+    started.promise.catch(() => {})
+    const turn = {
+      id: ++this.sequence,
+      receive,
+      started,
+      queued: true,
       cancel() {
-        if (instance.active?.id === id) instance.active = undefined
+        if (instance.active !== turn) return
+        instance.active = undefined
+        started.reject(Error('音视频已中断'))
       },
+    }
+    instance.active = turn
+    this.startNext(instance)
+    return {
+      push: async (pcm, image) => {
+        await started.promise
+        if (instance.active !== turn) throw Error('音视频已中断')
+        const path = mkdtempSync(join(instance.dir, 'chunk-'))
+        try {
+          const audio = join(path, 'audio.wav')
+          writeFileSync(audio, wave(pcm), { mode: 0o600 })
+          let frame = ''
+          if (image) {
+            const b = Buffer.from(image, 'base64')
+            checkFrame(b)
+            frame = join(path, 'video.jpg')
+            writeFileSync(frame, b, { mode: 0o600 })
+          }
+          // Don't claim submission while the request is still buffered in JS.
+          await new Promise((resolve, reject) => {
+            this.send(
+              instance,
+              turn,
+              { op: 'push', units: [{ audio, frame }] },
+              'encoded',
+              path,
+              (error) => (error ? reject(error) : resolve()),
+            )
+          })
+        } catch (error) {
+          dispose(path)
+          throw error
+        }
+      },
+      end: () => this.send(instance, turn, { op: 'end' }, 'done'),
+      cancel: turn.cancel,
     }
   }
   close(error = Error('MiniCPM 已关闭')) {
@@ -110,5 +171,6 @@ export class Omni {
     i.ready.reject(error)
     i.child.kill('SIGKILL')
     i.active?.receive({ event: 'error', message: error.message })
+    i.active?.cancel()
   }
 }

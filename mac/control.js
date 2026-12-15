@@ -74,6 +74,7 @@ export class Control {
       context = [],
       early = [],
       audiovisual,
+      getAudiovisual,
       wait,
       onQuestion,
       record = () => {},
@@ -153,7 +154,8 @@ export class Control {
     // A label can refer to a sensitive button. In AV mode resolve it
     // against the current window, including the normal review decision.
     const action =
-      (context.length && shortcut?.op === 'type') || (audiovisual && shortcut?.op === 'label')
+      (context.length && shortcut?.op === 'type') ||
+      ((audiovisual || getAudiovisual) && shortcut?.op === 'label')
         ? null
         : shortcut
     if (action?.op === 'stop') return '已停止'
@@ -239,10 +241,12 @@ export class Control {
         trace({ event: 'observation', app: frame.app, turn, changed, frame: digest })
         lastDispatch = undefined
       }
+      const evidence = getAudiovisual ? getAudiovisual() : audiovisual
       trace({
         event: 'model_input',
-        audioSamples: audiovisual?.samples,
-        videoFrames: audiovisual?.frames,
+        audioSamples: evidence?.samples,
+        videoFrames: evidence?.frames,
+        audioPending: evidence?.pending,
         turn,
         app: frame.app,
         width: frame.width,
@@ -255,7 +259,14 @@ export class Control {
       const t = performance.now()
       let decision
       try {
-        decision = await this.brain.plan({ goal, context, history, ...frame, audiovisual, signal })
+        decision = await this.brain.plan({
+          goal,
+          context,
+          history,
+          ...frame,
+          audiovisual: evidence,
+          signal,
+        })
       } catch (error) {
         signal.throwIfAborted()
         if (!error.retryDecision || retryBudget === 0 || turn === 10) throw error
@@ -350,7 +361,8 @@ export class Control {
           (a.op === 'scroll' && first.op === 'scroll' && first.dy === a.dy))
       ) {
         trace({ event: 'early_duplicate', op: a.op, turn })
-        if (history.some((h) => h.error === 'already_executed')) throw Error('已完成前半句操作，未重复执行')
+        if (history.some((h) => h.error === 'already_executed'))
+          throw Error('已完成前半句操作，未重复执行')
         history.push({ op: a.op, error: 'already_executed' })
         continue
       }
