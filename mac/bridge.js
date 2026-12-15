@@ -52,7 +52,7 @@ export class Bridge extends EventEmitter {
 }
 
 export function speech(callback) {
-  const child = spawn('voice/.venv/bin/python', ['voice/asr.py'], {
+  const child = spawn('voice/.venv/bin/python', ['voice/asr.py', '--clock'], {
     cwd: root,
     stdio: ['pipe', 'pipe', 'inherit'],
   })

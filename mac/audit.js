@@ -16,6 +16,8 @@ import { join } from 'node:path'
 
 const privateFields = new Set([
   'image',
+  'jpeg',
+  'thumb',
   'image_url',
   'audio',
   'pcm',

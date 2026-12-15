@@ -19,11 +19,15 @@ final class Lights: NSObject {
   }
 }
 let listener = Lights()
-for (i, name) in ["厨房", "阳台", "卧室"].shuffled().enumerated() {
+let choices = ["厨房", "阳台", "卧室"].shuffled()
+let changing = CommandLine.arguments.contains("--changing")
+var buttons = [NSButton]()
+for (i, name) in choices.enumerated() {
   let b = NSButton(title: name, target: listener, action: #selector(Lights.light(_:)))
   b.bezelStyle = .regularSquare
   b.frame = NSRect(x: 36 + 195 * i, y: 120, width: 178, height: 72)
   b.font = .systemFont(ofSize: 22)
+  buttons.append(b)
   w.contentView!.addSubview(b)
 }
 let field = NSTextField(frame: NSRect(x: 36, y: 35, width: 568, height: 46))
@@ -34,6 +38,20 @@ w.center()
 w.makeKeyAndOrderFront(nil)
 w.makeFirstResponder(field)
 app.activate(ignoringOtherApps: true)
+if changing {
+  // A local test can rotate the controls while audio is streaming.
+  FileHandle.standardInput.readabilityHandler = { pipe in
+    let chunk = pipe.availableData
+    if chunk.isEmpty { pipe.readabilityHandler = nil; return }
+    DispatchQueue.main.async {
+      let updated = Array(choices.dropFirst()) + [choices[0]]
+      for (button, name) in zip(buttons, updated) { button.title = name }
+      status.stringValue = "房间顺序已调整"
+      print("rightmost:" + updated.last!)
+      fflush(stdout)
+    }
+  }
+}
 print("ready")
 fflush(stdout)
 app.run()

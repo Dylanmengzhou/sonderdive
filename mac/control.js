@@ -73,6 +73,7 @@ export class Control {
     {
       context = [],
       early = [],
+      audiovisual,
       wait,
       onQuestion,
       record = () => {},
@@ -149,7 +150,12 @@ export class Control {
     }
     const shortcut = answering ? null : localAction(goal, this.apps)
     // In a conversation, a request to enter text may refer to a prior result.
-    const action = context.length && shortcut?.op === 'type' ? null : shortcut
+    // A label can refer to a sensitive button. In AV mode resolve it
+    // against the current window, including the normal review decision.
+    const action =
+      (context.length && shortcut?.op === 'type') || (audiovisual && shortcut?.op === 'label')
+        ? null
+        : shortcut
     if (action?.op === 'stop') return '已停止'
     const history = early.map(({ op, app, name, dy }) => {
       remember({ kind: op === 'open' ? 'foreground' : 'dispatched', app, op, name })
@@ -235,6 +241,8 @@ export class Control {
       }
       trace({
         event: 'model_input',
+        audioSamples: audiovisual?.samples,
+        videoFrames: audiovisual?.frames,
         turn,
         app: frame.app,
         width: frame.width,
@@ -247,7 +255,7 @@ export class Control {
       const t = performance.now()
       let decision
       try {
-        decision = await this.brain.plan({ goal, context, history, ...frame, signal })
+        decision = await this.brain.plan({ goal, context, history, ...frame, audiovisual, signal })
       } catch (error) {
         signal.throwIfAborted()
         if (!error.retryDecision || retryBudget === 0 || turn === 10) throw error
@@ -342,8 +350,7 @@ export class Control {
           (a.op === 'scroll' && first.op === 'scroll' && first.dy === a.dy))
       ) {
         trace({ event: 'early_duplicate', op: a.op, turn })
-        if (history.some((h) => h.error === 'already_executed'))
-          throw Error('已完成前半句操作，未重复执行')
+        if (history.some((h) => h.error === 'already_executed')) throw Error('已完成前半句操作，未重复执行')
         history.push({ op: a.op, error: 'already_executed' })
         continue
       }

@@ -45,6 +45,14 @@ final class Recorder {
     }
     session.stop(completion)
   }
+
+  func videoFrame(_ request: Obj, completion: @escaping (Obj) -> Void) {
+    guard #available(macOS 15, *), let group = session as? CaptureGroup else {
+      completion(["error": "录屏未启动"])
+      return
+    }
+    group.video.read(request, completion: completion)
+  }
 }
 
 @MainActor
@@ -126,6 +134,8 @@ private final class CaptureGroup: NSObject, RecordingSession, SCStreamDelegate,
   private var stops = [(Obj) -> Void]()
   private var failure: String?
   private var stoppedAt: Int64?
+  let video = VideoFeed()
+  private var videoStopped = false
 
   func start(_ folder: URL, _ completion: @escaping (Obj) -> Void) {
     startup = completion
@@ -184,6 +194,11 @@ private final class CaptureGroup: NSObject, RecordingSession, SCStreamDelegate,
     if phase != .stopping {
       phase = .stopping
       stoppedAt = epochMs()
+      video.stop { [weak self] in
+        guard let self, self.phase == .stopping else { return }
+        self.videoStopped = true
+        self.advance()
+      }
       DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
         guard let self, self.phase == .stopping else { return }
         for track in self.tracks where !track.stopped {
@@ -207,6 +222,7 @@ private final class CaptureGroup: NSObject, RecordingSession, SCStreamDelegate,
   private func advance() {
     if phase == .starting && tracks.allSatisfy({ $0.capturing && $0.startedAt != nil }) {
       phase = .live
+      video.start(tracks.map { $0.id })
       let callback = startup
       startup = nil
       callback?(report())
@@ -224,7 +240,7 @@ private final class CaptureGroup: NSObject, RecordingSession, SCStreamDelegate,
       }
     }
     // stopCapture completion alone is not proof that the MP4 has been flushed.
-    if tracks.allSatisfy({ $0.stopped && $0.finalized }) { finish() }
+    if videoStopped && tracks.allSatisfy({ $0.stopped && $0.finalized }) { finish() }
   }
 
   private func finish() {

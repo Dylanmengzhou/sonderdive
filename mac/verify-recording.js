@@ -1,4 +1,5 @@
 import { Archive } from './archive.js'
+import { AVInput } from './av.js'
 import { Bridge } from './bridge.js'
 import { mkdtempSync, rmSync, readFileSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -13,6 +14,8 @@ process.umask(0o077)
 const base = mkdtempSync(join(tmpdir(), 'terra-check-'))
 const bridge = new Bridge(true)
 const a = new Archive({ base })
+const av = process.argv.includes('--av') ? new AVInput({ bridge, trace: () => {} }) : null
+const controller = new AbortController()
 try {
   const profile = await bridge.ask('permissions')
   assert.ok(profile.ax && profile.screen && profile.mic === 3)
@@ -21,9 +24,21 @@ try {
   console.timeEnd('application catalog')
   console.log('launch candidates', apps.length)
   assert.ok(apps.length)
+  await av?.warm()
   const recording = await bridge.ask('recordStart', { directory: a.directory })
   a.event(0, { event: 'recording', ...recording })
-  const onData = (chunk) => a.audio(chunk)
+  let started = false
+  const onData = (chunk) => {
+    a.audio(chunk)
+    if (!av) return
+    av.audio(chunk)
+    const time = { startSample: 0, endSample: a.bytes / 2 }
+    if (!started) {
+      av.begin(1, time)
+      started = true
+    }
+    av.advance(time)
+  }
   bridge.audio.on('data', onData)
   await bridge.ask('listen')
   await sleep(1150)
@@ -31,7 +46,22 @@ try {
   await sleep(1200)
   await bridge.ask('mute')
   bridge.audio.off('data', onData)
+  let evidence
+  if (av) {
+    const result = av.finish({ startSample: 0, endSample: a.bytes / 2 }, controller.signal)
+    result.catch(() => {})
+    // Stop recording before waiting on inference. Only local model counters
+    // are printed. No live recording reaches a controller or cloud service.
+    evidence = result
+    await av.turn?.chain
+  }
   const end = await bridge.ask('recordStop')
+  if (evidence) {
+    const { samples, frames } = await evidence
+    assert.equal(samples, a.bytes / 2)
+    assert.ok(frames > 0)
+    console.log('Local AV device check', { samples, frames })
+  }
   a.event(1, { event: 'recording_end', ...end })
   console.log(
     'recording',
@@ -39,10 +69,7 @@ try {
     a.bytes,
   )
   const html = await a.finish()
-  const events = readFileSync(join(a.directory, 'events.jsonl'), 'utf8')
-    .trim()
-    .split('\n')
-    .map(JSON.parse)
+  const events = readFileSync(join(a.directory, 'events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse)
   const audioOrigin = events.find((e) => e.event === 'mic_start').at
   console.log('audio delay ms', audioOrigin - recording.startedAt)
   for (const file of ['mic.wav', ...recording.displays.map((x) => x.filename)]) {
@@ -83,6 +110,8 @@ try {
     await browser.close()
   }
 } finally {
+  controller.abort()
+  av?.close()
   await bridge.ask('mute').catch(() => {})
   await bridge.ask('recordStop').catch(() => {})
   bridge.close()

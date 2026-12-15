@@ -53,7 +53,14 @@ function player() {
     starting: '开始',
     ready: '就绪',
     onset: '检测到说话',
-    model_input: '模型所见',
+    av_begin: '开始音视频输入',
+    av_input: '本机音视频采样',
+    av_encoded: 'MiniCPM 编码完成',
+    av_result: 'MiniCPM 音视频理解',
+    av_frame_missed: '视频采样中断',
+    av_failed: '音视频失败',
+    av_cancelled: '取消音视频输入',
+    model_input: 'Terra 所见',
     manual: '手动接管',
     dispatch: '发出操作',
     native_return: '系统回执',
@@ -86,7 +93,15 @@ function player() {
   const group = (e) =>
     e.event === 'utterance'
       ? 'voice'
-      : ['failure', 'interrupted', 'error', 'stale', 'review_expired', 'review_repeat'].includes(e.event)
+      : [
+            'av_failed',
+            'failure',
+            'interrupted',
+            'error',
+            'stale',
+            'review_expired',
+            'review_repeat',
+          ].includes(e.event)
         ? 'error'
         : [
               'decision',
@@ -94,6 +109,8 @@ function player() {
               'local',
               'dispatch',
               'native_return',
+              'av_input',
+              'av_result',
               'model_input',
               'early_dispatch',
               'early_executed',
@@ -117,6 +134,10 @@ function player() {
       Number.isFinite(a.x) ? '(' + a.x + ', ' + a.y + ')' : '',
       a.text,
       e.text,
+      e.summary,
+      Number.isFinite(e.samples) ? (e.samples / 16000).toFixed(2) + ' 秒原声' : '',
+      Number.isFinite(e.frames) ? e.frames + ' 帧视频' : '',
+      Number.isFinite(e.afterSpeechMs) ? '最终转写后 ' + e.afterSpeechMs + ' ms' : '',
       e.reason,
       e.result,
       e.state,
@@ -264,9 +285,7 @@ function player() {
     $(media.id + 'Status').textContent = ''
     media.src = './' + file
   }
-  displays.forEach((d, i) =>
-    $('display').add(new Option('显示器 ' + (i + 1) + ' · ' + d.file, String(i))),
-  )
+  displays.forEach((d, i) => $('display').add(new Option('显示器 ' + (i + 1) + ' · ' + d.file, String(i))))
   $('display').onchange = () => {
     const d = displays[$('display').selectedIndex]
     if (d) load(video, d.file, d.start)

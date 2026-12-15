@@ -60,7 +60,7 @@ export class Archive {
   event(request, event) {
     if (this.ended) return
     if (
-      ['model_input', 'review_required', 'review_verified', 'stale'].includes(event.event) &&
+      ['av_input', 'model_input', 'review_required', 'review_verified', 'stale'].includes(event.event) &&
       event.image
     ) {
       const hash = createHash('sha256').update(event.image).digest('hex')

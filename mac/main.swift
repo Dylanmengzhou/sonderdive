@@ -47,9 +47,9 @@ sessionInfo.font = .systemFont(ofSize: 12)
 sessionInfo.textColor = .secondaryLabelColor
 sessionInfo.lineBreakMode = .byTruncatingTail
 panel.contentView!.addSubview(sessionInfo)
-let title = NSTextField(labelWithString: "◉  Terra")
-title.frame = NSRect(x: 16, y: 68, width: 84, height: 24)
-title.font = .systemFont(ofSize: 16, weight: .semibold)
+let title = NSTextField(labelWithString: "Terra · 音视频")
+title.frame = NSRect(x: 13, y: 66, width: 87, height: 24)
+title.font = .systemFont(ofSize: 13, weight: .semibold)
 title.textColor = .systemMint
 panel.contentView!.addSubview(title)
 final class Actions: NSObject {
@@ -177,6 +177,7 @@ mic.onFailure = { message in emit(["event": "micError", "message": message]) }
         "bundle": f.bundleIdentifier ?? "",
       ])
     case "scene": reply(try Scene().summary)
+    case "videoFrame": recorder.videoFrame(r, completion: reply)
     case "snapshot":
       Task { @MainActor in
         do { reply(try await snapshot(r)) } catch {

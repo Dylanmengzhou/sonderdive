@@ -48,7 +48,7 @@ class PrefixPreview:
         return asr.get_result(self.stream).strip()
 
 
-def listen(source, publish=emit, *, preview=True):
+def listen(source, publish=emit, *, preview=True, clock=False):
     asr = sherpa_onnx.OnlineRecognizer.from_transducer(
         tokens=str(MODEL / 'tokens.txt'),
         encoder=str(MODEL / 'encoder.int8.onnx'),
@@ -63,8 +63,8 @@ def listen(source, publish=emit, *, preview=True):
     config.silero_vad.max_speech_duration = 30
     vad = sherpa_onnx.VoiceActivityDetector(config, buffer_size_in_seconds=35)
 
-    # Keep 384 ms before the onset so Silero's decision delay doesn't clip the
-    # first syllable. Do not run the large transducer during long silence.
+    # Keep up to 384 ms including the trigger frame. Coordinates always refer
+    # to real PCM samples, never the VAD padding or the ASR flush silence.
     pre = deque(maxlen=12)
     stream = None
     last = ''
@@ -80,19 +80,27 @@ def listen(source, publish=emit, *, preview=True):
                 audio = np.pad(audio, (0, WINDOW - len(audio)))
             vad.accept_waveform(audio)
             if stream is None:
-                pre.append(audio)
+                pre.append((samples - len(pcm), audio))
                 if not vad.is_speech_detected() and vad.empty():
                     continue
                 onset = samples
-                publish('onset', audioMs=0, flushing=False)
+                start = pre[0][0]
+                tick = start
+                publish('onset', audioMs=0, flushing=False,
+                        startSample=start, endSample=onset)
                 side = PrefixPreview() if preview else None
                 stream = asr.create_stream()
-                audio = np.concatenate(pre)
+                audio = np.concatenate([frame for _, frame in pre])
                 pre.clear()
             stream.accept_waveform(RATE, audio)
         if stream is None:
             return
         ended = not block or not vad.empty()
+        if clock and not ended and samples - tick >= 4096:
+            # Publish only consumed PCM. Bytes buffered in the stdin pipe
+            # might already belong to the next command.
+            tick = samples
+            publish('position', startSample=start, endSample=samples)
         if ended:
             # Drive the encoder through its right context immediately. Waiting
             # for live silence here adds ~1 s of end-of-speech latency.
@@ -121,6 +129,7 @@ def listen(source, publish=emit, *, preview=True):
                     publish('partial', text=guess, speculative=True, **timing)
         last = text
         if ended:
+            timing.update(startSample=start, endSample=samples)
             if text:
                 publish('final', text=text, **timing)
             else:
@@ -133,4 +142,4 @@ def listen(source, publish=emit, *, preview=True):
 
 
 if __name__ == '__main__':
-    listen(sys.stdin.buffer, preview='--no-preview' not in sys.argv)
+    listen(sys.stdin.buffer, preview='--no-preview' not in sys.argv, clock='--clock' in sys.argv)

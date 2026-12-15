@@ -140,12 +140,7 @@ export class SpeechStream {
         })
         .finally(() => {
           s.pending = undefined
-          if (
-            this.current === s &&
-            step.op === 'open' &&
-            s.attempts === 1 &&
-            s.actions[0]?.op === 'open'
-          )
+          if (this.current === s && step.op === 'open' && s.attempts === 1 && s.actions[0]?.op === 'open')
             this.schedule(s)
         })
     }, this.settleMs)
@@ -180,7 +175,10 @@ export class SpeechStream {
     // A manual action, ASR revision or endpoint can arrive while asking for the scene.
     if (this.current !== s || s.flushing || signal.aborted || identity(this.step(s)) !== identity(step))
       return
-    if (!s.attempts) this.beforeDispatch()
+    if (!s.attempts && this.beforeDispatch() === false) {
+      s.trace({ event: 'early_skipped', op, reason: 'awaiting_video', ms: elapsed(s) })
+      return
+    }
     s.attempts++
     const start = elapsed(s)
     s.trace({ event: 'early_dispatch', op, app: scene?.app, name: step.name, action: args, ms: start })

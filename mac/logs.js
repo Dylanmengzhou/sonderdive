@@ -72,8 +72,7 @@ class Reader {
             } catch {
               continue
             }
-            if (typeof event?.event === 'string' && typeof event.session === 'string')
-              await accept(event)
+            if (typeof event?.event === 'string' && typeof event.session === 'string') await accept(event)
           }
           cursor.pending = bytes.subarray(start)
         }
@@ -128,8 +127,10 @@ function format(e) {
       short(e.name),
       short(e.action ?? e.op),
       short(e.state),
-      short(e.reason ?? e.result ?? e.text),
+      short(e.reason ?? e.result ?? e.text ?? e.summary),
     )
+    if (e.event === 'av_result')
+      parts.push(e.frames + ' 帧', e.samples + ' 个样本', e.afterSpeechMs + ' ms')
     if (e.speculative) parts.push('预测文字')
     if (Number.isFinite(e.leadMs)) parts.push('早于最终转写 ' + e.leadMs + ' ms')
     if (e.frame) parts.push('帧 ' + short(e.frame, 16))

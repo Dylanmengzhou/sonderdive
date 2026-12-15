@@ -11,6 +11,7 @@ import { Archive, archiveRoot, ensureSpace } from './archive.js'
 import { runTurn } from './turn.js'
 import { ReviewGate } from './review.js'
 import { SpeechStream } from './stream.js'
+import { AVInput } from './av.js'
 
 process.umask(0o077)
 const secret = await readKey()
@@ -44,6 +45,8 @@ function trace(event, id = request) {
 }
 const show = (text, reviewId) =>
   bridge.send({ op: 'status', text, reviewId, listening, recording, turns: dialog.turns })
+const av = new AVInput({ bridge, trace })
+let preheatRelease
 const reviews = new ReviewGate({ dialog, trace, show })
 function cancel(reason) {
   if (active) {
@@ -61,6 +64,7 @@ function refresh() {
 function captureAudio(chunk) {
   try {
     archive?.audio(chunk)
+    if (listening) av.audio(chunk)
   } catch (error) {
     pause('录音中断 · ' + error.message)
   }
@@ -74,6 +78,7 @@ async function pause(message = '已暂停 · 继续语音可接着说') {
   ++generation
   listening = false
   stream.cancel('pause')
+  av.close()
   cancel('pause')
   reviews.empty()
   clearTimeout(idle)
@@ -127,18 +132,23 @@ const stream = new SpeechStream({
   apps,
   trace,
   show,
-  beforeDispatch: () => cancel('early_navigation'),
+  beforeDispatch: () => {
+    if (!av.connected) return false
+    cancel('early_navigation')
+  },
 })
 const control = new Control({ bridge, brain, apps, show, review, log: trace })
-async function command(goal) {
+async function command(goal, endpoint) {
   refresh()
   if (ignoredSpeech) {
+    av.cancel('manual')
     trace({ event: 'utterance', text: goal, role: 'ignored', reason: 'manual' }, speechRequest)
     reviews.empty()
     return
   }
   if (reviews.final(goal)) {
     stream.cancel('review')
+    av.cancel('review')
     return
   }
   cancel('speech')
@@ -151,8 +161,17 @@ async function command(goal) {
   const signal = controller.signal
   try {
     const early = stream.finish(goal)
-    const result = runTurn({ control, dialog, goal, signal, early, trace: (e) => trace(e, id) })
-    show('听到 · ' + goal)
+    const audiovisual = av.finish(endpoint, signal)
+    const result = runTurn({
+      control,
+      dialog,
+      goal,
+      signal,
+      early,
+      audiovisual,
+      trace: (e) => trace(e, id),
+    })
+    show('MiniCPM · 正在理解原声与视频 · ' + goal)
     const text = await result
     if (!signal.aborted) show(text)
   } catch (error) {
@@ -167,6 +186,7 @@ async function command(goal) {
 async function start() {
   if (stopping || exiting) return
   if (listening) return pause()
+  clearTimeout(preheatRelease)
   listening = true
   const id = ++generation
   show('正在检查录音、录屏和控制权限…')
@@ -177,6 +197,9 @@ async function start() {
     await bridge.ask('request')
     return
   }
+  show('正在加载本机 MiniCPM · 尚未开始录制')
+  await av.warm()
+  if (id !== generation) return
   archive = new Archive({ secret })
   trace({ event: 'starting', contextTurns: dialog.turns })
   recording = true
@@ -192,6 +215,15 @@ async function start() {
     }
   }, 5000)
   brain.warm()
+  // Ensure the initial SCStream has delivered a real window sample before
+  // advertising video readiness. Its bytes are discarded, not sent to Terra.
+  const firstVideo = await bridge.ask('videoFrame').catch((error) => {
+    trace({ event: 'av_frame_missed', reason: error.message })
+    return null
+  })
+  if (id !== generation) return
+  const videoReady = !!firstVideo?.jpeg
+  trace({ event: 'av_ready', videoReady })
   const recognizer = (asr = speech((e) => {
     if (id !== generation) return
     if (e.event === 'ready') {
@@ -199,7 +231,11 @@ async function start() {
         .then(() => {
           if (id !== generation) return
           trace({ event: 'ready' })
-          show('正在听 · 说出目标，按 Esc 暂停')
+          show(
+            videoReady
+              ? '正在听 · MiniCPM 原声 + 窗口视频 · Esc 暂停'
+              : '请切到要操作的窗口再说 · 当前没有窗口视频',
+          )
           refresh()
         })
         .catch((err) => {
@@ -209,11 +245,14 @@ async function start() {
       reviews.onset()
       ignoredSpeech = false
       speechRequest = reviews.spokenId ? request : request + 1
+      av.begin(speechRequest, e)
       if (!reviews.current && !dialog.question) stream.begin(speechRequest)
       refresh()
       brain.warm()
       trace({ event: 'onset', reviewId: reviews.spokenId }, speechRequest)
       if (!reviews.current) show('正在听…')
+    } else if (e.event === 'position') {
+      if (!ignoredSpeech) av.advance(e)
     } else if (e.event === 'partial') {
       trace({ ...e, reviewId: reviews.spokenId }, speechRequest)
       if (!reviews.current && !ignoredSpeech) {
@@ -221,9 +260,10 @@ async function start() {
         show(stream.caption(e.text))
       }
     } else if (e.event === 'final' && e.text?.trim()) {
-      command(e.text.trim())
+      command(e.text.trim(), e)
     } else if (e.event === 'empty' || e.event === 'final') {
       stream.cancel('empty')
+      av.cancel('empty')
       reviews.empty()
       trace({ event: 'empty_audio' })
       if (!reviews.current)
@@ -246,6 +286,7 @@ async function exit() {
   if (exiting) return
   exiting = true
   await pause()
+  av.close()
   dialog.clear()
   trace({ event: 'quit' })
   bridge.close()
@@ -275,10 +316,11 @@ bridge.on('event', ({ event, message, reviewId }) => {
     trace({ event: 'reset' })
     if (listening) pause('记忆已清空 · 录制已保存，点击开始语音')
     else show('记忆已清空 · 之前的本机回放仍保留')
-  } else if (event === 'takeover' && listening && (active || dialog.turns || stream.current)) {
+  } else if (event === 'takeover' && listening && (active || dialog.turns || stream.current || av.turn)) {
     if (dialog.hold) ignoredSpeech = true
     const changed = Boolean(active || stream.current) || dialog.lines.at(-1)?.boundary !== 'manual'
     stream.cancel('manual')
+    av.cancel('manual')
     cancel('manual')
     dialog.boundary('manual')
     if (changed) {
@@ -290,6 +332,7 @@ bridge.on('event', ({ event, message, reviewId }) => {
 bridge.on('closed', async () => {
   if (!exiting) {
     stream.cancel('closed')
+    av.close()
     cancel('closed')
     asr?.kill()
     brain.close()
@@ -305,5 +348,21 @@ process.on('SIGINT', exit)
 process.on('SIGTERM', exit)
 process.on('SIGHUP', exit)
 trace({ event: 'launch' })
-show('开启后在本机保存录屏、原声、转写和操作日志')
+show('正在预热 MiniCPM · 点击开始后录音录屏')
+av.warm()
+  .then(() => {
+    if (!listening && !exiting && !stopping) {
+      trace({ event: 'av_warm' })
+      show('MiniCPM 已就绪 · 开始后保存原声、录屏和操作日志')
+      preheatRelease = setTimeout(() => {
+        if (listening || exiting) return
+        av.close()
+        show('MiniCPM 待机 · 开始后加载模型并保存录音录屏')
+      }, 300000)
+      preheatRelease.unref()
+    }
+  })
+  .catch(() => {
+    if (!listening && !exiting && !stopping) show('本机模型未加载 · 点击开始语音重试')
+  })
 console.log('Terra Voice ready · ⌃⌥Space / Esc')
