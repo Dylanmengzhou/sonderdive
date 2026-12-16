@@ -244,30 +244,32 @@ pub(super) fn configured_request(args: &Value, shape: RequestShape, profile: &Pr
     }
     observation["partial"] = json!(partial);
     let mut content = vec![note(&observation.to_string())];
-    if let Some(initial) = args["initial"].as_str().filter(|s| !s.is_empty()) {
-        content.push(note(
-            "Original full screen before any input for this request.",
-        ));
-        content.push(photo(initial));
-        if !shape.compare {
-            content.push(note("Current full screen."));
-        }
-    }
-    if shape.compare {
-        for (label, key) in [
-            ("Reference", "reference"),
-            ("Most recent alternative", "alternative"),
-            ("Current detail", "detail"),
-        ] {
-            if let Some(jpeg) = visual[key]["jpeg"].as_str() {
-                content.push(note(&format!("{label} · {}", visual[key]["box"])));
-                content.push(photo(jpeg));
+    if !profile.text_only() {
+        if let Some(initial) = args["initial"].as_str().filter(|s| !s.is_empty()) {
+            content.push(note(
+                "Original full screen before any input for this request.",
+            ));
+            content.push(photo(initial));
+            if !shape.compare {
+                content.push(note("Current full screen."));
             }
         }
-        content.push(note("Current full screen. Use this coordinate system."));
-    }
-    if let Some(jpeg) = args["image"].as_str().filter(|s| !s.is_empty()) {
-        content.push(photo(jpeg));
+        if shape.compare {
+            for (label, key) in [
+                ("Reference", "reference"),
+                ("Most recent alternative", "alternative"),
+                ("Current detail", "detail"),
+            ] {
+                if let Some(jpeg) = visual[key]["jpeg"].as_str() {
+                    content.push(note(&format!("{label} · {}", visual[key]["box"])));
+                    content.push(photo(jpeg));
+                }
+            }
+            content.push(note("Current full screen. Use this coordinate system."));
+        }
+        if let Some(jpeg) = args["image"].as_str().filter(|s| !s.is_empty()) {
+            content.push(photo(jpeg));
+        }
     }
     let mut instructions = if partial {
         include_str!("preview.txt").trim_end().to_owned()
@@ -295,20 +297,18 @@ pub(super) fn configured_request(args: &Value, shape: RequestShape, profile: &Pr
         "input":[{"role":"user"}],
         "text":{"format":{"type":"json_schema","name":"mac_computer","strict":true,"schema":schema(shape.compare)}}
     });
-    if profile.effort != "auto" {
-        body["reasoning"] = json!({"effort":profile.effort});
+    if let Some(effort) = &profile.effort {
+        body["reasoning"] = json!({"effort":effort});
     }
     if profile.deep_reasoning() {
         body["max_output_tokens"] = json!(16384);
     }
-    if profile.provider == "openai" {
-        if profile.model == super::MODEL {
-            body["service_tier"] = json!("fast");
-        } else {
-            for item in &mut content {
-                if item["type"] == "input_image" {
-                    item["detail"] = json!("high");
-                }
+    if profile.provider == "openai"
+        && !(profile.official_responses() && profile.model == super::MODEL)
+    {
+        for item in &mut content {
+            if item["type"] == "input_image" {
+                item["detail"] = json!("high");
             }
         }
     }

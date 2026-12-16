@@ -1,12 +1,13 @@
 //! Wire adapters only. All providers share the same ordered action schema,
 //! incremental validator, cancellation boundary and final prefix check.
-use super::{stream::Stream, transport::Sse};
+use super::{Profile, stream::Stream, transport::Sse};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Api {
     Claude,
+    Chat,
     DeepSeek,
 }
 
@@ -14,6 +15,7 @@ impl Api {
     fn name(self) -> &'static str {
         match self {
             Self::Claude => "Claude",
+            Self::Chat => "Chat Completions",
             Self::DeepSeek => "DeepSeek",
         }
     }
@@ -35,34 +37,32 @@ impl Api {
                 request["system"] = json!(instructions);
                 request["output_config"] = json!({"format":{"type":"json_schema","schema":format}});
                 if let Some(level) = effort {
-                    ensure!(
-                        matches!(level, "low" | "medium" | "high" | "xhigh" | "max"),
-                        "Claude 推理档位不受支持"
-                    );
                     request["thinking"] = json!({"type":"adaptive"});
                     request["output_config"]["effort"] = json!(level);
                 }
             }
-            Self::DeepSeek => {
-                // JSON mode enforces an object but not its shape or key order.
+            Self::Chat | Self::DeepSeek => {
+                // Compatible endpoints don't uniformly support strict schemas.
                 // Describe the very same contract that Stream validates locally.
                 let system = format!(
                     "{instructions}\nReturn only a JSON object matching the following JSON Schema. Emit every required key in schema order, with actions last. No Markdown.\n{schema}"
                 );
                 messages.push(json!({"role":"system","content":system}));
-                request["response_format"] = json!({"type":"json_object"});
-                match effort {
-                    None => {}
-                    Some("none") => request["thinking"] = json!({"type":"disabled"}),
-                    Some(level @ ("low" | "high" | "max")) => {
-                        request["thinking"] = json!({"type":"enabled"});
+                if self == Self::DeepSeek {
+                    request["response_format"] = json!({"type":"json_object"});
+                }
+                if let Some(level) = effort {
+                    if self == Self::DeepSeek && level == "none" {
+                        request["thinking"] = json!({"type":"disabled"});
+                    } else {
+                        if self == Self::DeepSeek {
+                            request["thinking"] = json!({"type":"enabled"});
+                        }
                         request["reasoning_effort"] = json!(level);
                     }
-                    _ => bail!("DeepSeek 推理档位不受支持"),
                 }
             }
         }
-        let text_only = self == Self::DeepSeek && model == "deepseek-v4-pro";
         let mut content = body
             .pointer_mut("/input/0/content")
             .context("缺少桌面信息")?
@@ -73,7 +73,6 @@ impl Api {
             match part["type"].as_str() {
                 Some("input_text") => part["type"] = json!("text"),
                 Some("input_image") => {
-                    ensure!(!text_only, "该模型只接受文字，请先启用本机画面识别");
                     let Value::String(mut data) = part["image_url"].take() else {
                         bail!("缺少画面")
                     };
@@ -88,8 +87,11 @@ impl Api {
                             *part = json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg"}});
                             part["source"]["data"] = Value::String(data);
                         }
-                        Self::DeepSeek => {
-                            *part = json!({"type":"image_url","image_url":{"detail":"original"}});
+                        Self::Chat | Self::DeepSeek => {
+                            *part = json!({"type":"image_url","image_url":{}});
+                            if self == Self::DeepSeek {
+                                part["image_url"]["detail"] = json!("original");
+                            }
                             part["image_url"]["url"] = Value::String(data);
                         }
                     }
@@ -97,7 +99,7 @@ impl Api {
                 _ => bail!("不支持的桌面信息"),
             }
         }
-        if text_only {
+        if self != Self::Claude && parts.iter().all(|p| p["type"] == "text") {
             let lines = parts
                 .iter()
                 .map(|p| p["text"].as_str().context("缺少桌面文字"))
@@ -200,7 +202,7 @@ impl Message {
     }
 
     fn event(&mut self, data: &[u8], stream: &mut Stream<'_>) -> Result<Option<Value>> {
-        if self.api == Api::DeepSeek && data == b"[DONE]" {
+        if self.api != Api::Claude && data == b"[DONE]" {
             return self.complete();
         }
         let chunk: Value = serde_json::from_slice(data)
@@ -233,23 +235,23 @@ impl Message {
                 Some("message_stop") => return self.complete(),
                 _ => return Ok(None),
             },
-            Api::DeepSeek => {
+            Api::Chat | Api::DeepSeek => {
                 self.metadata(&chunk);
-                let choices = chunk["choices"]
-                    .as_array()
-                    .context("DeepSeek 缺少响应内容")?;
+                let choices = chunk["choices"].as_array().context("缺少模型响应内容")?;
                 if choices.is_empty() && chunk["usage"].is_object() {
                     return Ok(None);
                 }
                 ensure!(
                     choices.len() == 1 && choices[0]["index"] == 0 && !self.stopped,
-                    "DeepSeek 响应顺序无效"
+                    "{} 响应顺序无效",
+                    self.api.name()
                 );
                 let first = &choices[0];
                 if !first["finish_reason"].is_null() {
                     ensure!(
                         first["finish_reason"] == "stop",
-                        "DeepSeek 未正常结束本轮动作"
+                        "{} 未正常结束本轮动作",
+                        self.api.name()
                     );
                     self.stopped = true;
                 }
@@ -268,12 +270,12 @@ impl Message {
 
 pub(super) async fn exchange(
     client: &reqwest::Client,
-    provider: &str,
-    key: &str,
+    profile: &Profile,
     body: Value,
     stream: &mut Stream<'_>,
 ) -> Result<Value> {
-    let api = match provider {
+    let api = match profile.provider.as_str() {
+        "chat" => Api::Chat,
         "anthropic" => Api::Claude,
         "deepseek" => Api::DeepSeek,
         _ => bail!("未知模型提供方"),
@@ -281,16 +283,17 @@ pub(super) async fn exchange(
     let name = api.name();
     let body = api.request(body)?;
     let mut message = Message::new(api, body["model"].as_str().context("未指定模型")?);
-    let request = match api {
-        Api::Claude => client
-            .post("https://api.anthropic.com/v1/messages")
-            .header("anthropic-version", "2026-10-21")
-            .header("x-api-key", key),
-        Api::DeepSeek => client
-            .post("https://api.deepseek.com/chat/completions")
-            .bearer_auth(key),
+    let mut request = client.post(profile.endpoint.url.clone());
+    if api == Api::Claude {
+        request = request.header("anthropic-version", "2026-10-21");
     }
-    .json(&body);
+    if !profile.key.is_empty() {
+        request = match api {
+            Api::Claude => request.header("x-api-key", &profile.key),
+            Api::DeepSeek | Api::Chat => request.bearer_auth(&profile.key),
+        };
+    }
+    let request = request.json(&body);
     drop(body);
     // Use the planner's no-redirect client and never forward arbitrary errors
     // or remote response bodies to the archive, panel or model.
@@ -332,7 +335,7 @@ mod tests {
     fn body(provider: &str, model: &str, effort: &str) -> Value {
         let args = json!({"width":800,"height":600,"image":"jpg","goal":"窗口在哪里？"});
         let profile = Profile::parse(json!({
-            "provider":provider,"model":model,"effort":effort,"apiKey":"local-fixture"
+            "provider":provider,"baseUrl":"https://fixture.invalid/v1","model":model,"effort":effort,"sendEffort":effort!="auto","apiKey":"local-fixture","screenInput":if model == "deepseek-v4-pro" {"ocr"} else {"image"}
         }))
         .unwrap();
         protocol::configured_request(&args, RequestShape::from_args(&args), &profile)
@@ -383,9 +386,8 @@ mod tests {
                 "data:image/jpeg;base64,jpg"
             );
         }
-        let mut pro = body("deepseek", "deepseek-v4-pro", "none");
-        assert!(Api::DeepSeek.request(pro.clone()).is_err());
-        pro["input"][0]["content"].as_array_mut().unwrap().pop();
+        let pro = body("deepseek", "deepseek-v4-pro", "none");
+        assert!(!pro.to_string().contains("data:image/"));
         let native = Api::DeepSeek.request(pro).unwrap();
         assert_eq!(native["thinking"]["type"], "disabled");
         assert!(native.get("reasoning_effort").is_none());
@@ -415,7 +417,7 @@ mod tests {
         prefix.pop();
         prefix.push_str(&format!(",\"actions\":[{action}"));
         let suffix = r#",{"op":"wait"}]}"#;
-        for api in [Api::Claude, Api::DeepSeek] {
+        for api in [Api::Claude, Api::DeepSeek, Api::Chat] {
             let seen = Mutex::new(Vec::new());
             let emit = |v| seen.lock().unwrap().push(v);
             let mut stream = Stream::new(shape, &emit);
@@ -435,7 +437,7 @@ mod tests {
                 Api::Claude => {
                     json!({"type":"content_block_delta","delta":{"type":"text_delta","text":text}})
                 }
-                Api::DeepSeek => {
+                Api::Chat | Api::DeepSeek => {
                     json!({"model":"actual","choices":[{"index":0,"delta":{"content":text}}]})
                 }
             };
@@ -444,7 +446,7 @@ mod tests {
                     send(json!({"type":"message_start","message":{"model":"actual","usage":{"input_tokens":3}}}).to_string());
                     json!({"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"PRIVATE"}})
                 }
-                Api::DeepSeek => {
+                Api::Chat | Api::DeepSeek => {
                     json!({"choices":[{"index":0,"delta":{"reasoning_content":"PRIVATE"}}]})
                 }
             };
@@ -460,7 +462,7 @@ mod tests {
                     json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}),
                     json!({"type":"message_stop"}).to_string(),
                 ),
-                Api::DeepSeek => (
+                Api::Chat | Api::DeepSeek => (
                     json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"total_tokens":8}}),
                     "[DONE]".to_owned(),
                 ),

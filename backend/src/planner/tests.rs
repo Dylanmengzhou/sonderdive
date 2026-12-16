@@ -29,20 +29,6 @@ fn delta(text: &str) -> Value {
 }
 
 #[test]
-fn settings_select_only_one_official_key() {
-    let mut settings = json!({"providers":[
-        {"type":"openai","baseUrl":"https://example.com/v1","apiKey":"wrong"},
-        {"type":"custom","apiKey":"wrong"},
-        {"type":"openai","apiKey":"one"},
-        {"type":"openai","apiKey":"one","baseUrl":"https://api.openai.com/v1"}
-    ]});
-    assert_eq!(official_key(&settings).unwrap(), "one");
-    settings["providers"][2]["apiKey"] = json!("two");
-    assert!(official_key(&settings).is_err());
-    assert!(official_key(&json!({"providers":[]})).is_err());
-}
-
-#[test]
 fn requests_keep_the_schema_and_filter_auxiliary_audio_metadata() {
     let mut a = args();
     a["audiovisual"] = json!({"summary":"页面可见","frames":3,"samples":1000,"pcm":"secret"});
@@ -53,7 +39,7 @@ fn requests_keep_the_schema_and_filter_auxiliary_audio_metadata() {
     a["image"] = json!("current");
     let request = protocol::request(&a, RequestShape::from_args(&a));
     assert_eq!(request["model"], "gpt-6.2-sol");
-    assert_eq!(request["reasoning"]["effort"], "low");
+    assert!(request.get("reasoning").is_none());
     assert_eq!(request["store"], false);
     let schema = &request["text"]["format"]["schema"];
     let ops = &schema["properties"]["actions"];
@@ -482,7 +468,7 @@ fn selection_routes_the_model_effort_vision_and_never_the_key() {
         ("anthropic", "claude-sonnet-5-5", "xhigh"),
     ] {
         let p = Profile::parse(
-            json!({"provider":provider,"model":model,"effort":effort,"apiKey":"test-key"}),
+            json!({"provider":provider,"baseUrl":"https://fixture.invalid/v1","model":model,"effort":effort,"sendEffort":effort!="auto","apiKey":"test-key"}),
         )
         .unwrap();
         let mut input = args();
@@ -493,7 +479,7 @@ fn selection_routes_the_model_effort_vision_and_never_the_key() {
             body["reasoning"]["effort"].as_str(),
             (effort != "auto").then_some(effort)
         );
-        assert_eq!(body["service_tier"].is_string(), model == MODEL);
+        assert!(body.get("service_tier").is_none());
         assert_eq!(p.public()["screenInput"], "image");
         assert!(
             !body.to_string().contains("test-key") && !p.public().to_string().contains("test-key")
@@ -502,12 +488,12 @@ fn selection_routes_the_model_effort_vision_and_never_the_key() {
     for (provider, model, effort) in [
         ("unknown", MODEL, "low"),
         ("openai", "sk-key", "high"),
-        ("anthropic", "claude-opus-4-8", "none"),
-        ("deepseek", "deepseek-flash", "xhigh"),
+        ("anthropic", "claude-opus-4-8", "bad\nlevel"),
+        ("deepseek", "deepseek-flash", "bad value"),
     ] {
         assert!(
             Profile::parse(
-                json!({"provider":provider,"model":model,"effort":effort,"apiKey":"fake"})
+                json!({"provider":provider,"baseUrl":"https://fixture.invalid/v1","model":model,"effort":effort,"sendEffort":effort!="auto","apiKey":"fake"})
             )
             .is_err()
         );
@@ -550,7 +536,234 @@ async fn synthetic_model_request() -> Result<()> {
     );
     println!(
         "Planner {:?} / {} returned a validated answer",
-        planner.profile.model, planner.profile.effort
+        planner.profile.model,
+        planner.profile.effort.as_deref().unwrap_or("omitted")
     );
     Ok(())
+}
+
+#[test]
+fn profiles_preserve_explicit_choices_and_exclude_private_fields() {
+    let mut raw = json!({
+        "provider":"openai", "baseUrl":"https://models.example.org/team/v1/",
+        "model":"lab/voice-demo:8b@fast+v2", "apiKey":"planner-secret",
+        "volcKey":"speech-secret", "effort":"auto", "sendEffort":true, "screenInput":"ocr"
+    });
+    let p = Profile::parse(raw.clone()).unwrap();
+    assert!(!p.official_responses());
+    assert_eq!(p.volc_key.as_deref(), Some("speech-secret"));
+    assert_eq!(
+        p.endpoint.url.as_str(),
+        "https://models.example.org/team/v1/responses"
+    );
+    let a = json!({"image":"private", "initial":"private", "screenText":[{"text":"toolbar"}],
+        "visual":{"detail":{"jpeg":"private"}, "reference":{"jpeg":"private"}}});
+    let body = protocol::configured_request(&a, RequestShape::from_args(&a), &p);
+    assert_eq!(body["reasoning"]["effort"], "auto");
+    assert_eq!(body["model"], raw["model"]);
+    assert!(body.to_string().contains("toolbar"));
+    for private in [
+        "models.example.org",
+        "planner-secret",
+        "speech-secret",
+        "private",
+    ] {
+        assert!(!body.to_string().contains(private));
+        assert!(!p.public().to_string().contains(private));
+    }
+    raw["effort"] = json!("high");
+    raw["sendEffort"] = json!(false);
+    raw["model"] = json!(MODEL);
+    raw["screenInput"] = json!("image");
+    let p = Profile::parse(raw.clone()).unwrap();
+    assert!(!p.deep_reasoning());
+    let body = protocol::configured_request(&a, shape(), &p);
+    assert!(body.get("reasoning").is_none() && body.get("service_tier").is_none());
+    assert_eq!(body["input"][0]["content"][2]["detail"], "high");
+    raw["baseUrl"] = json!("https://api.openai.com/v1/responses/");
+    assert!(Profile::parse(raw.clone()).unwrap().official_responses());
+    for (k, v) in [("model", ""), ("screenInput", "any")] {
+        let mut bad = raw.clone();
+        bad[k] = json!(v);
+        assert!(Profile::parse(bad).is_err());
+    }
+}
+
+#[test]
+fn local_endpoints_are_key_optional_and_invalid_credentials_never_fall_back() {
+    let mut missing =
+        json!({"provider":"openai","apiKey":"fake","model":"test","sendEffort":false});
+    assert!(Profile::parse(missing.clone()).is_err());
+    missing["baseUrl"] = Value::Null;
+    assert!(Profile::parse(missing).is_err());
+    for raw in [
+        "http://127.0.0.1:8081/api",
+        "http://[::1]:9292/v1",
+        "http://localhost/v1",
+    ] {
+        let p = Profile::parse(json!({"provider":"chat","baseUrl":raw,"model":"test:1"})).unwrap();
+        assert!(p.endpoint.local && p.key.is_empty() && p.effort.is_none());
+    }
+    for raw in [
+        "",
+        "http://127.0.0.1:0/v1",
+        "nonsense",
+        "http://localhost.example/v1",
+        "http://127.0.0.1.example/v1",
+        "https://name:password@models.example/v1",
+        "https://@models.example",
+        "https://models.example/v1?secret=abc",
+        "https://models.example/v1#fragment",
+        "https:///wrong",
+        "file:///tmp/config",
+        "https://models.example/v1/messages",
+    ] {
+        let p = Profile::parse(
+            json!({"provider":"openai","baseUrl":raw,"apiKey":"fake","model":"test"}),
+        );
+        assert!(p.is_err(), "unexpected endpoint {raw}");
+    }
+    assert!(
+        Profile::parse(json!({"provider":"chat","baseUrl":"https://example.com","model":"test"}))
+            .is_err()
+    );
+}
+
+async fn serve_once(listener: &TcpListener, reply: &str) -> (String, Value) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let (connection, _) = listener.accept().await.unwrap();
+    let mut reader = BufReader::new(connection);
+    let mut header = String::new();
+    while !header.ends_with("\r\n\r\n") {
+        assert!(reader.read_line(&mut header).await.unwrap() > 0);
+    }
+    let len = header
+        .lines()
+        .find_map(|s| {
+            let (k, v) = s.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse::<usize>().unwrap())
+        })
+        .unwrap();
+    let mut bytes = vec![0; len];
+    reader.read_exact(&mut bytes).await.unwrap();
+    reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+    (header, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn custom_streams_contact_only_the_selected_endpoint_with_the_selected_effort() {
+    for (provider, suffix, level, send, key) in [
+        ("openai", "responses", "auto", true, "fake"),
+        ("chat", "chat/completions", "none", true, "fake"),
+        ("chat", "chat/completions", "", false, ""),
+        ("anthropic", "messages", "turbo-2", true, "fake"),
+        ("deepseek", "chat/completions", "new.high", true, "fake"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut base = format!("http://{}/gateway/v1", listener.local_addr().unwrap());
+        if provider == "chat" {
+            base.push_str("/chat/completions/");
+        }
+        let profile = Profile::parse(json!({
+            "provider":provider,"baseUrl":base,"model":"alias:2","apiKey":key,
+            "effort":level,"sendEffort":send,"screenInput":"image","volcKey":"speech-secret"
+        }))
+        .unwrap();
+        assert!(!profile.official_responses());
+        let planner = Planner::configured(Arc::new(profile));
+        planner.warm().await;
+        let text = json!({"actions":[{"op":"done","text":"ok","focus":null}]}).to_string();
+        let mut data = String::new();
+        let events = match provider {
+            "openai" => vec![
+                delta(&text),
+                json!({"type":"response.completed","response":response(&text)}),
+            ],
+            "anthropic" => vec![
+                json!({"type":"content_block_delta","delta":{"type":"text_delta","text":text}}),
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+                json!({"type":"message_stop"}),
+            ],
+            _ => vec![
+                json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":"stop"}]}),
+            ],
+        };
+        for event in events {
+            data.push_str(&format!("data: {event}\n\n"));
+        }
+        data.push_str("data: [DONE]\n\n");
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+            data.len(),
+            data
+        );
+        let mut a = args();
+        a["image"] = json!("img");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let request = planner.plan(a, move |piece| tx.send(piece).unwrap());
+        let ((header, body), result) = timeout(Duration::from_secs(5), async {
+            tokio::join!(serve_once(&listener, &reply), request)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap()["incomplete"], false);
+        assert_eq!(rx.recv().await.unwrap()["text"], "ok");
+        assert!(rx.recv().await.is_none());
+        assert!(header.starts_with(&format!("POST /gateway/v1/{suffix} HTTP/")));
+        assert!(!header.contains("speech-secret"));
+        let header = header.to_ascii_lowercase();
+        if key.is_empty() {
+            assert!(!header.contains("authorization:") && !header.contains("x-api-key:"));
+        } else if provider == "anthropic" {
+            assert!(header.contains("x-api-key: fake"));
+        } else {
+            assert!(header.contains("authorization: bearer fake"));
+        }
+        assert_eq!(body["model"], "alias:2");
+        let effort = match provider {
+            "openai" => &body["reasoning"]["effort"],
+            "anthropic" => &body["output_config"]["effort"],
+            _ => &body["reasoning_effort"],
+        };
+        assert_eq!(effort.as_str(), send.then_some(level));
+        if provider == "chat" {
+            assert!(body.get("thinking").is_none());
+            assert!(
+                body["messages"][1]["content"][1]["image_url"]
+                    .get("detail")
+                    .is_none()
+            );
+        }
+        assert!(!body.to_string().contains("speech-secret"));
+    }
+}
+
+#[tokio::test]
+async fn redirects_never_resend_secrets_or_report_private_urls() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/private", listener.local_addr().unwrap());
+    let p = Profile::parse(
+        json!({"provider":"chat","baseUrl":endpoint,"model":"lab","apiKey":"fixture"}),
+    )
+    .unwrap();
+    let planner = Planner::configured(Arc::new(p));
+    let response = format!(
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: {endpoint}/other\r\nContent-Length: 0\r\n\r\n"
+    );
+    let (_, result) = timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            serve_once(&listener, &response),
+            planner.plan(args(), |_| panic!("unexpected action"))
+        )
+    })
+    .await
+    .unwrap();
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("307") && !error.contains("private") && !error.contains("fixture"));
+    assert!(
+        timeout(Duration::from_millis(40), listener.accept())
+            .await
+            .is_err()
+    );
 }

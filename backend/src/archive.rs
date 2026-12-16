@@ -34,6 +34,8 @@ const PRIVATE: &[&str] = &[
     "headers",
     "authorization",
     "apiKey",
+    "volcKey",
+    "baseUrl",
     "screenshot",
     "clipboard",
     "token",

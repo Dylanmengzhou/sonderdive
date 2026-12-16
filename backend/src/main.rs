@@ -5,7 +5,7 @@ use std::{
     path::Path,
     time::Duration,
 };
-use terra_backend::{Bridge, bundle_contents, desktop, speech};
+use terra_backend::{Bridge, bundle_contents, desktop};
 
 /// Finder's Swift process gives the helper two owned, connected sockets. Adopt
 /// them before starting the runtime so the descriptors cannot be Tokio's own.
@@ -51,7 +51,7 @@ fn main() -> Result<()> {
             let root = std::env::home_dir()
                 .context("无法定位用户目录")?
                 .join("Library/Application Support/Terra");
-            let result = desktop::run(bridge.clone(), native, speech::read_volc_key(), root).await;
+            let result = desktop::run(bridge.clone(), native, root).await;
             if let Err(err) = &result {
                 bridge.send(serde_json::json!({"op":"launchError","message":err.to_string()}));
             }
@@ -59,16 +59,9 @@ fn main() -> Result<()> {
             let _ = tokio::time::timeout(Duration::from_secs(3), writer).await;
             return result;
         }
-        let volc = speech::read_volc_key();
         let (bridge, native, child) =
             Bridge::spawn(Path::new("mac/bin/terra"), false).context("请先构建 Swift 面板")?;
-        let result = desktop::run(
-            bridge,
-            native,
-            volc,
-            std::env::current_dir()?.join(".debug"),
-        )
-        .await;
+        let result = desktop::run(bridge, native, std::env::current_dir()?.join(".debug")).await;
         let _ = tokio::time::timeout(Duration::from_secs(3), child).await;
         result
     })

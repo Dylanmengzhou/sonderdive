@@ -16,18 +16,33 @@
 
 运行中撤销任一权限会暂停操作、尝试保存当前回放并显示权限窗口。三项都可用后窗口自动收起，回到待机，点花朵才能开始或继续。
 
-## 更换模型
+## 首次配置模型
 
-右键花朵或程序坞的 Terra 图标，选择「模型设置…」。缺权限时也能设置。打开设置会先暂停语音、保存本机回放。选择服务商、模型和推理强度，点「保存」，下次开始聆听时生效，无需重启。两条并行规划通道共用本次选择。切换后保留当前会话，若不想把旧上下文发给新服务商，可在再次聆听前先点「清空记忆」。
+Terra 独立管理自己的模型与语音识别设置。首次安装模型列表为空，旧版借用其他应用的配置不会自动导入。没有启用模型时，点击开始聆听会在录音录屏前提示配置。右键花朵或程序坞图标，打开「模型设置…」。缺少系统权限时也能添加模型。聆听中打开设置会先暂停并保存当前回放。
 
-- 默认沿用 GPT-6.2 Sol 和低档推理。OpenAI 走 Responses，DeepSeek 走 Chat Completions，Claude 走 Anthropic Messages。三家使用各自的官方 HTTPS 接口和密钥。无可用凭据时打开设置，不会改用其他服务商。
-- 可选预设模型或自定义官方模型 ID。自定义模型需要支持图像输入、流式输出以及对应的 JSON 输出方式。「默认」让服务商选择推理强度。低档适合快速操作，高档可能更慢、消耗更多。各服务商的可选档位见 [OpenAI](https://developers.openai.com/api/docs/guides/reasoning)、[DeepSeek](https://api-docs.deepseek.com/guides/thinking_mode/) 和 [Claude](https://platform.claude.com/docs/en/build-with-claude/effort)。
-- [DeepSeek Flash 支持图像，V4 Pro 只支持文字](https://api-docs.deepseek.com/quick_start/pricing/)。V4 Pro 使用 Mac 的 Vision 从同一帧中识别文字和位置，再连同任务上下文发送。涉及颜色、插图和无文字图标时，优先使用支持图像的模型。所有模式的本机录屏、录音和回放保持不变。
-- 密钥可选择从 Sonder 读取，或在密码框中输入并保存到本机钥匙串。只匹配当前服务商的唯一官方凭据，包括 DeepSeek 官方的 Anthropic 兼容入口。第三方网关密钥不会发给官方接口。偏好设置中只保存服务商、模型、档位和密钥来源。
+1. 点左栏的「＋」，填写显示名称（可选）和准确的模型 ID。允许相同模型 ID 连接不同的服务。
+2. 选择接口协议，填写 API 根地址或完整路径。远程服务使用 HTTPS。本机回环地址可用 HTTP，例如 `http://127.0.0.1:11434/v1`。接口地址不要带用户名、密码或查询参数。
+3. 填写 API 密钥，本机免密服务可留空。密钥分开保存在 macOS 钥匙串。换地址或协议需要重新填写，删除配置会删除该配置的密钥。普通偏好设置只存模型参数与密钥是否存在。
+4. 视觉模型选「直接发图」。纯文字模型选「本机识字」，Terra 会用 Vision 提取当前帧的文字和位置。此模式不能可靠判断图形或颜色。本地回放仍会录制屏幕。
+5. 可用「添加档位」创建任意多个推理档位。每行左侧选择，右侧可修改名称和服务端接受的值。删除已选档位、清空列表或选「不传推理参数」都会省略推理字段。档位名仅用于显示，接口值可以与名称不同。
+6. 点「保存并启用」。已有活动模型时可以只保存新条目，之后从左栏选中并点「启用模型」。勾号表示当前启用的条目。下次聆听时两条规划通道同时使用该配置，无需重启。
+
+| 接口协议 | 自动补全的路径 | 推理参数 |
+| --- | --- | --- |
+| 兼容 Chat Completions | `/chat/completions` | `reasoning_effort` |
+| [OpenAI Responses](https://developers.openai.com/api/docs/guides/reasoning) | `/responses` | `reasoning.effort` |
+| [Anthropic Messages](https://platform.claude.com/docs/en/build-with-claude/effort) | `/messages` | `output_config.effort`，选档时同时请求自适应思考 |
+| [DeepSeek Chat](https://api-docs.deepseek.com/guides/thinking_mode/) | `/chat/completions` | `reasoning_effort`，`none` 会关闭思考 |
+
+完整路径不会重复补全。服务需要兼容所选协议、流式响应及 JSON 动作格式。保存设置不会发送测试请求，也不会验证指定模型是否支持某个档位。更换服务后会继续使用当前会话的上下文。如需隔离，在再次聆听前点「清空记忆」。
+
+## 语音识别
+
+在「模型设置」左下角选择「语音识别」。默认在本机转写，不依赖云端语音账户。可切换到火山引擎并填写独立的语音密钥，保存后下次聆听生效。切回本机模式会停止向语音服务发送音频，可以单独移除语音密钥。转写结果仍会交给已启用的规划模型。
 
 ## 边听边操作
 
-- 本机保留麦克风原声和连续屏幕视频。火山引擎和本地 X-ASR 同步识别，本机临时文字可启动推理。语音按 64 ms 分包，主识别器返回支持这段内容的中间结果后就能执行，不要求用户先说完。缺少火山凭据、断线或最终转写超时会回退本机识别。
+- 本机保留麦克风原声和连续屏幕视频。启用火山引擎后会和本地 X-ASR 同步识别，本机临时文字可启动推理。语音按 64 ms 分包，主识别器返回支持这段内容的中间结果后就能执行，不要求用户先说完。缺少火山凭据、断线或最终转写超时会回退本机识别。
 - ScreenCaptureKit 持续采集活动显示器，最高 12 fps。每轮规划从流中取清晰画面，长边最多 1440 像素，附指针坐标。选择屏幕时即使拿不到常规应用窗口，也能使用鼠标所在显示器。Terra 接收按需提取的图像，连续视频保存在本机。
 - 本地 MiniCPM-o 4.5 在说话时编码 16 kHz 音频与对齐的屏幕帧，画面缩至 640 × 480 以内。语句结束后生成的摘要可补充后续规划。摘要延迟或不可用时，Terra 仍可以用识别文字和最新画面操作。面板启动时预热本机模型，此时不开麦、不录屏。
 - 桌面版由所选模型决定下一步。桌面入口只给它一套鼠标键盘操作，包括移动、点击、双击、右击、滚动、沿路径拖动、组合键和 Unicode 输入。没有按网站、应用或绘图需求分流。模型可以等待画面、回忆、询问缺失信息或报告结果。
@@ -46,10 +61,10 @@
 
 ## 会话与数据
 
-本项目独立运行，只读本机 `~/.sonder/settings.json` 的官方模型提供方配置和 `speech.apiKey`。云服务会消耗对应账号额度。
+模型和语音识别分别使用用户在 Terra 中配置的服务，云服务会消耗对应账号额度。
 
-- 语音活动检测选出的语音段、部分前文和热词会发往火山引擎，可能包含环境声。每句本地分段约 30 秒，可连续说多句。识别上下文会从整个会话选取最近和相关内容，按[火山接口的上下文要求](https://docs.volcengine.com/docs/doubao-voice/hot-words-and-context?lang=zh)控制单次请求大小。详见 `asr_context` 与 `asr_fallback` 事件。
-- 转写、任务上下文、动作记录、可用的本机摘要和活动显示器画面（V4 Pro 为本地识别的文字及位置）会发给当前选择的模型服务商。画面可能包含其他窗口、通知、聊天、账号等敏感信息。请在合适的桌面和环境下开启。
+- 仅在启用火山引擎时，语音活动检测选出的语音段、部分前文和热词会发往火山引擎，可能包含环境声。每句本地分段约 30 秒，可连续说多句。识别上下文会从整个会话选取最近和相关内容，按[火山接口的上下文要求](https://docs.volcengine.com/docs/doubao-voice/hot-words-and-context?lang=zh)控制单次请求大小。详见 `asr_context` 与 `asr_fallback` 事件。
+- 转写、任务上下文、动作记录、可用的本机摘要和活动显示器画面（本机识字模式为屏幕文字及位置）会发给当前选择的模型服务商。画面可能包含其他窗口、通知、聊天、账号等敏感信息。请在合适的桌面和环境下开启。
 - 暂停和手动接管保留本次会话，包含指令、追问、操作与反馈。Terra 每轮收到近期上下文和早期索引，可以按编号回看。退出或清空记忆后不会从回放自动恢复，磁盘上的调试文件仍会保留。
 
 ## 调试和回放
@@ -58,16 +73,17 @@
 
 - `replay.html` 可按时间查看语音、规划、操作、屏幕画面和错误，需和媒体文件放在同一目录。
 - `display-*.mp4` 记录各显示器和光标，H.264 最高 24 fps。`mic.wav` 为 16 kHz 单声道麦克风原声，不含独立的系统音轨。
-- `events.jsonl` 的 `starting.planner`、`live_plan` 和 `model_input` 记录所选服务商、模型、推理档位和屏幕输入方式。文件还保存中间转写、最终转写、规划与动作回执。`frame-*.jpg` 保存模型看到的画面。`live_plan` 是说话中开始规划，`dispatch` 是发出输入，`native_return` 代表系统已接收，实际效果需核对随后的画面。`visual_assessment` 记录每次比较和保留的版本，`observation` 包含区域变化和轨迹覆盖，`reconcile` 标明需要核对的旧识别结果。`speech_final.leadMs` 相对最终转写，`speechLeadMs` 相对本机语音检测估计的尾音，正数代表提前，负数代表滞后。尾音时间会受设备缓冲和语音检测误差影响。判断是否真的早于话音结束，请对照原声。
+- `events.jsonl` 的 `starting.planner`、`live_plan` 和 `model_input` 记录所选服务商、模型、推理档位和屏幕输入方式。文件还保存中间转写、最终转写、规划与动作回执。`frame-*.jpg` 保存本地取样的画面。`live_plan` 是说话中开始规划，`dispatch` 是发出输入，`native_return` 代表系统已接收，实际效果需核对随后的画面。`visual_assessment` 记录每次比较和保留的版本，`observation` 包含区域变化和轨迹覆盖，`reconcile` 标明需要核对的旧识别结果。`speech_final.leadMs` 相对最终转写，`speechLeadMs` 相对本机语音检测估计的尾音，正数代表提前，负数代表滞后。尾音时间会受设备缓冲和语音检测误差影响。判断是否真的早于话音结束，请对照原声。
 - `tail -f .debug/voice.jsonl` 实时查看原始事件。可选 Node.js 工具 `npm run logs -- --follow` 提供格式化显示，`npm run logs -- --request 3 --json` 查最新进程的第 3 条请求。快捷索引 `.debug/voice.jsonl` 达 4 MiB 轮换并保留上一份。各段录制不自动清理，磁盘可用空间低于 1 GiB 时停止。清理请先退出，再按需处理整个 `.debug` 目录。
 
 ## 构建与验证
 
-使用 Apple Silicon Mac、macOS 15+、Xcode 命令行工具、近期稳定版 Rust 和 uv。在项目目录运行 `bash voice/setup.sh`、`bash mac/build.sh` 和 `cargo build --release --locked --manifest-path backend/Cargo.toml`。`./mac/run.sh` 在缺少编译产物或源码有更新时自动构建。本机音视频模型约 6.3 GiB，按 [MiniCPM 说明](minicpm/README.md) 在其目录下载与编译。桌面入口无需打开 MiniCPM 网页。
+当前桌面版支持 Mac。使用 Apple Silicon Mac、macOS 15+、Xcode 命令行工具、近期稳定版 Rust 和 uv。在项目目录运行 `bash voice/setup.sh`、`bash mac/build.sh` 和 `cargo build --release --locked --manifest-path backend/Cargo.toml`。`./mac/run.sh` 在缺少编译产物或源码有更新时自动构建。本机音视频模型约 6.3 GiB，按 [MiniCPM 说明](minicpm/README.md) 在其目录下载与编译。桌面入口无需打开 MiniCPM 网页。
 
 安装应用前，准备好上面的语音和 MiniCPM 环境，退出 Terra，再运行 `bash mac/package-app.sh`。也可以指定已存在的父目录，例如 `bash mac/package-app.sh "$HOME/Applications"`。脚本会在目标磁盘构建、进行本机签名并验证，再整体替换旧版应用。当前内置的 Python 运行库要求 macOS 26.0 及以上。应用包含约 6.6 GiB 的运行文件和模型，不包含个人数据或密钥。此构建用于本机，未作 Developer ID 签名和公证。
 
 - 打包时自动检查权限状态变化、模型选择和凭据隔离、中英文屏幕文字识别、长连接通信和浮卡位置。用模拟权限检查真实窗口和浮窗可运行 `swiftc -swift-version 5 -parse-as-library mac/{PanelOrb,ReplyPlacement,ReplyCard,Permissions,PermissionWindow,Panel,app/tests/PermissionWindowTest}.swift -o mac/bin/test-permissions && mac/bin/test-permissions`。要在 Mac 上验证实际窗口的显示、滚动和关闭，在项目目录运行 `swiftc -swift-version 5 -parse-as-library mac/ReplyPlacement.swift mac/ReplyCard.swift mac/app/tests/ReplyCardTest.swift -o mac/bin/test-reply && mac/bin/test-reply`，需先用 `bash mac/build.sh` 创建目录。
+- 需要云服务的开发测试和旧版命令行实验使用显式环境变量 `TERRA_OPENAI_API_KEY` 和 `TERRA_VOLC_API_KEY`，分别用于 OpenAI 和火山语音。正式应用不会从环境变量读取密钥。请勿将密钥写入源码或提交到仓库。
 - `cargo test --locked --manifest-path backend/Cargo.toml --test reply -- --ignored --nocapture` 使用合成色块和文字问题验证 Sol 的目标定位，消耗云端额度。不会访问桌面或麦克风。
 - `cargo test --locked --manifest-path backend/Cargo.toml` 运行 Rust 离线测试和 Swift 无界面通信测试，需先构建原生程序。
 - `cargo test --locked --manifest-path backend/Cargo.toml --lib desktop::fixture::synthetic_session -- --ignored --nocapture` 使用系统合成中文和测试图片，调用真实火山识别、Sol 和本地 MiniCPM，消耗云端额度。测试进程只连接模拟桌面，不访问实际麦克风、屏幕和鼠标。

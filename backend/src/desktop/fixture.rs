@@ -50,13 +50,17 @@ async fn synthetic_session() -> Result<()> {
     let (statuses, mut ui) = mpsc::unbounded_channel();
     let seq = AtomicU64::new(1);
     let key = crate::planner::read_key()?;
+    let volc = std::env::var("TERRA_VOLC_API_KEY")
+        .ok()
+        .filter(|k| !k.trim().is_empty())
+        .context("测试需要设置 TERRA_VOLC_API_KEY")?;
     let bridge = Bridge::mock(move |request| match request["op"].as_str().unwrap_or("") {
         "status" => {
             let _ = statuses.send(request);
             json!({})
         }
         "modelProfile" => {
-            json!({"provider":"openai","model":crate::planner::MODEL,"effort":"low","apiKey":key})
+            json!({"provider":"openai","baseUrl":"https://api.openai.com/v1","model":crate::planner::MODEL,"effort":"low","apiKey":key,"volcKey":volc})
         }
         "permissions" => json!({"ax":true,"screen":true}),
         "front" => json!({"app":"Fixture"}),
@@ -66,10 +70,9 @@ async fn synthetic_session() -> Result<()> {
         "computer" => json!({"ok":false,"posted":false,"reason":"隔离测试不允许真实输入"}),
         _ => json!({}),
     });
-    let volc = speech::read_volc_key().context("缺少火山识别配置")?;
     let (tx, rx) = mpsc::channel(64);
     let log_dir = tmp.path().join("debug");
-    let task = tokio::spawn(run(bridge, rx, Some(volc), log_dir.clone()));
+    let task = tokio::spawn(run(bridge, rx, log_dir.clone()));
     let scenario = async {
         let mut result = None;
         while let Some(s) = ui.recv().await {

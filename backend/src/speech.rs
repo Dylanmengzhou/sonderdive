@@ -20,12 +20,6 @@ const RING_BYTES: usize = 40 * 16000 * 2;
 const PACKET_SAMPLES: u64 = 1024;
 type Events = mpsc::UnboundedSender<Value>;
 
-pub fn read_volc_key() -> Option<String> {
-    let settings = std::env::home_dir()?.join(".sonder/settings.json");
-    let config = std::fs::read(settings).ok()?;
-    protocol::key(&serde_json::from_slice(&config).ok()?)
-}
-
 pub struct Speech {
     audio: mpsc::Sender<(Instant, Vec<u8>)>,
     context: watch::Sender<Context>,

@@ -12,90 +12,112 @@ use anyhow::{Context, Result, bail, ensure};
 use protocol::RequestShape;
 pub(crate) use protocol::reply_focus;
 use serde_json::{Value, json};
-use std::{collections::HashSet, fs, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use stream::Stream;
 use tokio::{sync::Mutex, time::timeout};
 use transport::Socket;
 
 pub const MODEL: &str = "gpt-6.2-sol";
 
-fn official_key(settings: &Value) -> Result<String> {
-    let keys: HashSet<_> = settings["providers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|p| {
-            p["type"] == "openai"
-                && (p["baseUrl"].is_null()
-                    || p["baseUrl"] == ""
-                    || p["baseUrl"] == "https://api.openai.com/v1")
-        })
-        .filter_map(|p| p["apiKey"].as_str())
-        .filter(|key| !key.trim().is_empty())
-        .collect();
-    ensure!(
-        keys.len() == 1,
-        "需要在 Sonder 配置中找到唯一的官方 OpenAI 密钥"
-    );
-    Ok(keys.into_iter().next().unwrap().to_owned())
-}
-
+/// Explicit opt-in for integration fixtures. The desktop never consults the
+/// environment for a planner key: the native profile owns that choice.
 pub fn read_key() -> Result<String> {
-    let file = std::env::home_dir()
-        .context("用户主目录不可用")?
-        .join(".sonder/settings.json");
-    let raw = fs::read(file).context("无法读取 Sonder 设置")?;
-    let settings = serde_json::from_slice(&raw).context("Sonder 设置无效")?;
-    official_key(&settings)
+    std::env::var("TERRA_OPENAI_API_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .context("测试需要设置 TERRA_OPENAI_API_KEY")
 }
 
-// No Debug/Serialize: a profile exists only on the local control channel and
+// No Debug/Serialize: profiles exist only on the local control channel and
 // inside one listening session. Receipts use explicit public fields below.
-#[derive(Clone, serde::Deserialize)]
+#[derive(Clone)]
 pub(crate) struct Profile {
-    pub provider: String,
-    pub model: String,
-    pub effort: String,
-    #[serde(rename = "apiKey")]
+    provider: String,
+    model: String,
+    effort: Option<String>,
     pub key: String,
+    pub volc_key: Option<String>,
+    endpoint: transport::Endpoint,
+    ocr: bool,
 }
 
 impl Profile {
     pub(crate) fn parse(raw: Value) -> Result<Self> {
-        let profile: Self =
-            serde_json::from_value(raw).context("请在模型设置中选择服务商和模型")?;
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Wire {
+            provider: String,
+            model: String,
+            #[serde(default)]
+            effort: String,
+            send_effort: Option<bool>,
+            #[serde(default)]
+            api_key: String,
+            volc_key: Option<String>,
+            base_url: String,
+            screen_input: Option<String>,
+        }
+        let p: Wire = serde_json::from_value(raw)
+            .map_err(|_| anyhow::anyhow!("请在模型设置中检查提供方和模型"))?;
+        let endpoint = transport::Endpoint::new(&p.provider, &p.base_url)?;
         ensure!(
-            !profile.key.is_empty()
-                && profile.key.len() <= 4096
-                && profile.key.bytes().all(|b| b.is_ascii_graphic()),
+            (!p.api_key.is_empty() || endpoint.local)
+                && p.api_key.len() <= 4096
+                && p.api_key.bytes().all(|b| b.is_ascii_graphic()),
             "请检查模型密钥"
         );
         ensure!(
-            !profile.model.is_empty()
-                && profile.model.len() <= 128
-                && !profile.model.starts_with("sk-")
-                && profile
-                    .model
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)),
+            !p.model.is_empty()
+                && p.model.len() <= 256
+                && !p.model.starts_with("sk-")
+                && !p.model.contains("://")
+                && p.model
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || ".-_/+:@".contains(c)),
             "模型 ID 无效"
         );
-        let levels: &[&str] = match profile.provider.as_str() {
-            "openai" => &[
-                "auto", "none", "minimal", "low", "medium", "high", "xhigh", "max",
-            ],
-            "deepseek" => &["auto", "none", "low", "high", "max"],
-            "anthropic" => &["auto", "low", "medium", "high", "xhigh", "max"],
-            _ => bail!("不支持的模型服务"),
+        if let Some(key) = &p.volc_key {
+            ensure!(
+                key.len() <= 4096 && key.bytes().all(|b| b.is_ascii_graphic()),
+                "请检查语音识别密钥"
+            );
+        }
+        let send = p.send_effort.unwrap_or(!p.effort.is_empty());
+        if send {
+            ensure!(
+                !p.effort.is_empty()
+                    && p.effort.len() <= 64
+                    && !p.effort.starts_with("sk-")
+                    && p.effort
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c)),
+                "请检查推理档位"
+            );
+        }
+        let ocr = match p.screen_input.as_deref() {
+            Some("ocr") => true,
+            Some("image") => false,
+            None => false,
+            _ => bail!("请检查屏幕输入方式"),
         };
-        ensure!(levels.contains(&profile.effort.as_str()), "请检查推理档位");
-        Ok(profile)
+        Ok(Self {
+            provider: p.provider,
+            model: p.model,
+            effort: send.then_some(p.effort),
+            key: p.api_key,
+            volc_key: p.volc_key.filter(|s| !s.is_empty()),
+            endpoint,
+            ocr,
+        })
+    }
+    fn official_responses(&self) -> bool {
+        self.provider == "openai" && self.endpoint.url.as_str() == transport::OPENAI_RESPONSES
     }
     pub(crate) fn deep_reasoning(&self) -> bool {
-        matches!(self.effort.as_str(), "high" | "xhigh" | "max")
+        matches!(self.effort.as_deref(), Some("high" | "xhigh" | "max"))
     }
     pub(crate) fn text_only(&self) -> bool {
-        self.provider == "deepseek" && self.model == "deepseek-v4-pro"
+        self.ocr
     }
     pub(crate) fn public(&self) -> Value {
         json!({"provider":self.provider,"model":self.model,"effort":self.effort,
@@ -117,8 +139,12 @@ impl Planner {
         Self::configured(Arc::new(Profile {
             provider: "openai".into(),
             model: MODEL.into(),
-            effort: "low".into(),
+            effort: None,
             key,
+            volc_key: None,
+            endpoint: transport::Endpoint::new("openai", transport::OPENAI_RESPONSES)
+                .expect("valid built-in Responses URL"),
+            ocr: false,
         }))
     }
     pub(crate) fn configured(profile: Arc<Profile>) -> Self {
@@ -143,7 +169,7 @@ impl Planner {
         if self.mock.is_some() {
             return;
         }
-        if self.profile.provider != "openai" || self.profile.key.is_empty() {
+        if !self.profile.official_responses() || self.profile.key.is_empty() {
             return;
         }
         let mut idle = self.socket.lock().await;
@@ -165,7 +191,14 @@ impl Planner {
             return Ok(json!({"model":MODEL,"incomplete":false}));
         }
         let shape = RequestShape::from_args(&args);
-        ensure!(!self.profile.key.is_empty(), "未选择模型");
+        ensure!(
+            !self.profile.key.is_empty() || self.profile.endpoint.local,
+            "未选择模型"
+        );
+        ensure!(
+            !self.profile.text_only() || args["screenText"].is_array(),
+            "未收到本机识别的屏幕文字"
+        );
         let body = protocol::configured_request(&args, shape, &self.profile);
         drop(args);
         let mut stream = Stream::new(shape, &emit);
@@ -189,16 +222,11 @@ impl Planner {
     async fn exchange(&self, mut body: Value, stream: &mut Stream<'_>) -> Result<Value> {
         if self.profile.provider != "openai" {
             let client = self.client().await?;
-            return providers::exchange(
-                client,
-                &self.profile.provider,
-                &self.profile.key,
-                body,
-                stream,
-            )
-            .await;
+            return providers::exchange(client, &self.profile, body, stream).await;
         }
-        let socket = {
+        let socket = if !self.profile.official_responses() {
+            None
+        } else {
             let mut idle = self.socket.lock().await;
             match idle.take() {
                 Some(socket) => Some(socket),
@@ -217,14 +245,18 @@ impl Planner {
             ensure!(!stream.committed(), "OpenAI WebSocket 已断开");
             stream.restart();
         }
-        transport::http(self.client().await?, &self.profile.key, body, stream).await
+        transport::http(self.client().await?, &self.profile, body, stream).await
     }
     async fn client(&self) -> Result<&reqwest::Client> {
         self.http
             .get_or_try_init(|| async {
-                reqwest::Client::builder()
+                let mut client = reqwest::Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
-                    .build()
+                    .retry(reqwest::retry::never());
+                if self.profile.endpoint.local {
+                    client = client.no_proxy();
+                }
+                client.build()
             })
             .await
             .context("无法建立模型连接")

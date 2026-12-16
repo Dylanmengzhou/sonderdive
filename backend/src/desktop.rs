@@ -73,9 +73,9 @@ impl Desktop {
     }
     fn status(&self, phase: &str, text: &str, caption: &str) -> Value {
         let notice = if self.volc.is_some() {
-            "火山识别 · 语音、上下文和屏幕帧上云 · 本机录音录屏"
+            "火山识别 · 指令和屏幕信息交给所选模型 · 本机录音录屏"
         } else {
-            "本机识别 · 指令和屏幕帧上云 · 本机录音录屏"
+            "本机识别 · 指令和屏幕信息交给所选模型 · 本机录音录屏"
         };
         json!({"op":"status","text":text,"phase":phase,"caption":caption,"notice":notice,"turns":self.computer.dialog.turns,"listening":self.listening(),"recording":self.archive.is_some()})
     }
@@ -157,8 +157,14 @@ impl Desktop {
         self.post(async move { Ok(Update::Configured(choice.await.and_then(Profile::parse))) });
         Ok(())
     }
-    fn start_recording(&mut self, profile: Profile) -> Result<()> {
+    fn start_recording(&mut self, mut profile: Profile) -> Result<()> {
         self.log.protect(&profile.key)?;
+        // The speech credential belongs only to the local speech lane. Never
+        // forward it to a custom model, even when both are selected together.
+        self.volc = profile.volc_key.take();
+        if let Some(key) = &self.volc {
+            self.log.protect(key)?;
+        }
         let selection = profile.public();
         self.phase = Phase::Starting;
         self.computer.configure(profile);
@@ -167,7 +173,7 @@ impl Desktop {
         let dir = self.log.start()?;
         self.archive = Some(dir.clone());
         self.log.event(
-            json!({"event":"starting","mode":"computer","planner":selection,"contextTurns":self.computer.dialog.turns}),
+            json!({"event":"starting","mode":"computer","planner":selection,"speech":if self.volc.is_some() {"volcengine"} else {"local"},"contextTurns":self.computer.dialog.turns}),
         );
         self.show("starting", "正在启动屏幕视频流和语音…", "");
         let started = self.bridge.request("recordStart", json!({"directory":dir}));
@@ -224,6 +230,7 @@ impl Desktop {
         self.phase = Phase::Saving;
         self.release = None;
         self.speech = None;
+        self.volc = None;
         self.av.close();
         let idle = Computer::idle(self.bridge.clone(), self.log.clone());
         let previous = std::mem::replace(&mut self.computer, idle);
@@ -460,12 +467,7 @@ impl Desktop {
     }
 }
 
-pub async fn run(
-    bridge: Bridge,
-    mut native: mpsc::Receiver<Native>,
-    volc: Option<String>,
-    root: PathBuf,
-) -> Result<()> {
+pub async fn run(bridge: Bridge, mut native: mpsc::Receiver<Native>, root: PathBuf) -> Result<()> {
     use tokio::signal::unix::{SignalKind, signal};
     let (mut term, mut hup, mut interrupt) = (
         signal(SignalKind::terminate())?,
@@ -474,14 +476,13 @@ pub async fn run(
     );
     let (mut exiting, mut closed) = (false, false);
     let (errors, mut failures) = mpsc::unbounded_channel();
-    let secrets = volc.iter().cloned().collect();
-    let log = Log::new(root, secrets, errors)?;
+    let log = Log::new(root, vec![], errors)?;
     let (tx, mut updates) = mpsc::unbounded_channel();
     let computer = Computer::idle(bridge.clone(), log.clone());
     let av = Av::new(bridge.clone(), log.trace());
     let mut app = Desktop {
         bridge,
-        volc,
+        volc: None,
         log,
         computer,
         av,

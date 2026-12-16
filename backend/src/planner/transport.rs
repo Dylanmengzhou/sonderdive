@@ -1,4 +1,4 @@
-use super::stream::Stream;
+use super::{Profile, stream::Stream};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -9,7 +9,66 @@ use tokio_tungstenite::{
     tungstenite::{Message, client::IntoClientRequest},
 };
 
-const URL: &str = "https://api.openai.com/v1/responses";
+pub(super) const OPENAI_RESPONSES: &str = "https://api.openai.com/v1/responses";
+
+#[derive(Clone)]
+pub(super) struct Endpoint {
+    pub url: reqwest::Url,
+    pub local: bool,
+}
+
+impl Endpoint {
+    pub fn new(provider: &str, raw: &str) -> Result<Self> {
+        let suffix = match provider {
+            "openai" => "/responses",
+            "deepseek" | "chat" => "/chat/completions",
+            "anthropic" => "/messages",
+            _ => bail!("不支持的模型接口"),
+        };
+        let invalid = "请检查模型接口地址";
+        ensure!(
+            raw.len() <= 2048
+                && !raw.contains('\\')
+                && !raw.chars().any(|c| c.is_control() || c.is_whitespace()),
+            invalid
+        );
+        let authority = raw
+            .split_once("://")
+            .map(|(_, s)| s.split('/').next().unwrap_or_default())
+            .context(invalid)?;
+        ensure!(!authority.is_empty() && !authority.contains('@'), invalid);
+        let mut url = reqwest::Url::parse(raw).map_err(|_| anyhow::anyhow!(invalid))?;
+        ensure!(
+            url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && url.host().is_some()
+                && url.port() != Some(0),
+            invalid
+        );
+        let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+        ensure!(
+            url.scheme() == "https" || (url.scheme() == "http" && local),
+            "远程模型接口必须使用 HTTPS"
+        );
+        let path = url.path().trim_end_matches('/');
+        let target = if path.ends_with(suffix) {
+            path.to_owned()
+        } else {
+            ensure!(
+                !["/chat/completions", "/messages", "/responses"]
+                    .iter()
+                    .any(|s| path.ends_with(s)),
+                "接口地址与所选协议不匹配"
+            );
+            format!("{path}{suffix}")
+        };
+        url.set_path(&target);
+        Ok(Self { url, local })
+    }
+}
+
 const WS: &str = "wss://api.openai.com/v1/responses";
 pub(super) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -160,14 +219,16 @@ impl Sse {
 
 pub(super) async fn http(
     client: &reqwest::Client,
-    key: &str,
+    profile: &Profile,
     mut body: Value,
     stream: &mut Stream<'_>,
 ) -> Result<Value> {
     body["stream"] = Value::Bool(true);
-    let mut response = client
-        .post(URL)
-        .bearer_auth(key)
+    let mut request = client.post(profile.endpoint.url.clone());
+    if !profile.key.is_empty() {
+        request = request.bearer_auth(&profile.key);
+    }
+    let mut response = request
         .json(&body)
         .send()
         .await

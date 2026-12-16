@@ -1,22 +1,12 @@
-import { readFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
-
 export const model = 'gpt-6.1-terra'
 
 // Never inherit a third-party OpenAI-compatible endpoint or forward this key to a page.
-export async function readKey() {
-  const settings = JSON.parse(await readFile(join(homedir(), '.sonder/settings.json'), 'utf8'))
-  const keys = new Set(
-    settings.providers
-      .filter(
-        (p) =>
-          p.type === 'openai' && (!p.baseUrl || p.baseUrl === 'https://api.openai.com/v1') && p.apiKey,
-      )
-      .map((p) => p.apiKey),
-  )
-  if (keys.size !== 1) throw Error('需要在 Sonder 配置中找到唯一的官方 OpenAI 密钥')
-  return [...keys][0]
+export async function readKey(env = process.env) {
+  const value = env.TERRA_OPENAI_API_KEY
+  const key = typeof value === 'string' ? value.trim() : ''
+  if (!key || [...key].some((c) => c < '!' || c > '~'))
+    throw Error('请为演示脚本设置有效的 TERRA_OPENAI_API_KEY')
+  return key
 }
 
 const str = { type: 'string' }

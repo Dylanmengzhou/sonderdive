@@ -1,7 +1,4 @@
 import { randomUUID } from 'node:crypto'
-import { readFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
 import { gzipSync, gunzipSync } from 'node:zlib'
 import WebSocket from 'ws'
 
@@ -9,24 +6,13 @@ const endpoint = 'wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async'
 const resource = 'volc.seedasr.sauc.duration'
 const limit = 512 * 1024
 
-// Never accept a destination from settings. The speech provider (not the
-// generic OpenAI-compatible model provider) holds the Doubao Speech key.
-export async function readVolcKey(path = join(homedir(), '.sonder/settings.json')) {
-  try {
-    const { speech } = JSON.parse(await readFile(path, 'utf8'))
-    const key = speech?.apiKey?.trim()
-    if (typeof speech?.model?.endpoint !== 'string') throw Error()
-    const url = new URL(speech.model.endpoint)
-    if (
-      key &&
-      url.protocol === 'https:' &&
-      url.origin === 'https://openspeech.bytedance.com' &&
-      !url.username &&
-      !url.password
-    )
-      return key
-  } catch {}
-  throw Error('Sonder 未配置火山语音密钥')
+// Speech demos only use the dedicated key for the fixed endpoint below.
+export async function readVolcKey(env = process.env) {
+  const value = env.TERRA_VOLC_API_KEY
+  const key = typeof value === 'string' ? value.trim() : ''
+  if (!key || [...key].some((c) => c < '!' || c > '~'))
+    throw Error('请为语音实验设置有效的 TERRA_VOLC_API_KEY')
+  return key
 }
 
 export function openVolc(key) {

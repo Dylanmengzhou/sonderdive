@@ -9,7 +9,7 @@
 
 ## 数据与运行方式
 
-本目录和原有 Terra、Sonder 的启动入口与配置分开。模型为 [OpenBMB GGUF](https://huggingface.co/openbmb/MiniCPM-o-4_5-gguf) 的 Q4_K_M 主模型和 F16 视觉、音频编码器，权重约 6.32 GiB。使用 [llama.cpp-omni](https://github.com/OpenBMB/llama.cpp-omni) 和 Metal。本机运行不需要 API 密钥。
+本目录使用独立的启动入口与配置。模型为 [OpenBMB GGUF](https://huggingface.co/openbmb/MiniCPM-o-4_5-gguf) 的 Q4_K_M 主模型和 F16 视觉、音频编码器，权重约 6.32 GiB。使用 [llama.cpp-omni](https://github.com/OpenBMB/llama.cpp-omni) 和 Metal。本机运行不需要 API 密钥。
 
 服务仅监听 127.0.0.1:19745。模型通过标准输入输出连接，不另外开启 HTTP 端口。窗口与声音由用户授权，停止录音时关闭共享和麦克风。原生编码器需要文件路径，因此每次请求在系统临时目录写入私有 WAV/JPEG，编码完成后删除。若强制终止进程或系统崩溃，可能留下临时文件。页面保留上次输入用于回放，刷新可清除。服务日志只用于排查启动故障，不保存用户录音或截屏。
 

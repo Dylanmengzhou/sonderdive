@@ -3,34 +3,21 @@ import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import { gunzipSync, gzipSync } from 'node:zlib'
 
-// Replace both side-effecting imports before loading the protocol. Never
-// pass a path to the real settings or instantiate a real client in this suite.
+// Do not instantiate a real client in this suite.
 const source = new URL('./volc-protocol.js?offline', import.meta.url).href
-const stubs = new Map([
-  [
-    'node:fs/promises',
-    `export async function readFile(file) {
-    if (typeof file?.fixture !== 'string') throw Error('Blocked non-fixture settings')
-    return file.fixture
-  }`,
-  ],
-  [
-    'ws',
-    `export default class SocketStub {
-    constructor(url, options) { this.url = url; this.options = options }
-  }`,
-  ],
-])
+let mocked = false
 const hooks = registerHooks({
   resolve(specifier, context, next) {
-    if (context.parentURL !== source || !stubs.has(specifier)) return next(specifier, context)
-    const code = stubs.get(specifier)
-    stubs.delete(specifier)
+    if (context.parentURL !== source || specifier !== 'ws') return next(specifier, context)
+    mocked = true
+    const code = `export default class SocketStub {
+      constructor(url, options) { this.url = url; this.options = options }
+    }`
     return { url: 'data:text/javascript,' + encodeURIComponent(code), shortCircuit: true }
   },
 })
 const api = await import(source).finally(() => hooks.deregister())
-assert.equal(stubs.size, 0, 'protocol mocks must both be installed')
+assert.ok(mocked, 'protocol socket mock must be installed')
 const { audioPacket, configPacket, readPacket, readVolcKey, openVolc } = api
 const marker = 'PRIVATE_FIXTURE'
 const limit = 512 * 1024
@@ -203,34 +190,13 @@ test('malformed provider JSON and gzip use fixed diagnostics without echoing pay
   assert.throws(() => readPacket(bogusGzip), { message: 'invalid_payload' })
 })
 
-const official = 'https://openspeech.bytedance.com'
-const settings = (endpoint, apiKey = '  mock-speech  ') => ({
-  fixture: JSON.stringify({ speech: { apiKey, model: { endpoint } }, providers: [{ apiKey: marker }] }),
-})
-
-test('only the official HTTPS speech configuration supplies credentials', async () => {
-  const key = await readVolcKey(settings(official + '/api/v3/tts/unidirectional'))
-  assert.equal(key, 'mock-speech')
-  const bad = [
-    settings('http://openspeech.bytedance.com'),
-    settings('wss://openspeech.bytedance.com'),
-    settings('blob:' + official + '/opaque'),
-    settings(official + '.example.org'),
-    settings(official + ':444'),
-    settings(official + '@example.org'),
-    settings('https://user@openspeech.bytedance.com'),
-    settings('https://:password@openspeech.bytedance.com'),
-    settings('https://user:password@openspeech.bytedance.com'),
-    settings([official]),
-    settings('not a URL ' + marker),
-    settings(official, '   '),
-    settings(official, 42),
-    { fixture: JSON.stringify({ providers: [{ apiKey: marker }] }) },
-    { fixture: marker + ' broken settings' },
-    {}, // Simulated read failure.
-  ]
-  for (const file of bad) {
-    await assert.rejects(readVolcKey(file), { message: 'Sonder 未配置火山语音密钥' })
+test('speech demos require their dedicated key and never echo invalid input', async () => {
+  const env = { TERRA_OPENAI_API_KEY: marker }
+  assert.equal(await readVolcKey({ ...env, TERRA_VOLC_API_KEY: '  mock-speech  ' }), 'mock-speech')
+  for (const value of [undefined, '   ', 42, marker + '\nheader', 'bad key']) {
+    await assert.rejects(readVolcKey({ ...env, TERRA_VOLC_API_KEY: value }), {
+      message: '请为语音实验设置有效的 TERRA_VOLC_API_KEY',
+    })
   }
 })
 

@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { run } from './loop.js'
-import { validate } from './terra.js'
+import { readKey, validate } from './terra.js'
 import { openScreen } from './screen.js'
 import { readFile } from 'node:fs/promises'
 
@@ -29,6 +29,16 @@ function setup() {
     })
   return { controller, executed, log, screen, start }
 }
+
+test('browser demos use only the dedicated OpenAI key even without any app configuration', async () => {
+  const env = { OPENAI_API_KEY: 'unrelated', TERRA_VOLC_API_KEY: 'mock-speech' }
+  assert.equal(await readKey({ ...env, TERRA_OPENAI_API_KEY: '  mock-model  ' }), 'mock-model')
+  for (const value of [undefined, '   ', 42, 'private\nheader', 'bad key']) {
+    await assert.rejects(readKey({ ...env, TERRA_OPENAI_API_KEY: value }), {
+      message: '请为演示脚本设置有效的 TERRA_OPENAI_API_KEY',
+    })
+  }
+})
 
 test('rejects the whole batch for invalid or out of viewport operations', () => {
   for (const a of [

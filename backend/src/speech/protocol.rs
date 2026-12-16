@@ -4,29 +4,12 @@ use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use tokio_tungstenite::tungstenite::{
-    client::IntoClientRequest,
-    handshake::client::Request,
-    http::{HeaderValue, Uri},
+    client::IntoClientRequest, handshake::client::Request, http::HeaderValue,
 };
 use uuid::Uuid;
 
 pub(super) const LIMIT: usize = 512 * 1024;
 const URL: &str = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async";
-
-pub(super) fn key(config: &Value) -> Option<String> {
-    let speech = &config["speech"];
-    let endpoint = speech["model"]["endpoint"].as_str()?.parse::<Uri>().ok()?;
-    if endpoint.scheme_str() != Some("https")
-        || !matches!(
-            endpoint.authority()?.as_str().to_ascii_lowercase().as_str(),
-            "openspeech.bytedance.com" | "openspeech.bytedance.com:443"
-        )
-    {
-        return None;
-    }
-    let key = speech["apiKey"].as_str()?.trim();
-    (!key.is_empty()).then(|| key.to_string())
-}
 
 pub(super) fn request(key: &str) -> Option<Request> {
     let mut req = URL.into_client_request().ok()?;
@@ -170,19 +153,6 @@ mod tests {
     }
     #[test]
     fn fixed_auth_origin() {
-        let fixture = |url: &str| json!({"speech":{"model":{"endpoint":url},"apiKey":"  demo \t"}});
-        assert_eq!(
-            key(&fixture("https://openspeech.bytedance.com/api/v3/tts")),
-            Some("demo".into())
-        );
-        for bad in [
-            "http://openspeech.bytedance.com",
-            "https://abc@openspeech.bytedance.com",
-            "https://openspeech.bytedance.com:444",
-            "https://openspeech.bytedance.com.example.org",
-        ] {
-            assert!(key(&fixture(bad)).is_none());
-        }
         let req = request("fixture-only").unwrap();
         assert_eq!(req.uri(), URL);
         assert_eq!(
