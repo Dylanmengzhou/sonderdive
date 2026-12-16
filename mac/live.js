@@ -34,7 +34,8 @@ let asr,
 const notice = volcKey
   ? '火山识别 · 语音、上下文和屏幕帧上云 · 本机录音录屏'
   : '本机识别 · 指令和屏幕帧上云 · 本机录音录屏'
-const show = (text) => bridge.send({ op: 'status', text, listening, recording, turns: dialog.turns })
+const show = (text, phase = 'notice', caption = '') =>
+  bridge.send({ op: 'status', text, phase, caption, notice, listening, recording, turns: dialog.turns })
 
 function trace(event, id = request) {
   const entry = { ...event, at: Date.now() }
@@ -47,7 +48,13 @@ function trace(event, id = request) {
 }
 
 const av = new AVInput({ bridge, trace, desktop: true })
-const computer = new ComputerLoop({ bridge, brain, dialog, trace, show })
+const computer = new ComputerLoop({
+  bridge,
+  brain,
+  dialog,
+  trace,
+  show: (text) => show(text, computer.current?.final ? 'working' : 'result', computer.current?.stable),
+})
 function captureAudio(chunk) {
   try {
     archive?.audio(chunk)
@@ -64,13 +71,13 @@ function listenTo(e) {
     trace({ event: 'onset', startSample: e.startSample, endSample: e.endSample })
     computer.begin(request)
     av.begin(request, e)
-    show('正在听…')
+    show('正在听…', 'speaking')
   } else if (e.event === 'position') {
     if (!ignored) av.advance(e)
   } else if (e.event === 'partial') {
     trace(e)
     if (ignored) return
-    if (e.text && !e.flushing) show((e.speculative ? '预听 · ' : '正在听 · ') + e.text)
+    if (e.text && !e.flushing) show((e.speculative ? '预听 · ' : '正在听 · ') + e.text, 'speaking', e.text)
     computer.partial(e)
   } else if (e.event === 'empty' || e.event === 'final') {
     if (ignored) {
@@ -81,7 +88,7 @@ function listenTo(e) {
       av.cancel('empty')
       computer.empty()
       trace({ event: 'empty_audio' })
-      show(computer.current ? '继续执行…' : '正在听…')
+      show(computer.current ? '继续执行…' : '正在听…', computer.current ? 'working' : 'listening')
       return
     }
     // The optional local summary runs alongside Terra. Never block input on it.
@@ -102,7 +109,7 @@ async function start() {
   clearTimeout(release)
   listening = true
   const id = ++generation
-  show('正在检查麦克风、录屏和辅助功能…')
+  show('正在检查麦克风、录屏和辅助功能…', 'starting')
   const permissions = await bridge.ask('permissions')
   if (id !== generation) return
   if (!permissions.ax || !permissions.screen) {
@@ -118,7 +125,7 @@ async function start() {
   archive = new Archive({ secret })
   trace({ event: 'starting', mode: 'computer', contextTurns: dialog.turns })
   recording = true
-  show('正在启动屏幕视频流和语音…')
+  show('正在启动屏幕视频流和语音…', 'starting')
   const started = await bridge.ask('recordStart', { directory: archive.directory })
   if (id !== generation) return
   trace({ event: 'recording', ...started })
@@ -149,6 +156,7 @@ async function start() {
               videoReady
                 ? '正在听 · ' + (volcKey ? '火山识别' : '本机识别') + ' · Sol 6.2 直接操作 · Esc 暂停'
                 : '正在听 · 等待屏幕画面，Esc 暂停',
+              videoReady ? 'listening' : 'notice',
             )
         })
         .catch((error) => {
@@ -191,14 +199,15 @@ function disconnect(reason) {
   }
   brain.close()
 }
-async function pause(message = '已暂停 · 保留会话，点击继续语音') {
+const pausedText = '已暂停 · 保留会话，点击继续语音'
+async function pause(message = pausedText) {
   if (stopping) return stopping
   if (!listening && !archive) {
-    show(message)
+    show(message, message === pausedText ? 'paused' : 'notice')
     return
   }
   disconnect('pause')
-  show('正在保存本机回放…')
+  show('正在保存本机回放…', 'saving')
   stopping = (async () => {
     trace({ event: 'pause', reason: message })
     const mute = bridge.ask('mute').catch(() => {})
@@ -224,7 +233,7 @@ async function pause(message = '已暂停 · 保留会话，点击继续语音')
       }
       archive = undefined
     }
-    show(message)
+    show(message, message === pausedText ? 'paused' : 'notice')
   })()
   try {
     await stopping
@@ -293,12 +302,12 @@ process.on('SIGINT', exit)
 process.on('SIGTERM', exit)
 process.on('SIGHUP', exit)
 trace({ event: 'launch', mode: 'computer', model: desktopModel })
-show('Terra · ' + notice)
+show('Terra · ' + notice, 'boot')
 av.warm()
   .then(() => {
     if (!listening && !exiting && !stopping) {
       trace({ event: 'av_warm' })
-      show('已就绪 · Sol 6.2 · ' + notice)
+      show('已就绪 · Sol 6.2 · ' + notice, 'ready')
       release = setTimeout(() => {
         if (!listening) av.close()
       }, 300000)

@@ -22,67 +22,14 @@ if !quiet {
     exit(1)
   }
 }
-let panel = NSPanel(
-  contentRect: NSRect(x: 0, y: 0, width: 560, height: 110),
-  styleMask: [.nonactivatingPanel, .titled, .fullSizeContentView], backing: .buffered, defer: false)
-panel.isFloatingPanel = true
-panel.hidesOnDeactivate = false
-panel.titleVisibility = .hidden
-panel.titlebarAppearsTransparent = true
-panel.isMovableByWindowBackground = true
-panel.level = .floating
-panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-panel.backgroundColor = NSColor(calibratedRed: 0.075, green: 0.095, blue: 0.12, alpha: 0.97)
-panel.appearance = NSAppearance(named: .darkAqua)
-panel.contentView?.wantsLayer = true
-let status = NSTextField(labelWithString: "正在准备…")
-status.frame = NSRect(x: 16, y: 31, width: 528, height: 23)
-status.font = .systemFont(ofSize: 14, weight: .medium)
-status.lineBreakMode = .byTruncatingTail
-panel.contentView!.addSubview(status)
-var rememberedTurns = 0
-let sessionInfo = NSTextField(labelWithString: "")
-sessionInfo.frame = NSRect(x: 16, y: 9, width: 440, height: 18)
-sessionInfo.font = .systemFont(ofSize: 12)
-sessionInfo.textColor = .secondaryLabelColor
-sessionInfo.lineBreakMode = .byTruncatingTail
-panel.contentView!.addSubview(sessionInfo)
-let title = NSTextField(labelWithString: "Terra · 音视频")
-title.frame = NSRect(x: 13, y: 66, width: 87, height: 24)
-title.font = .systemFont(ofSize: 13, weight: .semibold)
-title.textColor = .systemMint
-panel.contentView!.addSubview(title)
-@MainActor final class Actions: NSObject {
-  @objc func button(_ sender: NSButton) {
-    guard let id = sender.identifier?.rawValue else { return }
+let panel = MainActor.assumeIsolated { () -> VoicePanel in
+  let panel = VoicePanel { event in
     cancelComputerInput()
-    emit(["event": id])
+    emit(["event": event])
   }
+  if !quiet { panel.showPanel() }
+  return panel
 }
-let handler = MainActor.assumeIsolated { Actions() }
-func button(_ title: String, _ id: String, _ x: Int, _ w: Int) -> NSButton {
-  let b = NSButton(title: title, target: handler, action: #selector(Actions.button(_:)))
-  b.identifier = NSUserInterfaceItemIdentifier(id)
-  b.bezelStyle = .rounded
-  b.frame = NSRect(x: x, y: 61, width: w, height: 34)
-  panel.contentView!.addSubview(b)
-  return b
-}
-let replay = button("回放日志", "replay", 462, 86)
-replay.frame = NSRect(x: 462, y: 1, width: 86, height: 30)
-replay.toolTip = "查看上一次录屏、原声与操作时间线"
-let start = button("开始语音", "toggle", 101, 104)
-start.toolTip = "暂停或继续麦克风，保留当前会话（⌃⌥空格）"
-let reset = button("清空记忆", "reset", 207, 89)
-reset.toolTip = "清空当前会话记忆，从新话题开始"
-reset.setAccessibilityLabel("清空当前会话记忆")
-reset.setAccessibilityHelp("先前的指令将不再用于后续对话。")
-let stop = button("停止 Esc", "stop", 305, 125)
-let quit = button("退出", "quit", 442, 92)
-if let r = NSScreen.main?.visibleFrame {
-  panel.setFrameOrigin(CGPoint(x: r.midX - 280, y: r.minY + 12))
-}
-if !quiet { panel.orderFrontRegardless() }
 
 // The independent window capture does not include our HUD. Keep the stop button
 // available by moving it to the opposite edge before hit testing the actual point.
@@ -115,6 +62,7 @@ if !quiet {
     } else if e.type == .keyDown && e.keyCode == 49
       && e.modifierFlags.contains([.control, .option]) && !e.isARepeat
     {
+      MainActor.assumeIsolated { if !panel.isVisible { panel.showPanel() } }
       emit(["event": "toggle"])
     } else {
       emit(["event": "takeover"])
@@ -135,17 +83,7 @@ mic.onFailure = { message in emit(["event": "micError", "message": message]) }
   do {
     switch r["op"] as? String {
     case "status":
-      status.stringValue = r["text"] as? String ?? ""
-      status.toolTip = status.stringValue
-      let listening = r["listening"] as? Bool == true
-      if let turns = r["turns"] as? Int { rememberedTurns = max(0, turns) }
-      start.title = listening ? "暂停语音" : (rememberedTurns > 0 ? "继续语音" : "开始语音")
-      start.bezelColor = listening ? .systemGreen : nil
-      let recState = r["recording"] as? Bool == true
-      replay.isEnabled = !recState && !listening
-      sessionInfo.textColor = recState ? .systemRed : .secondaryLabelColor
-      let micState = recState ? "● 正在录屏和录音" : (listening ? "准备录屏与麦克风" : "麦克风及录制已关")
-      sessionInfo.stringValue = "已记住 \(rememberedTurns) 轮  ·  \(micState)  ·  ⌃⌥空格 暂停或继续"
+      panel.update(r)
       return
     case "permissions":
       reply([
