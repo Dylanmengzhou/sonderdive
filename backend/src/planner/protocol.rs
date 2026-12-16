@@ -1,0 +1,265 @@
+//! One schema and one validator for both live speech and final answers.
+use super::MODEL;
+use serde_json::{Map, Value, json};
+
+const XY: &[&str] = &["x", "y"];
+const OPS: &[(&str, &[&str])] = &[
+    ("click", XY),
+    ("double", XY),
+    ("right", XY),
+    ("move", XY),
+    ("drag", &["points"]),
+    ("scroll", &["x", "y", "dx", "dy"]),
+    ("type", &["text"]),
+    ("key", &["key"]),
+    ("wait", &[]),
+    ("done", &["text"]),
+    ("ask", &["text"]),
+    ("blocked", &["text"]),
+    ("recall", &["index"]),
+];
+const ASSESSMENT: &[(&str, &[&str])] = &[
+    ("alignment", &["consistent", "unintended", "uncertain"]),
+    ("better", &["current", "reference"]),
+    ("approach", &["advance", "change", "restore", "finish"]),
+    ("evidence", &[]),
+];
+
+fn object(properties: Map<String, Value>) -> Value {
+    let required = properties.keys().collect::<Vec<_>>();
+    json!({"type":"object","required":required,"properties":properties,"additionalProperties":false})
+}
+
+fn schema(compare: bool) -> Value {
+    let variants = OPS
+        .iter()
+        .map(|(op, fields)| {
+            let mut props = Map::new();
+            props.insert("op".into(), json!({"type":"string","enum":[op]}));
+            for &key in *fields {
+                let spec = match key {
+                    "key" | "text" => json!({"type":"string"}),
+                    "points" => json!({"type":"array","minItems":2,"items":{
+                        "type":"array","minItems":2,"maxItems":2,"items":{"type":"integer"}
+                    }}),
+                    _ => json!({"type":"integer"}),
+                };
+                props.insert(key.into(), spec);
+            }
+            object(props)
+        })
+        .collect::<Vec<_>>();
+    // Structured output follows property order. Assessment must precede the
+    // first executable gesture, including in streamed responses.
+    let mut props = Map::new();
+    if compare {
+        for &(key, choices) in ASSESSMENT {
+            let mut field = json!({"type":"string"});
+            if !choices.is_empty() {
+                field["enum"] = json!(choices);
+            }
+            props.insert(key.into(), field);
+        }
+    }
+    props.insert(
+        "actions".into(),
+        json!({"type":"array","minItems":1,"items":{"anyOf":variants}}),
+    );
+    object(props)
+}
+
+pub(super) fn valid_header(fields: &Map<String, Value>, compare: bool) -> bool {
+    if !compare {
+        return fields.is_empty();
+    }
+    fields.len() == ASSESSMENT.len()
+        && ASSESSMENT
+            .iter()
+            .zip(fields)
+            .all(|(&(key, choices), (k, v))| {
+                key == k
+                    && v.as_str().is_some_and(|s| {
+                        !s.is_empty() && (choices.is_empty() || choices.contains(&s))
+                    })
+            })
+}
+
+#[derive(Copy, Clone)]
+pub(super) struct RequestShape {
+    pub width: u64,
+    pub height: u64,
+    pub compare: bool,
+}
+
+impl RequestShape {
+    pub fn from_args(a: &Value) -> Self {
+        Self {
+            width: a["width"].as_u64().unwrap_or_default(),
+            height: a["height"].as_u64().unwrap_or_default(),
+            compare: !a["visual"]["reference"].is_null() && a["partial"] != true,
+        }
+    }
+    pub fn valid(&self, action: &Value) -> bool {
+        let Some((op, fields)) = OPS.iter().find(|(name, _)| action["op"] == *name) else {
+            return false;
+        };
+        if !action
+            .as_object()
+            .is_some_and(|obj| obj.len() == fields.len() + 1)
+        {
+            return false;
+        }
+        let inside = |x: &Value, y: &Value| {
+            x.as_u64().is_some_and(|x| x < self.width)
+                && y.as_u64().is_some_and(|y| y < self.height)
+        };
+        const SAFE_MAX: u64 = (1 << 53) - 1;
+        let safe = |x: &Value| x.as_i64().is_some_and(|i| i.unsigned_abs() <= SAFE_MAX);
+        for &field in *fields {
+            let x = &action[field];
+            let ok = match field {
+                "key" => x.as_str().is_some_and(|s| !s.trim().is_empty()),
+                "text" => x.as_str().is_some_and(|s| !s.is_empty()),
+                "points" => x.as_array().is_some_and(|path| {
+                    path.len() >= 2
+                        && path.iter().all(|p| {
+                            p.as_array()
+                                .is_some_and(|p| p.len() == 2 && inside(&p[0], &p[1]))
+                        })
+                }),
+                "index" => safe(x) && x.is_u64(),
+                _ => safe(x),
+            };
+            if !ok {
+                return false;
+            }
+        }
+        if fields.contains(&"x") && !inside(&action["x"], &action["y"]) {
+            return false;
+        }
+        *op != "scroll" || action["dx"] != 0 || action["dy"] != 0
+    }
+}
+
+fn excerpt(text: &str) -> String {
+    let mut used = 0;
+    text.chars()
+        .take_while(|c| {
+            used += c.len_utf16();
+            used <= 80
+        })
+        .collect()
+}
+
+fn conversation(lines: &[Value]) -> Value {
+    let mut start = lines.len();
+    let mut size = 0;
+    while start > 0 {
+        size += lines[start - 1].to_string().encode_utf16().count();
+        if size > 24000 && start < lines.len() {
+            break;
+        }
+        start -= 1;
+    }
+    let mut result = json!({"context":&lines[start..]});
+    if start > 0 {
+        let previews=(start.saturating_sub(64)..start).map(|i| {
+            json!({"index":i,"role":lines[i]["role"],"excerpt":excerpt(lines[i]["text"].as_str().unwrap_or_default())})
+        }).collect::<Vec<_>>();
+        result["earlier"] = json!({"count":start,"first":lines[0],"previews":previews});
+    }
+    result
+}
+
+fn photo(jpeg: &str) -> Value {
+    let mut item = json!({"type":"input_image","detail":"original"});
+    item["image_url"] = Value::String(format!("data:image/jpeg;base64,{jpeg}"));
+    item
+}
+fn note(text: &str) -> Value {
+    json!({"type":"input_text","text":text})
+}
+
+pub(super) fn request(args: &Value, shape: RequestShape) -> Value {
+    let partial = args["partial"] == true;
+    let mut observation = conversation(args["context"].as_array().map_or(&[], Vec::as_slice));
+    for key in [
+        "history",
+        "app",
+        "width",
+        "height",
+        "goal",
+        "supersededSpeech",
+    ] {
+        if !args[key].is_null() {
+            observation[key] = args[key].clone();
+        }
+    }
+    for (field, names) in [
+        ("cursor", &["x", "y"][..]),
+        ("audiovisual", &["summary", "frames", "samples"][..]),
+    ] {
+        if args[field].is_object() {
+            let mut obj = json!({});
+            for &name in names {
+                if !args[field][name].is_null() {
+                    obj[name] = args[field][name].clone();
+                }
+            }
+            observation[field] = obj;
+        }
+    }
+    let visual = &args["visual"];
+    if !visual["feedback"].is_null() {
+        observation["feedback"] = visual["feedback"].clone();
+    }
+    if partial && !args["localHint"].is_null() {
+        observation["localHint"] = args["localHint"].clone();
+    }
+    observation["partial"] = json!(partial);
+    let mut content = vec![note(&observation.to_string())];
+    if let Some(initial) = args["initial"].as_str().filter(|s| !s.is_empty()) {
+        content.push(note(
+            "Original full screen before any input for this request.",
+        ));
+        content.push(photo(initial));
+        if !shape.compare {
+            content.push(note("Current full screen."));
+        }
+    }
+    if shape.compare {
+        for (label, key) in [
+            ("Reference", "reference"),
+            ("Most recent alternative", "alternative"),
+            ("Current detail", "detail"),
+        ] {
+            if let Some(jpeg) = visual[key]["jpeg"].as_str() {
+                content.push(note(&format!("{label} · {}", visual[key]["box"])));
+                content.push(photo(jpeg));
+            }
+        }
+        content.push(note("Current full screen. Use this coordinate system."));
+    }
+    if let Some(jpeg) = args["image"].as_str().filter(|s| !s.is_empty()) {
+        content.push(photo(jpeg));
+    }
+    let instructions = if partial {
+        include_str!("preview.txt").trim_end().to_owned()
+    } else {
+        let mut guide = include_str!("instructions.txt").trim_end().to_owned();
+        if shape.compare {
+            guide.push(' ');
+            guide.push_str(include_str!("comparison.txt").trim_end());
+        }
+        guide
+    };
+    let mut body = json!({
+        "model":MODEL, "service_tier":"fast", "reasoning":{"effort":"low"},
+        "store":false, "max_output_tokens":4096, "instructions":instructions,
+        "input":[{"role":"user"}],
+        "text":{"format":{"type":"json_schema","name":"mac_computer","strict":true,"schema":schema(shape.compare)}}
+    });
+    // Move the potentially large set of JPEGs directly into the wire body.
+    body["input"][0]["content"] = Value::Array(content);
+    body
+}

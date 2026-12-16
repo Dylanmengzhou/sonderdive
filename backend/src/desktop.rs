@@ -1,0 +1,555 @@
+//! Session lifecycle for the native voice panel. All asynchronous startup replies
+//! carry a generation. Stop retires a generation before mute or file flushing.
+use crate::{
+    Bridge,
+    archive::{Log, ensure_space},
+    av::Av,
+    bridge::Native,
+    computer::{Computer, Dialog},
+    planner::{MODEL, Planner},
+    speech::{self, Speech},
+};
+use anyhow::Result;
+use serde_json::{Value, json};
+use std::{path::PathBuf, time::Duration};
+use tokio::{
+    process::Command,
+    sync::mpsc,
+    time::{Instant, timeout},
+};
+
+#[derive(PartialEq, Eq, Debug, Clone, Copy)]
+enum Phase {
+    Idle,
+    Checking,
+    Starting,
+    Listening,
+    Saving,
+}
+enum Update {
+    Warm(bool),
+    Permissions(Value),
+    Recording(Value),
+    Ready(Value, tokio::sync::oneshot::Receiver<bool>),
+    Listening(Value, bool),
+    Context(u64, Option<String>),
+    Speech(Value),
+    Notice(String),
+    Error(String),
+    Saved(Option<String>),
+}
+type Sender = mpsc::UnboundedSender<(u64, Update)>;
+struct Desktop {
+    key: String,
+    volc: Option<String>,
+    log: Log,
+    bridge: Bridge,
+    computer: Computer,
+    av: Av,
+    generation: u64,
+    phase: Phase,
+    archive: Option<PathBuf>,
+    speech: Option<Speech>,
+    tx: Sender,
+    ignored: bool,
+    release: Option<Instant>,
+}
+impl Desktop {
+    fn listening(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Checking | Phase::Starting | Phase::Listening
+        )
+    }
+    fn show(&self, phase: &str, text: &str, caption: &str) {
+        let notice = if self.volc.is_some() {
+            "火山识别 · 语音、上下文和屏幕帧上云 · 本机录音录屏"
+        } else {
+            "本机识别 · 指令和屏幕帧上云 · 本机录音录屏"
+        };
+        self.bridge.send(json!({"op":"status","text":text,"phase":phase,"caption":caption,"notice":notice,"turns":self.computer.dialog.turns,"listening":self.listening(),"recording":self.archive.is_some()}));
+    }
+    fn post(&self, task: impl Future<Output = Result<Update>> + Send + 'static) {
+        let (tx, generation) = (self.tx.clone(), self.generation);
+        tokio::spawn(async move {
+            let event = task.await.unwrap_or_else(|e| Update::Error(e.to_string()));
+            let _ = tx.send((generation, event));
+        });
+    }
+    fn warm(&self) {
+        let av = self.av.clone();
+        self.post(async move { Ok(Update::Warm(av.warm().await.is_ok())) });
+    }
+    fn start(&mut self) {
+        if self.phase != Phase::Idle {
+            return;
+        }
+        self.generation += 1;
+        self.phase = Phase::Checking;
+        self.release = None;
+        self.ignored = false;
+        self.show("starting", "正在检查麦克风、录屏和辅助功能…", "");
+        let permissions = self.bridge.request("permissions", json!({}));
+        self.post(async move { Ok(Update::Permissions(permissions.await?)) });
+    }
+    fn start_recording(&mut self, p: Value) -> Result<()> {
+        if p["ax"] != true || p["screen"] != true {
+            self.pause(Some("请在系统设置授权辅助功能和屏幕录制后重启".into()));
+            self.bridge.send(json!({"op":"request"}));
+            return Ok(());
+        }
+        self.phase = Phase::Starting;
+        self.computer.warm();
+        self.warm();
+        let dir = self.log.start()?;
+        self.archive = Some(dir.clone());
+        self.log.event(
+            json!({"event":"starting","mode":"computer","contextTurns":self.computer.dialog.turns}),
+        );
+        self.show("starting", "正在启动屏幕视频流和语音…", "");
+        let started = self.bridge.request("recordStart", json!({"directory":dir}));
+        self.post(async move { Ok(Update::Recording(started.await?)) });
+        Ok(())
+    }
+    fn start_speech(&mut self, mut stats: Value) {
+        stats["event"] = json!("recording");
+        self.log.event(stats);
+        let (events, mut rx) = mpsc::unbounded_channel();
+        let (tx, generation, log) = (self.tx.clone(), self.generation, self.log.clone());
+        let notify = tx.clone();
+        let trace = std::sync::Arc::new(move |e: Value| {
+            if e["event"] == "asr_fallback" {
+                let _ = notify.send((generation, Update::Notice("本句使用本机识别".into())));
+            }
+            log.event(e);
+        });
+        let screen = self
+            .bridge
+            .request("computerFrame", json!({"preview":true}));
+        let speech = speech::start(self.volc.clone(), events, trace);
+        self.speech = Some(speech);
+        // Only the main session owner can issue listen, so an old recognizer
+        // becoming ready after a pause cannot turn the microphone back on.
+        tokio::spawn(async move {
+            let (frame_tx, frame_rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                let _ = frame_tx.send(screen.await.is_ok_and(|f| f["jpeg"].is_string()));
+            });
+            let mut first_frame = Some(frame_rx);
+            while let Some(e) = rx.recv().await {
+                if e["event"] == "ready" {
+                    if let Some(frame) = first_frame.take()
+                        && tx.send((generation, Update::Ready(e, frame))).is_err()
+                    {
+                        return;
+                    }
+                } else if tx.send((generation, Update::Speech(e))).is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send((
+                generation,
+                Update::Error("语音中断 · 点击开始语音重试".into()),
+            ));
+        });
+    }
+    fn pause(&mut self, message: Option<String>) {
+        if self.phase == Phase::Saving {
+            return;
+        }
+        self.generation += 1;
+        self.phase = Phase::Saving;
+        self.release = None;
+        self.speech = None;
+        self.av.close();
+        let idle = Computer::new(
+            Dialog::default(),
+            self.bridge.clone(),
+            self.log.clone(),
+            planners(&self.key),
+        );
+        let previous = std::mem::replace(&mut self.computer, idle);
+        self.computer.dialog = previous.close();
+        self.show("saving", "正在保存本机回放…", "");
+        self.log.event(json!({"event":"pause","reason":message.as_deref().unwrap_or("已暂停 · 保留会话，点击继续语音")}));
+        let mute = self.bridge.request("mute", json!({}));
+        let stop = self
+            .archive
+            .as_ref()
+            .map(|_| self.bridge.request("recordStop", json!({})));
+        let log = self.log.clone();
+        self.post(async move {
+            let mut outcome = message;
+            let _ = mute.await;
+            if let Some(stop) = stop {
+                match stop.await {
+                    Ok(mut e) => {
+                        e["event"] = json!("recording_end");
+                        log.event(e);
+                    }
+                    Err(e) => {
+                        log.event(json!({"event":"failure","reason":e.to_string()}));
+                        outcome = Some(format!("录屏保存异常 · {e}"));
+                    }
+                }
+                if !matches!(log.finish().await, Ok(Ok(_))) {
+                    outcome = Some("无法生成本机回放".into());
+                }
+            }
+            Ok(Update::Saved(outcome))
+        });
+    }
+    fn transcript(&mut self, e: Value) {
+        let text = e["text"].as_str().unwrap_or_default();
+        match e["event"].as_str().unwrap_or_default() {
+            "onset" => {
+                self.ignored = false;
+                let id = self.log.next_request();
+                self.log.event(e.clone());
+                self.computer.begin(id);
+                self.av.begin(id, &e);
+                self.show("speaking", "正在听…", "");
+                let front = self.bridge.request("front", json!({}));
+                self.post(async move {
+                    let app = timeout(Duration::from_millis(65), front)
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .and_then(|v| v["app"].as_str().map(str::to_owned));
+                    Ok(Update::Context(id, app))
+                });
+            }
+            "position" if !self.ignored => self.av.advance(&e),
+            "partial" => {
+                self.log.event(e.clone());
+                if self.ignored {
+                    return;
+                }
+                if e["flushing"] != true && !text.is_empty() {
+                    let prefix = if e["speculative"] == true {
+                        "预听"
+                    } else {
+                        "正在听"
+                    };
+                    self.show("speaking", &format!("{prefix} · {text}"), text);
+                }
+                self.computer.transcript(&e, None);
+            }
+            "final" | "empty" => {
+                if self.ignored {
+                    self.log.event(
+                        json!({"event":"utterance","role":"ignored","text":text,"reason":"manual"}),
+                    );
+                    return;
+                }
+                if text.trim().is_empty() || e["event"] == "empty" {
+                    self.av.cancel("empty");
+                    self.computer.empty();
+                    self.log.event(json!({"event":"empty_audio"}));
+                    if self.computer.active() {
+                        self.show("working", "继续执行…", "");
+                    } else {
+                        self.show("listening", "正在听…", "");
+                    }
+                    return;
+                }
+                let summary = self.av.finish_live(&e);
+                self.computer.transcript(&e, Some(summary));
+                self.show("working", &format!("Terra · {text}"), text);
+            }
+            "error" => self.pause(Some(
+                e["message"].as_str().unwrap_or("语音中断").to_string(),
+            )),
+            _ => {}
+        }
+    }
+    fn update(&mut self, generation: u64, event: Update) -> Result<()> {
+        if generation != self.generation {
+            return Ok(());
+        }
+        match event {
+            Update::Warm(ready) => {
+                if self.phase == Phase::Idle {
+                    if ready {
+                        self.log.event(json!({"event":"av_warm"}));
+                        self.show("ready", "已就绪 · Sol 6.2", "");
+                    } else {
+                        self.show("notice", "本机摘要未就绪", "");
+                    }
+                    self.release = Some(Instant::now() + Duration::from_secs(300));
+                } else if !ready {
+                    self.log
+                        .event(json!({"event":"av_deferred","reason":"warm_failed"}));
+                }
+            }
+            Update::Permissions(p) => self.start_recording(p)?,
+            Update::Recording(stats) => self.start_speech(stats),
+            Update::Ready(e, video) => {
+                let listen = self.bridge.request("listen", json!({}));
+                self.post(async move {
+                    listen.await?;
+                    Ok(Update::Listening(e, video.await.unwrap_or(false)))
+                });
+            }
+            Update::Listening(e, video) => {
+                self.phase = Phase::Listening;
+                self.log
+                    .event(json!({"event":"av_ready","videoReady":video}));
+                self.log.event(e);
+                if !self.computer.active() {
+                    if video {
+                        self.show("listening", "正在听 · Sol 6.2 直接操作 · Esc 暂停", "");
+                    } else {
+                        self.show("notice", "正在听 · 等待屏幕画面，Esc 暂停", "");
+                    }
+                }
+            }
+            Update::Context(id, app) if self.log.request() == id && !self.ignored => {
+                if let Some(speech) = &self.speech {
+                    speech.context(self.computer.dialog.speech_lines(), app);
+                }
+            }
+            Update::Speech(e) => self.transcript(e),
+            Update::Notice(msg) if !self.ignored => self.show("notice", &msg, ""),
+            Update::Error(msg) => self.pause(Some(msg)),
+            Update::Saved(message) => {
+                self.archive = None;
+                self.phase = Phase::Idle;
+                if let Some(msg) = message {
+                    self.show("notice", &msg, "");
+                } else {
+                    self.show("paused", "已暂停 · 保留会话，点击继续语音", "");
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn control(&mut self, event: Value) {
+        match event["event"].as_str().unwrap_or_default() {
+            "toggle" if !self.listening() => self.start(),
+            "stop" | "toggle" if self.listening() => self.pause(None),
+            "micError" | "recordError" if self.listening() => {
+                self.pause(Some(event["message"].as_str().unwrap_or("录制中断").into()))
+            }
+            "reset" => {
+                self.computer.cancel("reset");
+                self.computer.dialog = Dialog::default();
+                self.log.event(json!({"event":"reset"}));
+                if self.listening() {
+                    self.pause(Some("记忆已清空 · 录制已保存，点击开始语音".into()));
+                } else {
+                    self.show("notice", "记忆已清空 · 之前的本机回放仍保留", "");
+                }
+            }
+            "takeover"
+                if self.listening()
+                    && (self.computer.active() || self.computer.dialog.turns > 0) =>
+            {
+                let active = self.computer.active();
+                self.ignored = true;
+                self.computer.cancel("manual");
+                self.av.cancel("manual");
+                if let Some(s) = &self.speech {
+                    s.cancel_turn();
+                }
+                if self.computer.dialog.manual() || active {
+                    self.log.event(json!({"event":"manual"}));
+                    self.show("notice", "已接管 · 保留上下文，可以接着说", "");
+                }
+            }
+            "replay" if self.phase == Phase::Idle => {
+                if let Some(path) = self.log.latest() {
+                    tokio::spawn(async move {
+                        let _ = Command::new("/usr/bin/open").arg(path).status().await;
+                    });
+                } else {
+                    self.show("notice", "还没有回放 · 暂停语音后自动生成", "");
+                }
+            }
+            _ => {}
+        }
+    }
+}
+fn planners(key: &str) -> [Planner; 2] {
+    std::array::from_fn(|_| Planner::new(key.to_owned()))
+}
+
+pub async fn run(
+    bridge: Bridge,
+    mut native: mpsc::Receiver<Native>,
+    key: String,
+    volc: Option<String>,
+    root: PathBuf,
+) -> Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (mut term, mut hup, mut interrupt) = (
+        signal(SignalKind::terminate())?,
+        signal(SignalKind::hangup())?,
+        signal(SignalKind::interrupt())?,
+    );
+    let (mut exiting, mut closed) = (false, false);
+    let (errors, mut failures) = mpsc::unbounded_channel();
+    let secrets = std::iter::once(key.clone()).chain(volc.clone()).collect();
+    let log = Log::new(root, secrets, errors)?;
+    let (tx, mut updates) = mpsc::unbounded_channel();
+    let computer = Computer::new(
+        Dialog::default(),
+        bridge.clone(),
+        log.clone(),
+        planners(&key),
+    );
+    let av = Av::new(bridge.clone(), log.trace());
+    let mut app = Desktop {
+        bridge,
+        key,
+        volc,
+        log,
+        computer,
+        av,
+        generation: 0,
+        phase: Phase::Idle,
+        archive: None,
+        speech: None,
+        tx,
+        ignored: false,
+        release: None,
+    };
+    app.log
+        .event(json!({"event":"launch","mode":"computer","backend":"rust","model":MODEL}));
+    app.show("boot", "Terra", "");
+    app.warm();
+    let mut check = tokio::time::interval(Duration::from_secs(5));
+    println!("Terra Voice ready · Rust · ⌃⌥Space / Esc");
+    loop {
+        tokio::select! {
+            biased;
+            _=term.recv()=>exiting=true,
+            _=hup.recv()=>exiting=true,
+            _=interrupt.recv()=>exiting=true,
+            n=native.recv(),if !closed=>match n{
+                None|Some(Native::Closed)=>{closed=true;exiting=true;}
+                Some(Native::Event(e)) if e["event"]=="quit"=>exiting=true,
+                Some(Native::Event(e)) if !exiting=>app.control(e),
+                Some(Native::Audio(data)) if app.listening() =>{
+                    app.av.audio(&data);
+                    if let Some(s)=&app.speech{s.audio(&data);}
+                    if app.archive.is_some(){app.log.audio(data);}
+                }
+                _=>{}
+            },
+            Some((generation,event))=updates.recv()=>{
+                if let Err(err)=app.update(generation,event){app.pause(Some(err.to_string()));}
+            }
+            result=app.computer.step()=>if let Some(text)=result{app.show("result",&text,"");},
+            Some(msg)=failures.recv()=>{
+                if app.listening(){app.pause(Some(msg));}else{eprintln!("{msg}");}
+            },
+            _=check.tick()=>{
+                if app.release.is_some_and(|d|d<=Instant::now()){app.release=None;app.av.close();}
+                if app.listening()&&let Some(dir)=&app.archive && let Err(e)=ensure_space(dir){app.pause(Some(e.to_string()));}
+            }
+        }
+        if exiting {
+            if app.phase == Phase::Idle {
+                break;
+            }
+            if app.listening() {
+                app.pause(None);
+            }
+        }
+    }
+    app.av.close();
+    app.log.event(json!({"event":"quit"}));
+    app.log.flush().await;
+    app.bridge.send(json!({"op":"exit"}));
+    if closed {
+        anyhow::bail!("Terra 原生窗口已关闭")
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    #[tokio::test]
+    async fn pause_retires_permissions_and_pending_mic_start_then_shutdown_flushes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (errors, _) = mpsc::unbounded_channel();
+        let log = Log::new(tmp.path().to_path_buf(), vec![], errors).unwrap();
+        let ops = Arc::new(Mutex::new(vec![]));
+        let requests = ops.clone();
+        let bridge = Bridge::mock(move |msg| {
+            requests.lock().unwrap().push(msg.clone());
+            if msg["op"] == "permissions" {
+                json!({"ax":true,"screen":true})
+            } else {
+                json!({})
+            }
+        });
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let av = Av::new(bridge.clone(), log.trace());
+        let computer = Computer::new(
+            Dialog::default(),
+            bridge.clone(),
+            log.clone(),
+            std::array::from_fn(|_| Planner::mock(|_| vec![])),
+        );
+        let mut app = Desktop {
+            bridge,
+            key: String::new(),
+            volc: None,
+            log,
+            computer,
+            av,
+            generation: 0,
+            phase: Phase::Idle,
+            archive: None,
+            speech: None,
+            tx,
+            ignored: false,
+            release: None,
+        };
+        app.control(json!({"event":"toggle"}));
+        let stale = app.generation;
+        app.control(json!({"event":"stop"}));
+        app.control(json!({"event":"toggle"}));
+        assert_eq!(app.phase, Phase::Saving);
+        let (_, video) = tokio::sync::oneshot::channel();
+        app.update(stale, Update::Ready(json!({"event":"ready"}), video))
+            .unwrap();
+        for _ in 0..2 {
+            let (id, e) = timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            app.update(id, e).unwrap();
+        }
+        assert_eq!(app.phase, Phase::Idle);
+        assert!(app.speech.is_none() && app.archive.is_none());
+        // Exercise a recording without accessing a real device.
+        app.phase = Phase::Listening;
+        app.archive = Some(app.log.start().unwrap());
+        app.log.audio(vec![0; 640]);
+        app.pause(None);
+        let (id, e) = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        app.update(id, e).unwrap();
+        assert_eq!(app.phase, Phase::Idle);
+        assert!(app.log.latest().unwrap().exists());
+        let calls = ops.lock().unwrap();
+        assert!(
+            !calls
+                .iter()
+                .any(|e| e["op"] == "listen" || e["op"] == "recordStart")
+        );
+        assert_eq!(calls.iter().filter(|e| e["op"] == "recordStop").count(), 1);
+        assert_eq!(calls.iter().filter(|e| e["op"] == "mute").count(), 2);
+    }
+}
+
+#[cfg(test)]
+mod fixture;

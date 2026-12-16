@@ -1,0 +1,226 @@
+//! Incremental JSON envelope reader. Only a complete, schema-valid physical
+//! action may leave the reader before the canonical final response arrives.
+use super::protocol::{RequestShape, valid_header};
+use anyhow::{Result, bail, ensure};
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, MapAccess, Visitor},
+};
+use serde_json::{Map, Value, json};
+use std::{collections::HashMap, fmt};
+
+const MAX_BYTES: usize = 1024 * 1024;
+
+struct Unique(Map<String, Value>);
+impl<'de> Deserialize<'de> for Unique {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Fields;
+        impl<'de> Visitor<'de> for Fields {
+            type Value = Unique;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a unique field map")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut m: M) -> Result<Unique, M::Error> {
+                let mut fields = Map::new();
+                while let Some((k, v)) = m.next_entry::<String, Value>()? {
+                    if fields.insert(k, v).is_some() {
+                        return Err(de::Error::custom("duplicate field"));
+                    }
+                }
+                Ok(Unique(fields))
+            }
+        }
+        deserializer.deserialize_map(Fields)
+    }
+}
+fn fields(raw: &str) -> Result<Map<String, Value>> {
+    serde_json::from_str::<Unique>(raw)
+        .map(|v| v.0)
+        .map_err(|_| anyhow::anyhow!("动作字段不完整或重复"))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Stage {
+    Header,
+    StartAction,
+    Action,
+    Separator,
+    End,
+    Complete,
+}
+
+struct Decoder {
+    shape: RequestShape,
+    stage: Stage,
+    token: String,
+    size: usize,
+    quoted: bool,
+    escaped: bool,
+    terminal: bool,
+    actions: usize,
+}
+
+impl Decoder {
+    fn new(shape: RequestShape) -> Self {
+        Self {
+            shape,
+            stage: Stage::Header,
+            token: String::new(),
+            size: 0,
+            quoted: false,
+            escaped: false,
+            terminal: false,
+            actions: 0,
+        }
+    }
+
+    fn push(&mut self, delta: &str, mut accept: impl FnMut(Value, bool)) -> Result<()> {
+        self.size += delta.len();
+        ensure!(self.size <= MAX_BYTES, "动作流过长");
+        for c in delta.chars() {
+            if self.quoted {
+                self.token.push(c);
+                if self.escaped {
+                    self.escaped = false;
+                } else if c == '\\' {
+                    self.escaped = true;
+                } else if c == '"' {
+                    self.quoted = false;
+                }
+                continue;
+            }
+            if matches!(self.stage, Stage::Action | Stage::Header) {
+                self.token.push(c);
+                if c == '"' {
+                    self.quoted = true;
+                    continue;
+                }
+            } else if matches!(c, ' ' | '\t' | '\n' | '\r') {
+                continue;
+            }
+            match self.stage {
+                Stage::Header if c == '[' => {
+                    // Complete just the envelope with a synthetic empty array
+                    // so serde checks every separator, field name and escape.
+                    self.token.push_str("]}");
+                    let mut header = fields(&self.token)?;
+                    self.token.clear();
+                    ensure!(
+                        header.keys().next_back().is_some_and(|k| k == "actions")
+                            && header.shift_remove("actions") == Some(json!([])),
+                        "动作数组无效"
+                    );
+                    ensure!(
+                        valid_header(&header, self.shape.compare),
+                        "视觉评估字段无效"
+                    );
+                    if self.shape.compare {
+                        accept(json!({"assessment":header}), false);
+                    }
+                    self.stage = Stage::StartAction;
+                }
+                Stage::Header => {}
+                Stage::StartAction => {
+                    ensure!(c == '{' && !self.terminal, "动作顺序无效");
+                    self.token.push(c);
+                    self.stage = Stage::Action;
+                }
+                Stage::Action if c == '}' => {
+                    let action = Value::Object(fields(&self.token)?);
+                    self.token.clear();
+                    ensure!(self.shape.valid(&action), "动作参数无效");
+                    let op = action["op"].as_str().unwrap_or_default();
+                    let alone = matches!(op, "ask" | "blocked" | "done" | "recall");
+                    ensure!(!alone || self.actions == 0, "对话状态必须单独返回");
+                    self.terminal = alone || op == "wait";
+                    self.actions += 1;
+                    accept(action, self.terminal);
+                    self.stage = Stage::Separator;
+                }
+                Stage::Action => ensure!(c != '{', "动作不可嵌套"),
+                Stage::Separator if c == ',' => self.stage = Stage::StartAction,
+                Stage::Separator if c == ']' => self.stage = Stage::End,
+                Stage::End if c == '}' => self.stage = Stage::Complete,
+                _ => bail!("动作流格式无效"),
+            }
+        }
+        Ok(())
+    }
+}
+
+type Emit<'a> = dyn Fn(Value) + Send + Sync + 'a;
+
+pub(super) struct Stream<'a> {
+    emit: &'a Emit<'a>,
+    decoder: Decoder,
+    sequences: HashMap<u64, String>,
+    sent: Vec<Value>,
+    held: Option<Value>,
+}
+
+impl<'a> Stream<'a> {
+    pub fn new(shape: RequestShape, emit: &'a Emit<'a>) -> Self {
+        Self {
+            emit,
+            decoder: Decoder::new(shape),
+            sequences: HashMap::new(),
+            sent: Vec::new(),
+            held: None,
+        }
+    }
+    pub fn restart(&mut self) {
+        *self = Self::new(self.decoder.shape, self.emit);
+    }
+
+    pub fn committed(&self) -> bool {
+        !self.sent.is_empty()
+    }
+    pub fn has_action(&self) -> bool {
+        self.sent.len() > usize::from(self.decoder.shape.compare)
+    }
+    pub fn push(&mut self, delta: &str, sequence: Option<&Value>) -> Result<()> {
+        if let Some(seq) = sequence {
+            let number = seq
+                .as_u64()
+                .ok_or_else(|| anyhow::anyhow!("无效的动作流序号"))?;
+            if let Some(prev) = self.sequences.get(&number) {
+                ensure!(prev == delta, "动作流序号冲突");
+                return Ok(());
+            }
+            if !delta.is_empty() {
+                self.sequences.insert(number, delta.into());
+            }
+        }
+        self.decoder.push(delta, |item, terminal| {
+            if terminal {
+                self.held = Some(item);
+            } else {
+                self.sent.push(item.clone());
+                (self.emit)(item);
+            }
+        })
+    }
+    pub fn finish(&mut self, text: &str) -> Result<()> {
+        // Non-streaming HTTP results and missing deltas must pass the entire
+        // grammar and prefix check before releasing any unseen suffix.
+        let mut full = Decoder::new(self.decoder.shape);
+        let mut canonical = Vec::new();
+        full.push(text, |item, _| canonical.push(item))?;
+        ensure!(full.stage == Stage::Complete, "动作流未完成");
+        ensure!(
+            canonical.starts_with(&self.sent),
+            "最终动作与已接收的动作不一致"
+        );
+        if let Some(held) = &self.held {
+            ensure!(
+                canonical.len() == self.sent.len() + 1 && canonical.last() == Some(held),
+                "结束状态不一致"
+            );
+        }
+        for item in canonical.into_iter().skip(self.sent.len()) {
+            self.sent.push(item.clone());
+            (self.emit)(item);
+        }
+        Ok(())
+    }
+}

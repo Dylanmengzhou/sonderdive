@@ -1,6 +1,8 @@
 # Terra Voice
 
-双击「启动 Terra.command」或在项目目录运行 `npm start`。面板就绪后点击「开始语音」，看到「正在听」就可以说话。`⌃⌥空格` 切换监听，`Esc` 停止当前动作并暂停录音录屏。「启动 Terra 画画.command」和 `npm run draw` 也打开同一个面板。
+双击「启动 Terra.command」或在项目目录运行 `./mac/run.sh`。待机时点击 Swift 面板右侧麦克风，看到「正在聆听」即可说话。`⌃⌥空格` 切换监听，`Esc` 停止当前动作并暂停录音录屏。点 × 仅收起到菜单栏，右键可打开回放、清空记忆或退出。「启动 Terra 画画.command」打开同一个面板。
+
+桌面主进程是 Rust + Tokio（`backend/`）。它直接启动 Swift 应用 `mac/bin/terra`，用标准输入输出传递命令和事件，文件描述符 3 传递原始音频。Swift 负责面板、录音录屏、屏幕帧和系统输入。Rust 负责语音流、会话、云端通信、视觉比对、调度与回放。沿用本地 Python 语音识别和 C++ MiniCPM 进程。双击启动和桌面运行无需 Node.js。`npm start` 和 `npm run draw` 仅作为可选的兼容入口调用同一启动脚本。
 
 **开启语音后，Terra 会直接操作当前 Mac，不再逐步请求确认。** 包括键入、按回车和点击界面上的按钮。语音识别、模型和落点都可能出错，已经完成的操作不一定能撤回。手动按键、点击或滚动可以接管，监听会保留。需要彻底暂停请按 Esc。macOS 仍需开放麦克风、辅助功能、屏幕录制权限。
 
@@ -26,17 +28,20 @@
 
 ## 调试和回放
 
-每次开始到暂停在 `.debug/recordings/` 生成一份本机记录。请将整个目录视为敏感信息。暂停后点「回放日志」，或用「查看日志.command」浏览历史记录。
+每次开始到暂停在 `.debug/recordings/` 生成一份本机记录。请将整个目录视为敏感信息。暂停后在右键菜单点「回放日志」，或用「查看日志.command」浏览历史记录。
 
 - `replay.html` 可按时间查看语音、规划、操作、屏幕画面和错误，需和媒体文件放在同一目录。
 - `display-*.mp4` 记录各显示器和光标，H.264 最高 24 fps。`mic.wav` 为 16 kHz 单声道麦克风原声，不含独立的系统音轨。
 - `events.jsonl` 保存中间转写、最终转写、规划与动作回执。`frame-*.jpg` 保存模型看到的画面。`live_plan` 是说话中开始规划，`dispatch` 是发出输入，`native_return` 代表系统已接收，实际效果需核对随后的画面。`visual_assessment` 记录每次比较和保留的版本，`observation` 包含区域变化和轨迹覆盖，`reconcile` 标明需要核对的旧识别结果。`speech_final.leadMs` 相对最终转写，`speechLeadMs` 相对本机语音检测估计的尾音，正数代表提前，负数代表滞后。尾音时间会受设备缓冲和语音检测误差影响。判断是否真的早于话音结束，请对照原声。
-- `npm run logs -- --follow` 实时查看，`npm run logs -- --request 3 --json` 查最新进程的第 3 条请求。快捷索引 `.debug/voice.jsonl` 达 4 MiB 轮换并保留上一份。各段录制不自动清理，磁盘可用空间低于 1 GiB 时停止。清理请先退出，再按需处理整个 `.debug` 目录。
+- `tail -f .debug/voice.jsonl` 实时查看原始事件。可选 Node.js 工具 `npm run logs -- --follow` 提供格式化显示，`npm run logs -- --request 3 --json` 查最新进程的第 3 条请求。快捷索引 `.debug/voice.jsonl` 达 4 MiB 轮换并保留上一份。各段录制不自动清理，磁盘可用空间低于 1 GiB 时停止。清理请先退出，再按需处理整个 `.debug` 目录。
 
 ## 构建与验证
 
-使用 Apple Silicon Mac、macOS 15+、Xcode 命令行工具、Node 22.16+ 和 uv。在项目目录运行 `npm ci`、`bash voice/setup.sh`、`npm run build:mac`。本机音视频模型约 6.3 GiB，按 [MiniCPM 说明](minicpm/README.md) 在其目录下载与编译。桌面入口无需打开 MiniCPM 网页。
+使用 Apple Silicon Mac、macOS 15+、Xcode 命令行工具、近期稳定版 Rust 和 uv。在项目目录运行 `bash voice/setup.sh`、`bash mac/build.sh` 和 `cargo build --release --locked --manifest-path backend/Cargo.toml`。双击启动时如缺少编译产物或源码有更新，会自动构建。本机音视频模型约 6.3 GiB，按 [MiniCPM 说明](minicpm/README.md) 在其目录下载与编译。桌面入口无需打开 MiniCPM 网页。
 
+- `cargo test --locked --manifest-path backend/Cargo.toml` 运行 Rust 离线测试和 Swift 无界面通信测试，需先构建原生程序。
+- `cargo test --locked --manifest-path backend/Cargo.toml --lib desktop::fixture::synthetic_session -- --ignored --nocapture` 使用系统合成中文和测试图片，调用真实火山识别、Sol 和本地 MiniCPM，消耗云端额度。测试进程只连接模拟桌面，不访问实际麦克风、屏幕和鼠标。
+- JavaScript 旧版对照测试、浏览器实验和日志命令仍可选用，需要 Node.js 22.16+ 和 `npm ci`。以下 npm 测试不覆盖 Rust 桌面主流程。
 - `npm test`、`npm run test:computer-input`、`npm run test:frames` 检查离线逻辑和输入事件。
 - `npm run test:computer-native` 在空闲的 Mac 上打开独立窗口，实测真实拖动、打字、按键和录屏。需要 FFprobe。加 `-- --precision` 可测 12 × 12 点闭环。临时录屏在测试后删除，不开麦、不调用云端。
 - `npm run test:computer` 将合成中文按原速送入识别器和 MiniCPM，让真实 Sol 操作无头浏览器里的隔离白板。可用 `npm run test:computer -- '语音内容'` 更换指令，或加 `-- --form` 验证在表单中途改口后实际勾选的项目。需 Chromium、FFmpeg、本机中文语音和云端额度。测试验证落笔时机、有效像素及音视频输入，图形是否符合指令需看成图。`TERRA_TEST_CAPTURE=1` 会保存 `.debug/computer-check.png`。

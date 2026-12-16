@@ -10,3 +10,5 @@ mac/bin/
 
 /演示/*.mp4
 .codegraph/
+
+/backend/target/

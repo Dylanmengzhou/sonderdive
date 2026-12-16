@@ -1,0 +1,189 @@
+use super::stream::Stream;
+use anyhow::{Context, Result, bail, ensure};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::Value;
+use std::time::Duration;
+use tokio::{net::TcpStream, time::timeout};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, client_async_tls,
+    tungstenite::{Message, client::IntoClientRequest},
+};
+
+const URL: &str = "https://api.openai.com/v1/responses";
+const WS: &str = "wss://api.openai.com/v1/responses";
+pub(super) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+pub(super) async fn connect(key: &str) -> Option<Socket> {
+    // Handshake on the fixed host directly, without following redirects
+    // or reading a provider-specified base URL.
+    timeout(Duration::from_millis(3500), async {
+        let mut request = WS.into_client_request().ok()?;
+        request
+            .headers_mut()
+            .insert("Authorization", format!("Bearer {key}").parse().ok()?);
+        let tcp = TcpStream::connect(("api.openai.com", 443)).await.ok()?;
+        tcp.set_nodelay(true).ok()?;
+        client_async_tls(request, tcp)
+            .await
+            .ok()
+            .map(|(socket, _)| socket)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+enum Update {
+    Continue,
+    Response(Value),
+    TransportLost,
+}
+
+fn update(mut event: Value, stream: &mut Stream<'_>) -> Result<Update> {
+    match event["type"].as_str() {
+        Some("response.output_text.delta") => {
+            let delta = event["delta"].as_str().context("OpenAI 动作流无效")?;
+            stream.push(delta, event.get("sequence_number"))?;
+            Ok(Update::Continue)
+        }
+        Some("response.completed" | "response.incomplete") => {
+            ensure!(event["response"].is_object(), "OpenAI 响应为空");
+            Ok(Update::Response(event["response"].take()))
+        }
+        Some("response.failed" | "response.cancelled" | "error") => {
+            let code = event["error"]["code"]
+                .as_str()
+                .or(event["response"]["error"]["code"].as_str())
+                .or(event["code"].as_str());
+            match code {
+                Some("server_error" | "websocket_connection_limit_reached") => {
+                    Ok(Update::TransportLost)
+                }
+                Some("invalid_api_key") => bail!("OpenAI 密钥无效"),
+                Some("rate_limit_exceeded") => bail!("OpenAI 请求频率超限"),
+                Some("insufficient_quota") => bail!("OpenAI 可用额度不足"),
+                Some("model_not_found") => bail!("OpenAI 模型不可用"),
+                _ => bail!("OpenAI 动作流失败"),
+            }
+        }
+        _ => Ok(Update::Continue),
+    }
+}
+
+pub(super) async fn websocket(
+    socket: &mut Socket,
+    body: &mut Value,
+    stream: &mut Stream<'_>,
+) -> Result<Option<Value>> {
+    body["type"] = Value::String("response.create".into());
+    let request = Message::text(body.to_string());
+    body.as_object_mut().unwrap().remove("type");
+    if socket.send(request).await.is_err() {
+        return Ok(None);
+    }
+    while let Some(Ok(message)) = socket.next().await {
+        let data = match &message {
+            Message::Text(text) => text.as_bytes(),
+            Message::Binary(bytes) => bytes.as_ref(),
+            Message::Close(_) => break,
+            _ => continue,
+        };
+        let Ok(event) = serde_json::from_slice(data) else {
+            return Ok(None);
+        };
+        match update(event, stream)? {
+            Update::Continue => {}
+            Update::Response(response) => return Ok(Some(response)),
+            Update::TransportLost => break,
+        }
+    }
+    Ok(None)
+}
+
+#[derive(Default)]
+pub(super) struct Sse {
+    line: Vec<u8>,
+    data: Vec<u8>,
+}
+
+impl Sse {
+    pub fn push(&mut self, bytes: &[u8], stream: &mut Stream<'_>) -> Result<Option<Value>> {
+        // Split on ASCII LF in raw bytes; a Unicode scalar may straddle
+        // any network boundary, even inside a single delta.
+        for part in bytes.split_inclusive(|b| *b == b'\n') {
+            ensure!(
+                self.line.len() + self.data.len() + part.len() <= 8 * 1024 * 1024,
+                "OpenAI 响应事件过长"
+            );
+            self.line.extend_from_slice(part);
+            if !self.line.ends_with(b"\n") {
+                continue;
+            }
+            self.line.pop();
+            if self.line.last() == Some(&b'\r') {
+                self.line.pop();
+            }
+            if let Some(data) = self.line.strip_prefix(b"data:") {
+                if !self.data.is_empty() {
+                    self.data.push(b'\n');
+                }
+                self.data.extend_from_slice(data.trim_ascii_start());
+            } else if self.line.is_empty() && !self.data.is_empty() {
+                ensure!(self.data != b"[DONE]", "OpenAI 动作流提前结束");
+                let event = serde_json::from_slice(&self.data)
+                    .map_err(|_| anyhow::anyhow!("OpenAI 事件格式错误"))?;
+                self.data.clear();
+                match update(event, stream)? {
+                    Update::Continue => {}
+                    Update::Response(response) => return Ok(Some(response)),
+                    Update::TransportLost => bail!("OpenAI HTTP 动作流失败"),
+                }
+            }
+            self.line.clear();
+        }
+        Ok(None)
+    }
+}
+
+pub(super) async fn http(
+    client: &reqwest::Client,
+    key: &str,
+    mut body: Value,
+    stream: &mut Stream<'_>,
+) -> Result<Value> {
+    body["stream"] = Value::Bool(true);
+    let mut response = client
+        .post(URL)
+        .bearer_auth(key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|_| anyhow::anyhow!("无法连接 OpenAI HTTP 服务"))?;
+    ensure!(
+        response.status().is_success(),
+        "OpenAI HTTP {}",
+        response.status().as_u16()
+    );
+    let sse = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|s| s.contains("text/event-stream"));
+    if !sse {
+        return response
+            .json()
+            .await
+            .map_err(|_| anyhow::anyhow!("OpenAI HTTP 响应格式错误"));
+    }
+    let mut decoder = Sse::default();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| anyhow::anyhow!("OpenAI HTTP 流中断"))?
+    {
+        if let Some(value) = decoder.push(&chunk, stream)? {
+            return Ok(value);
+        }
+    }
+    bail!("OpenAI HTTP 流中断")
+}

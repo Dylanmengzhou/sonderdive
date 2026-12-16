@@ -6,13 +6,13 @@
     "node": ">=22"
   },
   "scripts": {
-    "start": "node mac/live.js",
+    "start": "bash mac/run.sh",
     "test": "node --test",
     "smoke": "node main.js --smoke",
     "demo": "node main.js",
-    "build:mac": "bash mac/build.sh",
+    "build:mac": "bash mac/build.sh && cargo build --locked --release --manifest-path backend/Cargo.toml",
     "test:draw": "node kleki/verify.js",
-    "draw": "node mac/live.js",
+    "draw": "bash mac/run.sh",
     "test:computer": "node mac/verify-computer.js",
     "test:computer-input": "swiftc -swift-version 5 mac/Computer.swift mac/ComputerTests.swift -o mac/bin/computer-tests && mac/bin/computer-tests",
     "test:computer-native": "swiftc -swift-version 5 mac/ComputerFixture.swift -o mac/bin/computer-fixture && node mac/verify-computer-native.js",
