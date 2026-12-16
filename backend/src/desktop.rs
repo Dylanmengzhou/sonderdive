@@ -402,7 +402,7 @@ impl Desktop {
     }
     fn control(&mut self, event: Value) {
         match event["event"].as_str().unwrap_or_default() {
-            "reply_placed" => self.log.event(event),
+            "reply_placed" | "mic_processing" => self.log.event(event),
             "permission_change" => {
                 let revoked = !permissions_ready(&event);
                 self.log.event(event);

@@ -101,6 +101,13 @@ enum PanelTests {
     let listening = textFields(surface).first!
     precondition(listening.stringValue == "正在聆听")
     precondition(listening.frame.width >= listening.intrinsicContentSize.width)
+    panel.setVoiceProcessing(false)
+    precondition(listening.stringValue.contains("回声消除不可用"))
+    precondition(surface.toolTip?.contains("建议戴耳机") == true)
+    panel.setVoiceProcessing(true)
+    precondition(listening.stringValue == "正在聆听")
+    precondition(surface.toolTip?.contains("回声消除已开启") == true)
+    await settle()
     precondition(!menuItem("replay").isEnabled && menuItem("stop").isEnabled)
     button(228, 67).performClick(nil)
     tap()
@@ -132,6 +139,7 @@ enum PanelTests {
     surface.mouseUp(with: event(.leftMouseUp))
     precondition(events == ["stop"])
     await settle("paused")
+    precondition(surface.toolTip?.contains("回声消除") == false)
     tap()
     precondition(events == ["stop", "toggle"])
     precondition(menuItem("toggle").title == "继续语音")
@@ -141,6 +149,6 @@ enum PanelTests {
     for action in ["models", "logs", "replay", "reset", "quit"] { select(action) }
     precondition(events == ["stop", "toggle", "models", "logs", "replay", "reset", "quit"])
     panel.orderOut(nil)
-    print("Panel passed: orb and status in all states, voice actions, permissions, menus, collapse and restore")
+    print("Panel passed including voice controls, processing feedback and permissions")
   }
 }

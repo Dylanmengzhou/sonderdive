@@ -191,6 +191,7 @@ private final class PanelSurface: NSView {
   private var phase: PanelPhase = .boot
   private(set) var permissionBlocked = false
   private var listening = false, recording = false, hot = false
+  private var voiceProcessing: Bool?
   private var turns = 0
   private var statusText = "正在准备…", caption = "", notice = ""
   let reply = ReplyCard()
@@ -200,7 +201,14 @@ private final class PanelSurface: NSView {
   private var anchor: Anchor = .center
   private enum Anchor { case left, center, right }
   private var captureStatus: String {
-    if recording { return listening ? "正在录音和录屏" : "正在保存本机回放" }
+    if recording {
+      guard listening else { return "正在保存本机回放" }
+      switch voiceProcessing {
+      case true: return "正在录音和录屏 · 回声消除已开启"
+      case false: return "正在录音和录屏 · 回声消除不可用，建议戴耳机"
+      case nil: return "正在录音和录屏"
+      }
+    }
     return listening ? "正在准备麦克风及录屏" : "麦克风及录制已关"
   }
   private var reduced: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
@@ -296,9 +304,15 @@ private final class PanelSurface: NSView {
     orderFrontRegardless()
     render(animate: false)
   }
+  func setVoiceProcessing(_ enabled: Bool) {
+    guard !permissionBlocked else { return }
+    voiceProcessing = enabled
+    render(animate: isVisible)
+  }
   func setPermissionBlocked(_ blocked: Bool) {
     guard permissionBlocked != blocked else { return }
     permissionBlocked = blocked
+    voiceProcessing = nil
     reply.dismiss()
     listening = false
     recording = false
@@ -314,6 +328,7 @@ private final class PanelSurface: NSView {
     guard !permissionBlocked else { return }
     listening = state["listening"] as? Bool == true
     recording = state["recording"] as? Bool == true
+    if !listening { voiceProcessing = nil }
     turns = max(0, state["turns"] as? Int ?? turns)
     statusText = state["text"] as? String ?? ""
     caption = state["caption"] as? String ?? ""
@@ -334,7 +349,7 @@ private final class PanelSurface: NSView {
     case .speaking, .working:
       if !caption.isEmpty { return caption }
       return phase == .speaking ? "正在聆听" : "正在操作"
-    case .listening, .result: return "正在聆听"
+    case .listening, .result: return voiceProcessing == false ? "正在聆听 · 回声消除不可用" : "正在聆听"
     case .paused: return "已暂停"
     case .notice: return statusText
     }
@@ -365,8 +380,8 @@ private final class PanelSurface: NSView {
     action.isEnabled = !action.isHidden
     let title = permissionBlocked ? "打开权限设置" : listening ? "停止 Esc" : historyTitle
     action.setAccessibilityLabel(title)
-    action.toolTip = permissionBlocked ? title :
-      listening ? "停止操作并暂停语音 · Esc" : title + " · ⌃⌥空格\n" + notice
+    action.toolTip =
+      permissionBlocked ? title : listening ? "停止操作并暂停语音 · Esc" : title + " · ⌃⌥空格\n" + notice
     closeControl.isHidden = permissionBlocked || !hot
 
     let lineHeight = ceil(label.intrinsicContentSize.height)

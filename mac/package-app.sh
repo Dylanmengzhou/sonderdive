@@ -39,6 +39,9 @@ swiftc -swift-version 5 -parse-as-library mac/ModelSettings.swift \
 swiftc -swift-version 5 -parse-as-library mac/ScreenText.swift \
   mac/app/tests/ScreenTextTest.swift -o "$work/test-screen-text"
 "$work/test-screen-text"
+swiftc -swift-version 5 -parse-as-library mac/Mic.swift \
+  mac/app/tests/MicStreamTest.swift -o "$work/test-mic-stream"
+"$work/test-mic-stream"
 plutil -lint mac/app/Info.plist
 cp mac/app/PermissionArt.png "$contents/Resources/PermissionArt.png"
 cp mac/app/Info.plist "$contents/Info.plist"
