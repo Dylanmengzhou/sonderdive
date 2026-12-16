@@ -3,7 +3,9 @@ import { existsSync, readdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { readKey } from '../terra.js'
 import { Brain } from './brain.js'
-import { Bridge, speech } from './bridge.js'
+import { Bridge } from './bridge.js'
+import { readVolcKey, volcSpeech } from './volc-speech.js'
+import { permitted } from './navigation.js'
 import { Control, stopWords, localAction } from './control.js'
 import { Dialog } from './dialog.js'
 import { createAudit } from './audit.js'
@@ -25,6 +27,8 @@ const voiceFile = process.argv.find((a) => a.startsWith('--voice-file='))?.slice
 let oneShot = voiceFile ? fixtureSource(voiceFile) : undefined
 let playback
 const secret = await readKey()
+const volcKey = await readVolcKey().catch(() => null)
+const speechNotice = volcKey ? '火山识别 · 语音和上下文上云，本机录音录屏' : '本机识别 · 开始后录音录屏'
 const brain = new Brain(secret)
 const navigator = new Brain(secret)
 const bridge = new Bridge()
@@ -323,6 +327,7 @@ async function command(goal, endpoint) {
     trace({ event: 'utterance', text: goal, contextTurns: dialog.turns })
     return pause()
   }
+  const spoken = endpoint.allowHistory && !playback ? dialog.rememberSpeech(goal) : undefined
   const controller = (active = new AbortController())
   const signal = controller.signal
   let managed, prepared
@@ -343,7 +348,7 @@ async function command(goal, endpoint) {
       return
     }
     const early = Promise.all([stream.finish(goal), live.finish(goal)]).then((groups) => groups.flat())
-    trace({ event: 'speech_final', text: goal }, id)
+    trace({ event: 'speech_final', text: goal, provider: endpoint.provider }, id)
     show('Terra · ' + goal)
     if (localAction(goal, apps) || (await early).length) picker.cancel()
     else
@@ -356,7 +361,7 @@ async function command(goal, endpoint) {
     signal.throwIfAborted()
     if (managed) {
       adopt(managed)
-      dialog.input(goal)
+      dialog.input(goal, spoken)
       trace({ event: 'utterance', text: goal, role: 'desktop', workspace: 'web_canvas' }, id)
       managed.begin(id)
       const feedback = await managed.finish(goal, signal, prepared)
@@ -383,6 +388,7 @@ async function command(goal, endpoint) {
       control,
       dialog,
       goal,
+      spoken,
       signal,
       early,
       liveAV,
@@ -458,18 +464,20 @@ async function start() {
   if (drawing && firstVideo?.pid !== studio?.surface.pid) return pause('请切回 Terra 打开的 Kleki 窗口再试')
   if (!sample && !drawing) frames.start()
   trace({ event: 'av_ready', videoReady })
-  const recognizer = (asr = speech((e) => {
+  const onSpeech = (e) => {
     if (id !== generation) return
     if (e.event === 'ready') {
       audioStarted
         .then(() => {
           if (id !== generation) return
-          trace({ event: 'ready' })
+          trace({ event: 'ready', provider: e.provider })
           show(
             videoReady
               ? drawing
                 ? '画笔正在听 · 说想画什么，或直接说怎么改'
-                : '正在听 · MiniCPM 原声 + 窗口视频 · Esc 暂停'
+                : volcKey
+                  ? '正在听 · 火山识别 + MiniCPM 音视频 · Esc 暂停'
+                  : '正在听 · 本机识别 + MiniCPM 音视频 · Esc 暂停'
               : '请切到要操作的窗口再说 · 当前没有窗口视频',
           )
           refresh()
@@ -519,7 +527,7 @@ async function start() {
       if (!reviews.current && !ignoredSpeech) {
         if (drawing) {
           studio.partial(e)
-          show('画笔 · ' + e.text)
+          if (e.text) show('画笔 · ' + e.text)
         } else {
           stream.partial(e)
           if (e.flushing) live.partial(e)
@@ -535,7 +543,7 @@ async function start() {
               live.partial(e)
             } else if (!live.state?.dispatched) live.cancel('local')
           }
-          show(stream.caption(e.text))
+          if (e.text) show(stream.caption(e.text))
         }
       }
     } else if (e.event === 'final' && e.text?.trim()) {
@@ -551,6 +559,21 @@ async function start() {
       if (!reviews.current)
         show(active ? '继续执行…' : dialog.question ? '请回答 · ' + dialog.lines.at(-1).text : '正在听…')
     }
+  }
+  const recognizer = (asr = volcSpeech(onSpeech, {
+    key: volcKey,
+    context: async () => {
+      const review = Boolean(reviews.current || reviews.spokenId)
+      if (sample) return { review }
+      const front = await bridge.ask('front')
+      permitted(front.bundle)
+      return { lines: dialog.speechLines, app: front.app, apps, review: review || !!reviews.current }
+    },
+    trace: (e) => {
+      if (id !== generation) return
+      trace(e, speechRequest ?? request)
+      if (e.event === 'asr_fallback' && !reviews.current && !ignoredSpeech) show('本句使用本机识别')
+    },
   }))
   if (!sample) {
     bridge.audio.on('data', captureAudio)
@@ -611,7 +634,10 @@ bridge.on('event', ({ event, message, reviewId }) => {
     if (listening) pause('记忆已清空 · 录制已保存，点击开始语音')
     else show('记忆已清空 · 之前的本机回放仍保留')
   } else if (event === 'takeover' && listening && (active || dialog.turns || stream.current || av.turn)) {
-    if (dialog.hold) ignoredSpeech = true
+    if (dialog.hold) {
+      ignoredSpeech = true
+      asr?.cancelTurn()
+    }
     const changed = Boolean(active || stream.current) || dialog.lines.at(-1)?.boundary !== 'manual'
     studio?.cancel('manual')
     picker.cancel()
@@ -655,21 +681,16 @@ process.on('SIGINT', exit)
 process.on('SIGTERM', exit)
 process.on('SIGHUP', exit)
 trace({ event: 'launch' })
-show('正在预热 MiniCPM · 点击开始后录音录屏')
+show('预热中 · ' + speechNotice)
 av.warm()
   .then(() => {
     if (!listening && !exiting && !stopping) {
       trace({ event: 'av_warm' })
-      if (!opening)
-        show(
-          drawing
-            ? 'Kleki 已就绪 · 点开始语音，说出你的修改'
-            : 'MiniCPM 已就绪 · 开始后保存原声、录屏和操作日志',
-        )
+      if (!opening) show(drawing ? 'Kleki 已就绪 · 点开始语音，说出你的修改' : '已就绪 · ' + speechNotice)
       preheatRelease = setTimeout(() => {
         if (listening || exiting) return
         av.close()
-        show('MiniCPM 待机 · 开始后加载模型并保存录音录屏')
+        show('待机 · ' + speechNotice)
       }, 300000)
       preheatRelease.unref()
     }

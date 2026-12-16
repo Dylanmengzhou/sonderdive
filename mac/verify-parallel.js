@@ -12,12 +12,14 @@ import { readKey } from '../terra.js'
 import { AVInput } from './av.js'
 import { Brain } from './brain.js'
 import { Bridge, root, speech } from './bridge.js'
+import { readVolcKey, volcSpeech } from './volc-speech.js'
 import { FrameRing } from './frames.js'
 import { navigation } from './navigation.js'
 import { LivePlanner } from './parallel.js'
 import { fixtureSource } from './voice-fixture.js'
 
 process.umask(0o077)
+const volcKey = process.argv.includes('--volc') ? await readVolcKey() : null
 const withAV = process.argv.includes('--av')
 const phrase = '在当前窗口里把焦点移到用于查找内容的那个输入框，先放在那里就行，不用输入任何文字'
 const brain = new Brain(await readKey())
@@ -220,7 +222,8 @@ async function run() {
       scope,
     })
   }
-  asr = speech((e) => {
+  const recognize = volcKey ? (callback) => volcSpeech(callback, { key: volcKey }) : speech
+  asr = recognize((e) => {
     if (signal.aborted) return
     try {
       if (e.event === 'ready') return ready.resolve()
@@ -241,6 +244,7 @@ async function run() {
         Promise.resolve(live.partial(e)).catch(abort)
       } else if (e.event === 'final') {
         assert.ok(onset !== undefined && finalAt === undefined)
+        if (volcKey) assert.equal(e.provider, 'volcengine')
         finalAt = elapsed()
         assert.equal(e.text, phrase.replaceAll('，', ''), 'Unexpected ASR transcript')
         done.resolve(Promise.all([live.finish(e.text), av && finishAV(e)]))
@@ -283,6 +287,7 @@ async function run() {
   ])
   await scene()
   log({
+    provider: volcKey ? 'volcengine' : 'local',
     onsetMs: Math.round(onset),
     firstPartialMs: Math.round(firstPartial),
     firstPlanMs: Math.round(firstPlan),

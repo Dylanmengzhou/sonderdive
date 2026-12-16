@@ -48,7 +48,7 @@ class PrefixPreview:
         return asr.get_result(self.stream).strip()
 
 
-def listen(source, publish=emit, *, preview=True, clock=False):
+def listen(source, publish=emit, *, preview=True, clock=False, step_samples=4096):
     asr = sherpa_onnx.OnlineRecognizer.from_transducer(
         tokens=str(MODEL / 'tokens.txt'),
         encoder=str(MODEL / 'encoder.int8.onnx'),
@@ -96,7 +96,7 @@ def listen(source, publish=emit, *, preview=True, clock=False):
         if stream is None:
             return
         ended = not block or not vad.empty()
-        if clock and not ended and samples - tick >= 4096:
+        if clock and not ended and samples - tick >= step_samples:
             # Publish only consumed PCM. Bytes buffered in the stdin pipe
             # might already belong to the next command.
             tick = samples
@@ -142,4 +142,5 @@ def listen(source, publish=emit, *, preview=True, clock=False):
 
 
 if __name__ == '__main__':
-    listen(sys.stdin.buffer, preview='--no-preview' not in sys.argv, clock='--clock' in sys.argv)
+    listen(sys.stdin.buffer, preview='--no-preview' not in sys.argv, clock='--clock' in sys.argv,
+           step_samples=2048 if '--fast-clock' in sys.argv else 4096)

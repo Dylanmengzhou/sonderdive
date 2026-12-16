@@ -72,7 +72,7 @@ export class ReviewGate {
     const approve = approvals.has(value)
     const refuse = refusals.has(value)
     const incomplete =
-      this.current && value.length >= 2 && [...approvals].some((word) => word.startsWith(value))
+      this.current && value.length > 0 && [...approvals].some((word) => word.startsWith(value))
     if (!approve && !refuse && !incomplete) return false
     this.trace({
       event: 'utterance',

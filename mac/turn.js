@@ -58,9 +58,19 @@ function followAV({ ready, result }, signal, trace) {
 }
 
 // Keep each command's trace and memory bound to its own cancellation signal.
-export async function runTurn({ control, dialog, goal, signal, trace, early, audiovisual, liveAV }) {
+export async function runTurn({
+  control,
+  dialog,
+  goal,
+  spoken,
+  signal,
+  trace,
+  early,
+  audiovisual,
+  liveAV,
+}) {
   signal.throwIfAborted()
-  const context = dialog.input(goal)
+  const context = dialog.input(goal, spoken)
   trace({
     event: 'utterance',
     text: goal,

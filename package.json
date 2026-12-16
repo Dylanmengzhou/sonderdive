@@ -13,6 +13,7 @@
     "build:mac": "bash mac/build.sh",
     "test:draw": "node kleki/verify.js",
     "draw": "node mac/live.js --kleki",
+    "test:volc": "node mac/verify-volc.js",
     "test:av": "swiftc mac/Fixture.swift -o mac/bin/fixture && node mac/verify-av.js",
     "test:parallel": "swiftc mac/ChatFixture.swift -o mac/bin/chat-test && node mac/verify-parallel.js --av",
     "test:dispatch": "swiftc mac/ChatFixture.swift -o mac/bin/chat-test && node mac/verify-dispatch.js",

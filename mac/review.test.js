@@ -27,6 +27,9 @@ test('only an explicit final result can complete the current review once', async
     const pending = ask()
     const { reviewId } = gate.current
     assert.equal(statuses.at(-1).id, reviewId)
+    assert.ok(speak('确'))
+    assert.equal(gate.current.reviewId, reviewId)
+    assert.equal(dialog.hold, undefined)
     assert.ok(speak('我确'))
     assert.equal(gate.current.reviewId, reviewId)
     assert.equal(dialog.hold, undefined)

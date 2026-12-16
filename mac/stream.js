@@ -82,6 +82,7 @@ export class SpeechStream {
       if (this.planner && destination(e.text, this.apps)) this.planner.warm?.()
       return
     }
+    if (e.provider === 'volcengine') s.preview = undefined
     s.text = e.text
     if (!s.pending) this.schedule(s)
     if (this.planner && !s.pending && !s.attempts && !s.candidate && !s.prediction) {

@@ -1,4 +1,6 @@
-# 离线语音识别
+# 本机识别与语音分段
+
+Terra 主程序默认使用[火山引擎流式识别](../README.md#火山引擎流式识别与长会话)，此处的 Python 进程负责本机分段和备用识别。主程序使用 `--clock --fast-clock --no-preview`，每 2048 个采样点报告一次已读取的位置，让云端按 128 毫秒一包跟进，并保持与 MiniCPM 使用同一个原声时钟。单独运行下面的 Python 测试只使用本机。
 
 在项目根目录执行 `voice/setup.sh`。安装脚本使用 uv、本地 Python 3.12 和带 SHA-256 校验的模型，虚拟环境与模型均在此目录。首次安装需要联网。运行时使用 [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models) 提供的中英双语 [X-ASR](https://github.com/Gilgamesh-J/X-ASR) 160 ms int8 和 [Silero VAD](https://github.com/snakers4/silero-vad)。160 ms 是模型的块大小，完整语音指令的响应还包含端点检测、推理与动作时间。
 

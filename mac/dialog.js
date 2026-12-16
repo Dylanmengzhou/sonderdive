@@ -2,6 +2,7 @@
 // Keep transcript, dispatch receipts and reported results distinct. Never replay coordinates or approvals.
 export class Dialog {
   lines = []
+  speechLines = []
   turns = 0
   question = false
   hold
@@ -31,13 +32,21 @@ export class Dialog {
   }
   clear() {
     this.lines = []
+    this.speechLines = []
     this.turns = 0
     this.question = false
     this.resume()
   }
-  input(text) {
+  // ASR may need a turn before the planner accepts it, including when interrupted
+  // or drawing. Share its receipt list so later privacy filters see input actions.
+  rememberSpeech(text) {
+    const line = { role: 'user', text }
+    this.speechLines.push(line)
+    return line
+  }
+  input(text, spoken) {
     const context = this.lines.slice()
-    this.lines.push({ role: 'user', text })
+    this.lines.push(spoken?.text === text ? spoken : { role: 'user', text })
     this.turns++
     this.question = false
     this.resume()
