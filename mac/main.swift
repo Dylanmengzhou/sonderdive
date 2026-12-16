@@ -195,10 +195,6 @@ if !quiet {
 MainActor.assumeIsolated {
   recorder.onFailure = { message in emit(["event": "recordError", "message": message]) }
 }
-mic.onProcessing = { mode in
-  MainActor.assumeIsolated { panel.setVoiceProcessing(mode == .voiceProcessing) }
-  emit(mode.event)
-}
 mic.onFailure = { message in emit(["event": "micError", "message": message]) }
 @MainActor func route(_ r: Obj) {
   let id = r["id"] as? Int ?? 0

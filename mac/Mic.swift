@@ -2,34 +2,6 @@ import AVFoundation
 import Darwin
 import Foundation
 
-enum MicSetupError: String, Error {
-  case processingUnavailable, format, start
-}
-
-/// Try the system echo canceller first on each new route. If the device
-/// rejects it, retry once with a fresh, input-only engine.
-enum MicProcessing: Equatable {
-  case voiceProcessing
-  case standard(MicSetupError)
-
-  static func start<T>(_ open: (Bool) throws -> T) throws -> (T, Self) {
-    do {
-      return (try open(true), .voiceProcessing)
-    } catch let reason as MicSetupError {
-      return (try open(false), .standard(reason))
-    }
-  }
-
-  var event: [String: Any] {
-    switch self {
-    case .voiceProcessing:
-      return ["event": "mic_processing", "voiceProcessing": true]
-    case .standard(let reason):
-      return ["event": "mic_processing", "voiceProcessing": false, "fallback": reason.rawValue]
-    }
-  }
-}
-
 /// The supplied audio channel stays open across sessions. The command-line
 /// harness inherits fd 3, while the application owns a dedicated socket.
 final class Mic {
@@ -46,7 +18,6 @@ final class Mic {
 
   /// Set by hosts that want to surface a later disconnect to the user.
   var onFailure: ((String) -> Void)?
-  var onProcessing: ((MicProcessing) -> Void)?
 
   func start(_ completion: @escaping (String?) -> Void) {
     dispatchPrecondition(condition: .onQueue(.main))
@@ -108,20 +79,33 @@ final class Mic {
       return
     }
     _ = fcntl(output.fileDescriptor, F_SETNOSIGPIPE, 1)
-    let mode: MicProcessing
-    let device: AVAudioEngine
-    do {
-      ((device, stream), mode) = try MicProcessing.start { processing in
-        try self.makeInput(processing: processing, id: id)
-      }
-    } catch MicSetupError.format {
+    let device = AVAudioEngine()
+    let input = device.inputNode
+    let format = input.outputFormat(forBus: 0)
+    guard format.sampleRate > 0, format.channelCount > 0,
+      let output = MicStream(
+        from: format, pipe: self.output,
+        failure: { [weak self] in
+          guard let self, self.generation == id else { return }
+          self.fail("麦克风音频转换或传输失败")
+        })
+    else {
       fail("没有可用的麦克风或音频格式不受支持")
       return
+    }
+    stream = output
+    engine = device
+    let frames = AVAudioFrameCount(max(1, format.sampleRate * 0.020))
+    input.installTap(onBus: 0, bufferSize: frames, format: format) { buffer, _ in
+      output.consume(buffer)
+    }
+    do {
+      device.prepare()
+      try device.start()
     } catch {
       fail("无法启动麦克风，请检查输入设备与系统权限")
       return
     }
-    engine = device
     observer = NotificationCenter.default.addObserver(
       forName: .AVAudioEngineConfigurationChange, object: device, queue: .main
     ) { [weak self] _ in
@@ -141,58 +125,9 @@ final class Mic {
         self?.open(next)
       }
     }
-    onProcessing?(mode)
     let reply = pending
     pending = nil
     reply?(nil)
-  }
-
-  private func makeInput(processing: Bool, id: Int) throws -> (AVAudioEngine, MicStream) {
-    let device = AVAudioEngine()
-    let input = device.inputNode
-    if processing {
-      // Configure both I/O nodes while stopped. The route's format can change
-      // when voice processing is enabled, so only build the tap afterwards.
-      do { try input.setVoiceProcessingEnabled(true) } catch {
-        throw MicSetupError.processingUnavailable
-      }
-      guard input.isVoiceProcessingEnabled, !input.isVoiceProcessingBypassed else {
-        throw MicSetupError.processingUnavailable
-      }
-      if #available(macOS 14, *) {
-        input.voiceProcessingOtherAudioDuckingConfiguration = .init(
-          enableAdvancedDucking: true, duckingLevel: .min)
-      }
-    }
-    let hardware = input.inputFormat(forBus: 0)
-    let format = input.outputFormat(forBus: 0)
-    guard hardware.sampleRate > 0, hardware.channelCount > 0,
-      format.sampleRate > 0, format.channelCount > 0,
-      let output = MicStream(
-        from: format, pipe: self.output,
-        failure: { [weak self, weak device] in
-          guard let self, let device, self.engine === device, self.generation == id else { return }
-          self.fail("麦克风音频转换或传输失败")
-        })
-    else { throw MicSetupError.format }
-
-    let frames = AVAudioFrameCount(max(1, format.sampleRate * 0.020))
-    input.installTap(onBus: 0, bufferSize: frames, format: format) { buffer, _ in
-      output.consume(buffer)
-    }
-    do {
-      device.prepare()
-      try device.start()
-      if processing && (!input.isVoiceProcessingEnabled || input.isVoiceProcessingBypassed) {
-        throw MicSetupError.processingUnavailable
-      }
-      return (device, output)
-    } catch {
-      output.cancel()
-      input.removeTap(onBus: 0)
-      device.stop()
-      throw (error as? MicSetupError) ?? .start
-    }
   }
 }
 

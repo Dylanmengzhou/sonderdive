@@ -86,42 +86,8 @@ enum MicStreamTest {
     }
     return 2 * hypot(sine, cosine) / (Double(samples.count) * 32768)
   }
-  private static func testProcessing() throws {
-    var calls = [Bool]()
-    let (processed, mode) = try MicProcessing.start { enabled in
-      calls.append(enabled)
-      return enabled
-    }
-    precondition(processed && mode == .voiceProcessing && calls == [true])
-    precondition(mode.event["voiceProcessing"] as? Bool == true && mode.event["fallback"] == nil)
-
-    // A failed engine can never be reused. The next route starts with
-    // voice processing again, independent of the previous fallback.
-    for reason in [MicSetupError.processingUnavailable, .format, .start] {
-      calls.removeAll()
-      let (processed, mode) = try MicProcessing.start { enabled in
-        calls.append(enabled)
-        if enabled { throw reason }
-        return enabled
-      }
-      precondition(!processed && calls == [true, false] && mode == .standard(reason))
-      precondition(mode.event["voiceProcessing"] as? Bool == false)
-      precondition(mode.event["fallback"] as? String == reason.rawValue)
-    }
-    calls.removeAll()
-    do {
-      _ = try MicProcessing.start { enabled -> Bool in
-        calls.append(enabled)
-        throw enabled ? MicSetupError.processingUnavailable : MicSetupError.start
-      }
-      preconditionFailure("Both input attempts failed")
-    } catch MicSetupError.start {
-      precondition(calls == [true, false])
-    }
-  }
 
   @MainActor static func main() async throws {
-    try testProcessing()
     for (rate, channels) in [(48000, 1), (48000, 2), (44100, 1), (44100, 2), (16000, 1)] {
       let regular = try await capture(rate, channels: AVAudioChannelCount(channels), split: false)
       let short = try await capture(rate, channels: AVAudioChannelCount(channels), split: true)
