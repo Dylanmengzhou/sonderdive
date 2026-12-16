@@ -40,8 +40,8 @@ export function newView(previous, frame) {
 export class AVInput {
   buffer = Buffer.alloc(rate * 2 * 40)
   bytes = 0
-  constructor({ bridge, trace, scope = () => true, model = new Omni(), timeout = 14000 }) {
-    Object.assign(this, { bridge, trace, scope, model, timeout })
+  constructor({ bridge, trace, scope = () => true, model = new Omni(), timeout = 14000, desktop = false }) {
+    Object.assign(this, { bridge, trace, scope, model, timeout, desktop })
   }
   warm() {
     return this.model.warm()
@@ -123,10 +123,12 @@ export class AVInput {
   }
   async fetchFrame(t) {
     try {
-      const frame = await this.bridge.ask('videoFrame')
+      const frame = this.desktop
+        ? await this.bridge.ask('computerFrame', { preview: true })
+        : await this.bridge.ask('videoFrame')
       if (this.turn !== t || t.error) return
       if (!this.scope(frame)) throw Error('视频窗口已切换')
-      permitted(frame.bundle ?? '')
+      if (!this.desktop) permitted(frame.bundle ?? '')
       if (!frame.jpeg || !frame.pid || !frame.seq) throw Error('没有有效的窗口视频')
       return frame
     } catch (error) {
@@ -224,8 +226,10 @@ export class AVInput {
     } else if (msg.event === 'text') t.text += msg.text
     else if (msg.event === 'error') this.fail(t, Error(msg.message))
     else if (msg.event === 'done') {
-      if (!t.submitted || !t.text.trim() || !t.visual || t.frames !== t.visual || t.encoded !== t.segments)
+      if (!t.submitted || !t.text.trim() || !t.visual || t.frames !== t.visual || t.encoded !== t.segments){
+        t.trace({event:'av_incomplete',submitted:t.submitted,summaryPresent:!!t.text.trim(),frames:t.frames,visual:t.visual,encoded:t.encoded,segments:t.segments})
         return this.fail(t, Error('MiniCPM 没有完整接收语音和画面'))
+      }
       const result = { summary: t.text.trim(), frames: t.visual, samples: t.next - t.start }
       t.trace({
         event: 'av_result',

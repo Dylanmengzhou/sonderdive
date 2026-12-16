@@ -2,24 +2,37 @@ import { isDeepStrictEqual } from 'node:util'
 
 export const maxActions = 5
 const limit = 32 * 1024
-const invalid = () => Error('Terra 的动作流格式无效，已停止')
+const invalid = () => Object.assign(Error('Terra 的动作流格式无效，已停止'), { invalidStream: true })
 const requireValue = (ok) => {
   if (!ok) throw invalid()
 }
 
-// Only the root array of flat action objects is meaningful. One yield consumes
-// one JSON token. A brace in dictated text never becomes a command boundary.
-function* envelope() {
+// Arrays are for structured numeric parameters such as pointer paths. Never
+// look for action boundaries in text or allow nested command objects.
+function* value(raw, depth) {
+  if (raw !== '[' || !depth) return JSON.parse(raw)
+  const list = []
+  let token = yield
+  if (token === ']') return list
+  while (true) {
+    list.push(yield* value(token, depth - 1))
+    const separator = yield
+    if (separator === ']') return list
+    requireValue(separator === ',')
+    token = yield
+  }
+}
+
+function* envelope({ maxItems = maxActions, arrayDepth = 0 }) {
   requireValue((yield) === '{' && JSON.parse(yield) === 'actions' && (yield) === ':' && (yield) === '[')
   for (let i = 0; ; i++) {
-    requireValue(i < maxActions && (yield) === '{')
+    requireValue(i < maxItems && (yield) === '{')
     const action = {}
     while (true) {
       const key = JSON.parse(yield)
       requireValue(typeof key === 'string' && key !== '__proto__' && !Object.hasOwn(action, key))
       requireValue((yield) === ':')
-      // JSON.parse rejects a lone opening brace or bracket, forbidding nested values.
-      action[key] = JSON.parse(yield)
+      action[key] = yield* value(yield, arrayDepth)
       const separator = yield
       if (separator === '}') break
       requireValue(separator === ',')
@@ -31,8 +44,11 @@ function* envelope() {
   requireValue((yield) === '}')
 }
 
-function decoder(validate, accept) {
-  const parser = envelope()
+function decoder(options, accept) {
+  const { validate, placement, maxSize = limit } = options
+  const parser = envelope(options)
+  let count = 0,
+    terminal = false
   parser.next()
   let done = false,
     quoted = false,
@@ -49,13 +65,17 @@ function decoder(validate, accept) {
     }
     done = step.done
     if (step.value) {
-      requireValue(validate(step.value))
-      accept(step.value)
+      requireValue(!terminal && validate(step.value))
+      const position = placement?.(step.value)
+      terminal = position === 'alone' || position === 'last'
+      requireValue(position !== 'alone' || count === 0)
+      count++
+      accept(step.value, terminal)
     }
   }
   return {
     push(delta) {
-      requireValue(typeof delta === 'string' && delta.length <= limit - size)
+      requireValue(typeof delta === 'string' && delta.length <= maxSize - size)
       size += delta.length
       for (const ch of delta) {
         if (quoted) {
@@ -87,8 +107,10 @@ function decoder(validate, accept) {
   }
 }
 
-export function actionStream({ validate, onAction, signal }) {
+export function actionStream(options) {
+  const { onAction, signal } = options
   const emitted = []
+  let callbackFailed = false
   const sequences = new Map()
   let ended = false
   function deliver(action) {
@@ -96,13 +118,28 @@ export function actionStream({ validate, onAction, signal }) {
     const index = emitted.length
     emitted.push(action)
     // Mutations by a consumer cannot invalidate the canonical prefix.
-    onAction?.({ ...action }, index)
+    try {
+      onAction?.(structuredClone(action), index)
+    } catch (error) {
+      callbackFailed = true
+      throw error
+    }
     signal.throwIfAborted()
   }
-  const partial = decoder(validate, deliver)
+  let heldState
+  const partial = decoder(options, (action, terminal) => {
+    if (terminal) heldState = action
+    else deliver(action)
+  })
   return {
     get count() {
       return emitted.length
+    },
+    get callbackFailed() {
+      return callbackFailed
+    },
+    get prefix() {
+      return structuredClone(emitted)
     },
     push(delta, sequence) {
       requireValue(!ended)
@@ -129,9 +166,11 @@ export function actionStream({ validate, onAction, signal }) {
       // HTTP may have no deltas. Validate the entire result, including suffix,
       // before delivering anything not already seen on the socket.
       const actions = []
-      const final = decoder(validate, (action) => actions.push(action))
+      const final = decoder(options, (action) => actions.push(action))
       final.push(text)
       final.end()
+      if (heldState)
+        requireValue(actions.length === emitted.length + 1 && isDeepStrictEqual(actions.at(-1), heldState))
       if (!isDeepStrictEqual(actions.slice(0, emitted.length), emitted))
         throw Error('Terra 最终动作与已接收的动作不一致，已停止')
       for (const action of actions.slice(emitted.length)) deliver(action)

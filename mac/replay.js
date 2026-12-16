@@ -39,6 +39,19 @@ function player() {
   $('date').textContent = origin ? new Date(origin).toLocaleString('zh-CN', { hour12: false }) : '无记录'
   const labels = {
     partial: '临时转写',
+    live_plan: '说话中规划',
+    live_executed: '提前操作回执',
+    speech_final: '最终转写',
+    asr_cloud_partial: '火山中间结果',
+    asr_cloud_final: '火山最终转写',
+    asr_local_final: '本机最终转写',
+    asr_fallback: '转到本机识别',
+    av_incomplete: '本机音视频摘要不完整',
+    av_ready: '音视频就绪状态',
+    stream_cancelled: '取消旧计划',
+    stream_end: '本轮规划结束',
+    input_interrupted: '输入中断',
+    command_failed: '任务中断',
     early_candidate: '首步候选',
     early_plan: '提前判断应用',
     early_decision: '应用判断结果',
@@ -104,10 +117,21 @@ function player() {
     interrupted: '打断',
   }
   const group = (e) =>
-    e.event === 'utterance'
+    [
+      'utterance',
+      'partial',
+      'speech_final',
+      'asr_cloud_partial',
+      'asr_cloud_final',
+      'asr_local_final',
+    ].includes(e.event)
       ? 'voice'
       : [
             'av_failed',
+            'av_incomplete',
+            'asr_fallback',
+            'input_interrupted',
+            'command_failed',
             'failure',
             'interrupted',
             'error',
@@ -125,6 +149,8 @@ function player() {
               'av_input',
               'av_result',
               'model_input',
+              'live_plan',
+              'live_executed',
               'early_dispatch',
               'early_executed',
             ].includes(e.event)
@@ -149,7 +175,7 @@ function player() {
       e.text,
       e.summary,
       e.part,
-      e.beforeFinal ? '说话中' : '',
+      e.duringSpeech || e.beforeFinal ? '最终转写前' : '',
       e.changes?.length ? e.changes : '',
       Number.isFinite(e.samples) ? (e.samples / 16000).toFixed(2) + ' 秒原声' : '',
       Number.isFinite(e.frames) ? e.frames + ' 帧视频' : '',

@@ -51,7 +51,15 @@ final class Recorder {
       completion(["error": "录屏未启动"])
       return
     }
-    group.video.read(request, completion: completion)
+    group.videoFrame(request, completion: completion)
+  }
+
+  func computerFrame(_ request: Obj, completion: @escaping (Obj) -> Void) {
+    guard #available(macOS 15, *), let group = session as? CaptureGroup else {
+      completion(["error": "录屏未启动"])
+      return
+    }
+    group.computerFrame(request, completion: completion)
   }
 }
 
@@ -76,6 +84,7 @@ private final class DisplayTrack {
   var requestedStop = false
   var stopped = false
   var finalized = false
+  var fileDuration: Double?
 
   init(_ display: SCDisplay, _ directory: URL, _ delegate: CaptureGroup) throws {
     id = display.displayID
@@ -111,7 +120,7 @@ private final class DisplayTrack {
     ]
     if let startedAt { result["startedAt"] = startedAt }
     if finalized {
-      let duration = output.recordedDuration.seconds
+      let duration = fileDuration ?? output.recordedDuration.seconds
       result["durationMs"] = duration.isFinite ? Int64(duration * 1000) : 0
       result["bytes"] =
         (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? output.recordedFileSize
@@ -134,8 +143,26 @@ private final class CaptureGroup: NSObject, RecordingSession, SCStreamDelegate,
   private var stops = [(Obj) -> Void]()
   private var failure: String?
   private var stoppedAt: Int64?
-  let video = VideoFeed()
+  private var video: VideoFeed?
+  private var screen: ScreenFeed?
   private var videoStopped = false
+  private var screenStopped = false
+
+  // Only start the legacy isolated window stream when it actually has a reader.
+  func videoFrame(_ request: Obj, completion: @escaping (Obj) -> Void) {
+    guard phase == .live else { return completion(["error": "录屏未启动"]) }
+    if video == nil {
+      let feed = VideoFeed()
+      feed.start(tracks.map { $0.id })
+      video = feed
+    }
+    video?.read(request, completion: completion)
+  }
+
+  func computerFrame(_ request: Obj, completion: @escaping (Obj) -> Void) {
+    guard phase == .live, let screen else { return completion(["error": "录屏未启动"]) }
+    screen.read(request, completion: completion)
+  }
 
   func start(_ folder: URL, _ completion: @escaping (Obj) -> Void) {
     startup = completion
@@ -151,6 +178,7 @@ private final class CaptureGroup: NSObject, RecordingSession, SCStreamDelegate,
           fail("没有可录制的屏幕")
           return
         }
+        screen = ScreenFeed(content)
         tracks = try content.displays.map { try DisplayTrack($0, folder, self) }
         for track in tracks { beginCapture(track) }
       } catch { self?.fail("无法建立屏幕录制（\((error as NSError).code)）") }
@@ -194,9 +222,16 @@ private final class CaptureGroup: NSObject, RecordingSession, SCStreamDelegate,
     if phase != .stopping {
       phase = .stopping
       stoppedAt = epochMs()
-      video.stop { [weak self] in
+      videoStopped = video == nil
+      screenStopped = screen == nil
+      video?.stop { [weak self] in
         guard let self, self.phase == .stopping else { return }
         self.videoStopped = true
+        self.advance()
+      }
+      screen?.stop { [weak self] in
+        guard let self, self.phase == .stopping else { return }
+        self.screenStopped = true
         self.advance()
       }
       DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
@@ -222,7 +257,6 @@ private final class CaptureGroup: NSObject, RecordingSession, SCStreamDelegate,
   private func advance() {
     if phase == .starting && tracks.allSatisfy({ $0.capturing && $0.startedAt != nil }) {
       phase = .live
-      video.start(tracks.map { $0.id })
       let callback = startup
       startup = nil
       callback?(report())
@@ -240,7 +274,9 @@ private final class CaptureGroup: NSObject, RecordingSession, SCStreamDelegate,
       }
     }
     // stopCapture completion alone is not proof that the MP4 has been flushed.
-    if videoStopped && tracks.allSatisfy({ $0.stopped && $0.finalized }) { finish() }
+    if videoStopped && screenStopped && tracks.allSatisfy({ $0.stopped && $0.finalized }) {
+      finish()
+    }
   }
 
   private func finish() {
@@ -272,8 +308,18 @@ private final class CaptureGroup: NSObject, RecordingSession, SCStreamDelegate,
       guard let self,
         let track = self.tracks.first(where: { ObjectIdentifier($0.output) == identity })
       else { return }
-      track.finalized = true
-      if self.phase != .stopping { self.fail("录屏提前结束") } else { self.advance() }
+      // ScreenCaptureKit can report zero for a playable short recording.
+      // Read duration from the finalized movie before publishing the receipt.
+      if self.phase != .stopping { self.fail("录屏提前结束") }
+      Task { @MainActor in
+        let duration = try? await AVURLAsset(url: track.url).load(.duration)
+        guard self.phase != .closed else { return }
+        if let seconds = duration?.seconds, seconds.isFinite, seconds > 0 {
+          track.fileDuration = seconds
+        }
+        track.finalized = true
+        self.advance()
+      }
     }
   }
 

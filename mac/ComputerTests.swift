@@ -1,0 +1,120 @@
+// Offline only. Compile these two files together. The event sink below never
+// posts to macOS and no real window, screen capture or permission is required.
+// swiftc -swift-version 5 Computer.swift ComputerTests.swift -o ../.debug/computer-tests
+import AppKit
+
+typealias Obj = [String: Any]
+struct Issue: Error {
+  let reason: String
+  init(_ reason: String) { self.reason = reason }
+}
+
+@MainActor private var posted = [CGEvent]()
+@MainActor private var cleared = [CGPoint]()
+@MainActor private var pid: pid_t = 32
+@MainActor private var onDrag: (() -> Void)?
+struct FakeApplication { let processIdentifier: pid_t }
+@MainActor func foreground() throws -> FakeApplication { FakeApplication(processIdentifier: pid) }
+func CGDisplayIsActive(_ display: CGDirectDisplayID) -> Int32 { display == 19 ? 1 : 0 }
+func CGDisplayBounds(_ display: CGDirectDisplayID) -> CGRect {
+  CGRect(x: -1600, y: -100, width: 1600, height: 900)
+}
+func AXIsProcessTrusted() -> Bool { true }
+@MainActor func post(_ event: CGEvent?) {
+  guard let event else { fatalError("invalid event") }
+  posted.append(event)
+  if event.type == .leftMouseDragged {
+    let once = onDrag
+    onDrag = nil
+    once?()
+  }
+}
+@MainActor func clearPanel(at point: CGPoint) throws { cleared.append(point) }
+
+@main @MainActor struct ComputerTests {
+  static func replay(_ action: Obj, epoch: UInt64? = nil) async throws -> Obj {
+    posted.removeAll()
+    cleared.removeAll()
+    let request: Obj = [
+      "op": "computer", "pid": 32, "displayID": 19, "width": 800, "height": 450, "action": action,
+    ]
+    let json = try JSONSerialization.data(withJSONObject: request)
+    let decoded = try JSONSerialization.jsonObject(with: json) as! Obj
+    let result = try await computerInput(decoded, epoch: epoch)
+    precondition(result["events"] as? Int == posted.count && result["posted"] as? Bool == true)
+    return result
+  }
+
+  static func rejected(_ action: Obj, epoch: UInt64? = nil) async {
+    do {
+      _ = try await replay(action, epoch: epoch)
+      fatalError("Invalid action accepted")
+    } catch {
+      precondition(error is Issue && posted.isEmpty)
+    }
+  }
+
+  static func main() async throws {
+    _ = try await replay(["op": "double", "x": 125, "y": 100])
+    precondition(
+      posted.map(\.type) == [
+        .mouseMoved, .leftMouseDown, .leftMouseUp, .leftMouseDown, .leftMouseUp,
+      ])
+    precondition(posted.last?.getIntegerValueField(.mouseEventClickState) == 2)
+    precondition(cleared == [CGPoint(x: -1350, y: 100)])
+    precondition(posted.allSatisfy { $0.location == cleared[0] })
+    _ = try await replay(["op": "right", "x": 0, "y": 0])
+    precondition(posted.map(\.type) == [.mouseMoved, .rightMouseDown, .rightMouseUp])
+    _ = try await replay(["op": "move", "x": 799, "y": 449])
+    precondition(posted.count == 1 && posted[0].location == CGPoint(x: -2, y: 798))
+    _ = try await replay(["op": "scroll", "x": 700, "y": 40, "dx": 30, "dy": -20])
+    let wheel = posted.last!
+    precondition(wheel.type == .scrollWheel && wheel.location == CGPoint(x: -200, y: -20))
+    precondition(wheel.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) == 20)
+    precondition(wheel.getIntegerValueField(.scrollWheelEventPointDeltaAxis2) == -30)
+
+    _ = try await replay(["op": "key", "key": "cmd+shift+t"])
+    precondition(posted.map(\.type) == [.keyDown, .keyUp])
+    precondition(
+      posted.allSatisfy {
+        $0.flags == [.maskCommand, .maskShift]
+          && $0.getIntegerValueField(.keyboardEventKeycode) == 17
+      })
+    let message = String(repeating: "中文测试 ABC 😀", count: 90)
+    _ = try await replay(["op": "type", "text": message])
+    let replayed = posted.filter { $0.type == .keyDown }.map { event in
+      var data = [UniChar](repeating: 0, count: 32)
+      var count = 0
+      event.keyboardGetUnicodeString(
+        maxStringLength: data.count, actualStringLength: &count, unicodeString: &data)
+      return String(decoding: data.prefix(count), as: UTF16.self)
+    }.joined()
+    precondition(replayed == message)
+
+    let path: Obj = ["op": "drag", "points": [[100, 50], [130, 51], [123, 90]]]
+    let result = try await replay(path)
+    precondition(result["ok"] as? Bool == true)
+    precondition(posted[1].type == .leftMouseDown && posted[2].type == .leftMouseDragged)
+    precondition(posted.last?.location == CGPoint(x: -1354, y: 80))
+    precondition(posted.last?.type == .leftMouseUp && posted.count > 6)
+    for interrupt in [{ cancelComputerInput() }, { pid = 73 }] {
+      onDrag = interrupt
+      let partial = try await replay(path)
+      precondition(partial["ok"] as? Bool == false && partial["reason"] is String)
+      precondition(
+        posted.map(\.type) == [.mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp])
+      precondition(posted[3].location == posted[2].location)
+      pid = 32
+    }
+    let expired = computerInputEpoch
+    cancelComputerInput()
+    await rejected(path, epoch: expired)
+    await rejected(["op": "drag", "points": [[2, 0], [56, 77], [800, 34]]])
+    await rejected(["op": "move", "x": false, "y": 0])
+    await rejected(["op": "click", "x": 1.5, "y": 2])
+    await rejected(["op": "key", "key": "cmd+unknown+a"])
+    pid = 73
+    await rejected(["op": "type", "text": "stale"])
+    print("Computer input offline checks passed")
+  }
+}

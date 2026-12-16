@@ -33,13 +33,19 @@ export class Bridge extends EventEmitter {
     return new Promise((resolve, reject) => {
       const id = ++this.next
       const timer = setTimeout(
-        () => this.pending.get(id)?.({ error: 'Mac 操作超时' }),
-        op === 'listen' ? 45000 : ['recordStart', 'recordStop', 'catalog'].includes(op) ? 21000 : 6500,
+        () => this.pending.get(id)?.({ error: 'Mac 操作超时', unknownResult: op === 'computer' }),
+        op === 'listen'
+          ? 45000
+          : op === 'computer'
+            ? 60000
+            : ['recordStart', 'recordStop', 'catalog'].includes(op)
+              ? 21000
+              : 6500,
       )
       this.pending.set(id, (data) => {
         clearTimeout(timer)
         this.pending.delete(id)
-        if (data.error) reject(Error(data.error))
+        if (data.error) reject(Object.assign(Error(data.error), { unknownResult: data.unknownResult }))
         else resolve(data)
       })
       this.send({ ...args, op, id })

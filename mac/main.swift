@@ -52,18 +52,14 @@ title.frame = NSRect(x: 13, y: 66, width: 87, height: 24)
 title.font = .systemFont(ofSize: 13, weight: .semibold)
 title.textColor = .systemMint
 panel.contentView!.addSubview(title)
-final class Actions: NSObject {
+@MainActor final class Actions: NSObject {
   @objc func button(_ sender: NSButton) {
     guard let id = sender.identifier?.rawValue else { return }
-    if id == "approve" {
-      guard !sender.isHidden, sender.tag > 0 else { return }
-      emit(["event": id, "reviewId": sender.tag])
-    } else {
-      emit(["event": id])
-    }
+    cancelComputerInput()
+    emit(["event": id])
   }
 }
-let handler = Actions()
+let handler = MainActor.assumeIsolated { Actions() }
 func button(_ title: String, _ id: String, _ x: Int, _ w: Int) -> NSButton {
   let b = NSButton(title: title, target: handler, action: #selector(Actions.button(_:)))
   b.identifier = NSUserInterfaceItemIdentifier(id)
@@ -81,11 +77,8 @@ let reset = button("清空记忆", "reset", 207, 89)
 reset.toolTip = "清空当前会话记忆，从新话题开始"
 reset.setAccessibilityLabel("清空当前会话记忆")
 reset.setAccessibilityHelp("先前的指令将不再用于后续对话。")
-let approve = button("确认执行", "approve", 207, 89)
-approve.isHidden = true
-let stop = button("停止 Esc", "stop", 298, 94)
-let draw = button("去画画", "drawing", 394, 88)
-let quit = button("退出", "quit", 483, 66)
+let stop = button("停止 Esc", "stop", 305, 125)
+let quit = button("退出", "quit", 442, 92)
 if let r = NSScreen.main?.visibleFrame {
   panel.setFrameOrigin(CGPoint(x: r.midX - 280, y: r.minY + 12))
 }
@@ -116,6 +109,7 @@ if !quiet {
     .keyDown, .leftMouseDown, .rightMouseDown, .scrollWheel,
   ]) { e in
     if e.cgEvent?.getIntegerValueField(.eventSourceUserData) == marker { return }
+    MainActor.assumeIsolated { cancelComputerInput() }
     if e.type == .keyDown && e.keyCode == 53 {
       emit(["event": "stop"])
     } else if e.type == .keyDown && e.keyCode == 49
@@ -144,26 +138,14 @@ mic.onFailure = { message in emit(["event": "micError", "message": message]) }
       status.stringValue = r["text"] as? String ?? ""
       status.toolTip = status.stringValue
       let listening = r["listening"] as? Bool == true
-      let drawing = r["drawing"] as? Bool == true
-      draw.title = drawing ? "回到桌面" : "去画画"
-      title.stringValue = drawing ? "Terra · 画笔" : "Terra · 音视频"
-      draw.isEnabled = !listening && r["opening"] as? Bool != true
-      start.isEnabled = r["opening"] as? Bool != true
-      draw.toolTip = "先暂停语音，再切换 Kleki 画笔和通用桌面控制"
       if let turns = r["turns"] as? Int { rememberedTurns = max(0, turns) }
       start.title = listening ? "暂停语音" : (rememberedTurns > 0 ? "继续语音" : "开始语音")
       start.bezelColor = listening ? .systemGreen : nil
-      approve.tag = r["reviewId"] as? Int ?? 0
-      let review = approve.tag > 0
-      reset.isHidden = review
-      approve.isHidden = !review
       let recState = r["recording"] as? Bool == true
       replay.isEnabled = !recState && !listening
       sessionInfo.textColor = recState ? .systemRed : .secondaryLabelColor
       let micState = recState ? "● 正在录屏和录音" : (listening ? "准备录屏与麦克风" : "麦克风及录制已关")
-      sessionInfo.stringValue = review
-        ? "\(micState)  ·  20 秒内说「确认执行」或点击确认"
-        : "已记住 \(rememberedTurns) 轮  ·  \(micState)  ·  ⌃⌥空格 暂停或继续"
+      sessionInfo.stringValue = "已记住 \(rememberedTurns) 轮  ·  \(micState)  ·  ⌃⌥空格 暂停或继续"
       return
     case "permissions":
       reply([
@@ -176,22 +158,32 @@ mic.onFailure = { message in emit(["event": "micError", "message": message]) }
       }
       if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
       reply([:])
-    case "catalog": reply(["apps": catalog()])
+    case "catalog" where quiet: reply(["apps": catalog()])
     case "front":
       let f = try foreground()
       reply([
         "pid": Int(f.processIdentifier), "app": f.localizedName ?? "",
         "bundle": f.bundleIdentifier ?? "",
       ])
-    case "scene": reply(try Scene().summary)
-    case "videoFrame", "pinFrame": recorder.videoFrame(r, completion: reply)
-    case "snapshot":
+    case "computerFrame": recorder.computerFrame(r, completion: reply)
+    case "cancelComputer":
+      cancelComputerInput()
+      reply([:])
+    case "computer":
+      let epoch = computerInputEpoch
+      Task { @MainActor in
+        do { reply(try await computerInput(r, epoch: epoch)) }
+        catch { reply(["error": (error as? Issue)?.reason ?? "电脑输入失败"]) }
+      }
+    case "scene" where quiet: reply(try Scene().summary)
+    case "videoFrame" where quiet, "pinFrame" where quiet: recorder.videoFrame(r, completion: reply)
+    case "snapshot" where quiet:
       Task { @MainActor in
         do { reply(try await snapshot(r)) } catch {
           reply(["error": (error as? Issue)?.reason ?? "无法捕获前台窗口"])
         }
       }
-    case "open": try launch(r["appID"] as? String ?? "", answer: reply)
+    case "open" where quiet: try launch(r["appID"] as? String ?? "", answer: reply)
     case "recordStart":
       guard let directory = r["directory"] as? String else { throw Issue("录屏路径缺失") }
       recorder.start(directory: directory, completion: reply)
@@ -205,14 +197,19 @@ mic.onFailure = { message in emit(["event": "micError", "message": message]) }
       observed = nil
       reply([:])
     case "mute":
+      cancelComputerInput()
       lastImage = nil
       observed = nil
       mic.stop()
       reply([:])
     case "exit":
+      cancelComputerInput()
       mic.stop()
       app.terminate(nil)
-    default: reply(try execute(r))
+    default:
+      // Older regression fixtures talk to the headless bridge only.
+      guard quiet else { throw Issue("未知的电脑接口") }
+      reply(try execute(r))
     }
   } catch { reply(["error": (error as? Issue)?.reason ?? "操作失败"]) }
 }
@@ -223,6 +220,7 @@ DispatchQueue.global(qos: .userInitiated).async {
     }
   }
   DispatchQueue.main.async {
+    cancelComputerInput()
     mic.stop()
     app.terminate(nil)
   }

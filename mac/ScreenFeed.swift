@@ -1,0 +1,241 @@
+import AppKit
+import CoreImage
+import ScreenCaptureKit
+
+// MP4 preserves the user's whole desktop. The computer sees a separate stream
+// of the active display without Terra's own panel, including menus and popovers.
+// One stream serves both the planner and the local audio/video encoder.
+@available(macOS 15, *)
+@MainActor
+final class ScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate {
+  private let displays: [SCDisplay]
+  private let excluded: [SCWindow]
+  private let captures = DispatchGroup()
+  private var stream: SCStream?
+  private var running = false
+  private var displayID: CGDirectDisplayID?
+  private var bounds: CGRect?
+  private var source: ScreenSample?
+  private var failure: String?
+
+  init(_ content: SCShareableContent) {
+    displays = content.displays
+    excluded = content.windows.filter { $0.owningApplication?.processID == getpid() }
+  }
+
+  private struct Target {
+    let display: SCDisplay
+    let bounds: CGRect
+    let app: NSRunningApplication
+    let token: String
+  }
+
+  private func target() throws -> Target {
+    guard CGPreflightScreenCaptureAccess() else { throw Issue("屏幕访问未授权") }
+    let app = try foreground()
+    let active = displays.filter { CGDisplayIsActive($0.displayID) != 0 }
+    let window = try? Scene()
+    if let window, window.pid != app.processIdentifier { throw Issue("前台已切换") }
+    // Window geometry only picks the monitor. Coordinates always refer to
+    // real display bounds, even for apps with no layer-zero window.
+    var selected: SCDisplay?
+    if active.count == 1 {
+      selected = active.first
+    } else if let window {
+      var best: CGFloat = 0
+      for display in active {
+        let region = window.bounds.intersection(CGDisplayBounds(display.displayID))
+        if !region.isEmpty && region.width * region.height > best {
+          selected = display
+          best = region.width * region.height
+        }
+      }
+    }
+    if selected == nil, let pointer = CGEvent(source: nil)?.location {
+      selected = active.first { CGDisplayBounds($0.displayID).contains(pointer) }
+    }
+    guard let display = selected else { throw Issue("当前显示器未录制") }
+    let bounds = CGDisplayBounds(display.displayID)
+    guard !bounds.isEmpty else { throw Issue("无法定位当前屏幕") }
+    let token = "\(display.displayID):\(bounds):\(app.processIdentifier):\(window?.id ?? 0)"
+    return Target(display: display, bounds: bounds, app: app, token: token)
+  }
+
+  private func bind(_ target: Target) throws {
+    if displayID == target.display.displayID, bounds == target.bounds, failure == nil,
+      source == nil || source?.pid == target.app.processIdentifier
+    {
+      return
+    }
+    retire()
+    let filter = SCContentFilter(display: target.display, excludingWindows: excluded)
+    filter.includeMenuBar = true
+    let config = SCStreamConfiguration()
+    let scale = min(1, 1440 / max(target.bounds.width, target.bounds.height))
+    config.width = max(1, Int((target.bounds.width * scale).rounded()))
+    config.height = max(1, Int((target.bounds.height * scale).rounded()))
+    config.pixelFormat = kCVPixelFormatType_32BGRA
+    config.colorSpaceName = CGColorSpace.sRGB
+    config.showsCursor = false  // Cursor coordinates are returned independently.
+    config.minimumFrameInterval = CMTime(value: 1, timescale: 12)
+    config.queueDepth = 4
+    let next = SCStream(filter: filter, configuration: config, delegate: self)
+    try next.addStreamOutput(self, type: .screen, sampleHandlerQueue: .main)
+    stream = next
+    displayID = target.display.displayID
+    bounds = target.bounds
+    captures.enter()
+    Task { @MainActor in
+      do {
+        try await next.startCapture()
+        if stream === next {
+          running = true
+          return  // retire() balances enter once this stream stops.
+        }
+        // A monitor switch or pause can arrive before startup completes.
+        try? await next.stopCapture()
+      } catch {
+        if stream === next { failure = "屏幕视频流启动失败（\((error as NSError).code)）" }
+      }
+      captures.leave()
+    }
+  }
+
+  private func retire() {
+    if running { stream?.stopCapture { [captures] _ in captures.leave() } }
+    running = false
+    stream = nil
+    displayID = nil
+    bounds = nil
+    source = nil
+    failure = nil
+  }
+
+  func stop(_ completion: @escaping () -> Void) {
+    retire()
+    captures.notify(queue: .main, execute: completion)
+  }
+
+  nonisolated func stream(_ stream: SCStream, didStopWithError error: Error) {
+    let identity = ObjectIdentifier(stream)
+    DispatchQueue.main.async { [weak self] in
+      guard let self, let current = self.stream, ObjectIdentifier(current) == identity else {
+        return
+      }
+      self.source = nil
+      self.failure = "屏幕视频流中断（\((error as NSError).code)）"
+    }
+  }
+
+  nonisolated func stream(
+    _ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType
+  ) {
+    // The SCStream sample handler queue is .main. JPEG encoding is off-main.
+    MainActor.assumeIsolated {
+      guard self.stream === stream, type == .screen else { return }
+      guard sample.isValid,
+        let info = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+          as? [[SCStreamFrameInfo: Any]],
+        let raw = info.first?[.status] as? Int, let status = SCFrameStatus(rawValue: raw)
+      else {
+        source = nil
+        return
+      }
+      if status == .idle { return }  // Unchanged pixels keep their original time.
+      guard status == .complete || status == .started, CMSampleBufferDataIsReady(sample),
+        let buffer = sample.imageBuffer, let app = try? foreground()
+      else {
+        source = nil
+        return
+      }
+      source = ScreenSample(buffer, app.processIdentifier)
+    }
+  }
+
+  func read(_ request: Obj, completion: @escaping (Obj) -> Void) {
+    do {
+      let active = try target()
+      try bind(active)
+      guard let stream else { throw Issue("屏幕视频流未启动") }
+      let preview = request["preview"] as? Bool == true
+      Task { @MainActor in
+        do {
+          let deadline = ContinuousClock.now + .seconds(2)
+          while self.stream === stream && source == nil && failure == nil && .now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+          }
+          if self.stream === stream && source == nil && failure == nil {
+            failure = "屏幕视频流没有返回可用帧"
+          }
+          if let failure { throw Issue(failure) }
+          guard self.stream === stream, let frame = source,
+            frame.pid == active.app.processIdentifier
+          else { throw Issue("未取得当前应用的屏幕帧") }
+          let encoded = try await frame.encoded(preview)
+          guard self.stream === stream, source?.pid == frame.pid,
+            try target().token == active.token
+          else { throw Issue("编码期间前台已变化") }
+          var result: Obj = [
+            "app": active.app.localizedName ?? "", "bundle": active.app.bundleIdentifier ?? "",
+            "pid": Int(frame.pid), "token": active.token, "displayID": active.display.displayID,
+            "width": encoded.width, "height": encoded.height, "jpeg": encoded.jpeg,
+            "seq": frame.seq, "at": frame.at,
+          ]
+          if let point = CGEvent(source: nil)?.location, active.bounds.contains(point) {
+            result["cursor"] = [
+              "x": Int(
+                (point.x - active.bounds.minX) / active.bounds.width * CGFloat(encoded.width)),
+              "y": Int(
+                (point.y - active.bounds.minY) / active.bounds.height * CGFloat(encoded.height)),
+            ]
+          }
+          completion(result)
+        } catch { completion(["error": (error as? Issue)?.reason ?? "无法编码屏幕帧"]) }
+      }
+    } catch { completion(["error": (error as? Issue)?.reason ?? "无法读取屏幕视频流"]) }
+  }
+}
+
+// Keep a single source buffer plus a temporary in-flight render, within the
+// stream's pool of four. Static screens reuse the previously compressed bytes.
+private actor ScreenSample {
+  struct Encoded {
+    let width: Int
+    let height: Int
+    let jpeg: String
+  }
+  private static let context = CIContext(options: [.cacheIntermediates: false])
+  private let pixels: CVPixelBuffer
+  let pid: pid_t
+  let seq = DispatchTime.now().uptimeNanoseconds / 1000
+  let at = Int64(Date().timeIntervalSince1970 * 1000)
+  private var cache: [Bool: Encoded] = [:]
+
+  init(_ pixels: CVPixelBuffer, _ pid: pid_t) {
+    self.pixels = pixels
+    self.pid = pid
+  }
+
+  func encoded(_ preview: Bool) throws -> Encoded {
+    if let cached = cache[preview] { return cached }
+    let image = CIImage(cvPixelBuffer: pixels)
+    let size = image.extent.size
+    let scale = preview ? min(1, 640 / size.width, 480 / size.height) : 1
+    let width = max(1, Int((size.width * scale).rounded()))
+    let height = max(1, Int((size.height * scale).rounded()))
+    let scaled = image.clampedToExtent().transformed(
+      by: CGAffineTransform(scaleX: CGFloat(width) / size.width, y: CGFloat(height) / size.height),
+      highQualityDownsample: preview
+    ).cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
+    let quality = CIImageRepresentationOption(
+      rawValue: kCGImageDestinationLossyCompressionQuality as String)
+    guard
+      let jpeg = Self.context.jpegRepresentation(
+        of: scaled, colorSpace: CGColorSpaceCreateDeviceRGB(),
+        options: [quality: preview ? 0.78 : 0.86])
+    else { throw Issue("屏幕帧压缩失败") }
+    let output = Encoded(width: width, height: height, jpeg: jpeg.base64EncodedString())
+    cache[preview] = output
+    return output
+  }
+}

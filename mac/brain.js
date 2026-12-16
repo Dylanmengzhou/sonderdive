@@ -2,6 +2,7 @@ import WebSocket from 'ws'
 import { workspaceRequest, routes } from './workspace.js'
 import { contextWindow } from './context.js'
 import { actionStream, maxActions } from './action-stream.js'
+import { computerHTTP, computerRequest, computerStream } from './computer-plan.js'
 
 const url = 'https://api.openai.com/v1/responses'
 const integer = { type: 'integer' }
@@ -205,6 +206,7 @@ function riskRequest({ goal, app, history, riskAction, image, width, height }) {
 }
 
 export function request(options) {
+  if (options.computer === true) return computerRequest(options)
   const { goal, context, history, image, width, height, app, candidate, audiovisual, partial, batch } =
     options
   if (options.riskAction) return riskRequest(options)
@@ -393,16 +395,20 @@ export class Brain {
   async plan(options) {
     this.#active?.abort()
     const active = (this.#active = new AbortController())
+    const computer = options.computer === true
     const signal = AbortSignal.any(
-      [active.signal, options.signal, AbortSignal.timeout(18000)].filter(Boolean),
+      [active.signal, options.signal, AbortSignal.timeout(computer ? 60000 : 18000)].filter(Boolean),
     )
-    const body = options.workspace
-      ? workspaceRequest(options)
-      : options.sketch
-        ? (await import('../kleki/plan.js')).sketchRequest(options)
-        : request(options)
-    const stream =
-      body.text.format.name === 'mac_actions'
+    const body = computer
+      ? computerRequest(options)
+      : options.workspace
+        ? workspaceRequest(options)
+        : options.sketch
+          ? (await import('../kleki/plan.js')).sketchRequest(options)
+          : request(options)
+    let stream = computer
+      ? computerStream(options, signal)
+      : body.text.format.name === 'mac_actions'
         ? actionStream({
             validate: (action) => permittedAction(action, options),
             onAction: options.onAction,
@@ -431,26 +437,33 @@ export class Brain {
       }
       // At most one retry, only for transport loss. Do not retry an invalid decision.
       if (!response) {
+        if (computer) stream = computerStream(options, signal)
         const res = await this.#fetch(url, {
           method: 'POST',
           redirect: 'error',
           signal,
           headers: { Authorization: 'Bearer ' + this.#key, 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
+          body: JSON.stringify(computer ? { ...body, stream: true } : body),
         })
         if (!res.ok) throw Error('OpenAI HTTP ' + res.status)
-        response = await res.json()
+        response = computer ? await computerHTTP(res, stream, signal) : await res.json()
       }
       signal.throwIfAborted()
+      const text = response.output
+        ?.find((o) => o.type === 'message')
+        ?.content?.find((c) => c.type === 'output_text')?.text
       if (response.status === 'incomplete') {
         const reason = response.incomplete_details?.reason ?? 'unknown'
+        // HTTP can deliver a truncated body without any deltas. Preserve only
+        // complete physical actions, never a truncated pointer path or status.
+        if (computer && !stream.count && reason === 'max_output_tokens' && text) {
+          stream = computerStream(options, signal)
+          stream.push(text)
+        }
         const error = Error('OpenAI 响应不完整 · ' + reason)
         error.retryDecision = !stream?.count && ['max_output_tokens', 'unknown'].includes(reason)
         throw error
       }
-      const text = response.output
-        ?.find((o) => o.type === 'message')
-        ?.content?.find((c) => c.type === 'output_text')?.text
       if (stream) {
         if (response.status !== 'completed') throw Error('Terra 动作流未完成')
         const actions = stream.finish(text)
@@ -478,6 +491,25 @@ export class Brain {
         })
       }
       return { action, tier: response.service_tier, usage: response.usage }
+    } catch (error) {
+      if (!computer || active.signal.aborted || options.signal?.aborted || stream.callbackFailed)
+        throw error
+      if (stream.count) {
+        // The caller already owns these inputs. Re-plan with fresh evidence
+        // instead of retrying effects or releasing an inconsistent suffix.
+        const actions = stream.prefix
+        return {
+          actions,
+          action: actions[0],
+          tier: response?.service_tier,
+          usage: response?.usage,
+          incomplete: true,
+          reason: error.message,
+        }
+      }
+      if (error.invalidStream || error instanceof TransportError || signal.aborted)
+        error.retryDecision = true
+      throw error
     } finally {
       if (this.#active === active) this.#active = undefined
     }
