@@ -184,17 +184,25 @@ impl Session {
             .is_some_and(|p| !matches!(p.try_wait(), Ok(None)))
     }
     async fn launch() -> Result<Self> {
-        let local = if cfg!(test) {
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../minicpm/.local")
+        let (worker, model) = if let Some(bundle) = crate::bundle_contents() {
+            (
+                bundle.join("Helpers/terra-omni"),
+                bundle.join("Resources/minicpm/model"),
+            )
         } else {
-            env::current_dir()?.join("minicpm/.local")
+            let local = if cfg!(test) {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../minicpm/.local")
+            } else {
+                env::current_dir()?.join("minicpm/.local")
+            };
+            (local.join("build/bin/terra-omni"), local.join("model"))
         };
         let dir = tempfile::Builder::new()
             .prefix("terra-omni-")
             .permissions(std::fs::Permissions::from_mode(0o700))
             .tempdir()?;
-        let mut child = Command::new(local.join("build/bin/terra-omni"))
-            .arg(local.join("model"))
+        let mut child = Command::new(worker)
+            .arg(model)
             .arg("--desktop")
             .current_dir(dir.path())
             .env_clear()

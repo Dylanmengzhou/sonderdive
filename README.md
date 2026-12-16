@@ -1,8 +1,10 @@
 # Terra Voice
 
-双击「启动 Terra.command」或在项目目录运行 `./mac/run.sh`。待机时点击 Swift 面板右侧麦克风，看到「正在聆听」即可说话。`⌃⌥空格` 切换监听，`Esc` 停止当前动作并暂停录音录屏。点 × 仅收起到菜单栏，右键可打开回放、清空记忆或退出。「启动 Terra 画画.command」打开同一个面板。
+在「应用程序」双击 **Terra**，或者按 `⌘空格` 搜索 Terra。点面板右侧麦克风，看到「正在聆听」即可说话。`⌃⌥空格` 切换监听，`Esc` 停止当前动作并暂停录音录屏。点 × 收到菜单栏，点程序坞图标可再次展开。右键面板可打开回放、清空记忆或退出。首次使用请在「系统设置 → 隐私与安全性」为 Terra 开放麦克风、辅助功能和屏幕录制。
 
-桌面主进程是 Rust + Tokio（`backend/`）。它直接启动 Swift 应用 `mac/bin/terra`，用标准输入输出传递命令和事件，文件描述符 3 传递原始音频。Swift 负责面板、录音录屏、屏幕帧和系统输入。Rust 负责语音流、会话、云端通信、视觉比对、调度与回放。沿用本地 Python 语音识别和 C++ MiniCPM 进程。双击启动和桌面运行无需 Node.js。`npm start` 和 `npm run draw` 仅作为可选的兼容入口调用同一启动脚本。
+`/Applications/Terra.app` 内置 Swift 面板、Rust + Tokio 后端、本地 Python 语音识别和 C++ MiniCPM。Swift 管理应用生命周期、录音录屏、屏幕帧和系统输入，启动内置 Rust 后端，通过两条独立的 Unix 套接字交换控制消息和音频。Rust 负责语音流、会话、云端通信、视觉比对、调度与回放。日常启动无需终端、源码或 Node.js。
+
+旧的两个「启动 Terra」快捷脚本优先打开已安装的应用。开发时请先退出应用，运行 `./mac/run.sh` 从源码启动。开发版由 Rust 启动 Swift，通过标准输入输出传递命令和事件，文件描述符 3 传递音频。`npm start` 和 `npm run draw` 也是开发入口。
 
 **开启语音后，Terra 会直接操作当前 Mac，不再逐步请求确认。** 包括键入、按回车和点击界面上的按钮。语音识别、模型和落点都可能出错，已经完成的操作不一定能撤回。手动按键、点击或滚动可以接管，监听会保留。需要彻底暂停请按 Esc。macOS 仍需开放麦克风、辅助功能、屏幕录制权限。
 
@@ -28,7 +30,7 @@
 
 ## 调试和回放
 
-每次开始到暂停在 `.debug/recordings/` 生成一份本机记录。请将整个目录视为敏感信息。暂停后在右键菜单点「回放日志」，或用「查看日志.command」浏览历史记录。
+应用版的数据目录是 `~/Library/Application Support/Terra/`，可以右键程序坞图标打开回放文件夹。每次开始到暂停都会在 `recordings/` 生成一份本机记录，原始事件保存在同级的 `voice.jsonl`。开发版和之前的记录保留在项目 `.debug/`，下面的终端命令以开发版为例。请将整个目录视为敏感信息。暂停后在右键菜单点「回放日志」，或用「查看日志.command」浏览历史记录。
 
 - `replay.html` 可按时间查看语音、规划、操作、屏幕画面和错误，需和媒体文件放在同一目录。
 - `display-*.mp4` 记录各显示器和光标，H.264 最高 24 fps。`mic.wav` 为 16 kHz 单声道麦克风原声，不含独立的系统音轨。
@@ -37,7 +39,9 @@
 
 ## 构建与验证
 
-使用 Apple Silicon Mac、macOS 15+、Xcode 命令行工具、近期稳定版 Rust 和 uv。在项目目录运行 `bash voice/setup.sh`、`bash mac/build.sh` 和 `cargo build --release --locked --manifest-path backend/Cargo.toml`。双击启动时如缺少编译产物或源码有更新，会自动构建。本机音视频模型约 6.3 GiB，按 [MiniCPM 说明](minicpm/README.md) 在其目录下载与编译。桌面入口无需打开 MiniCPM 网页。
+使用 Apple Silicon Mac、macOS 15+、Xcode 命令行工具、近期稳定版 Rust 和 uv。在项目目录运行 `bash voice/setup.sh`、`bash mac/build.sh` 和 `cargo build --release --locked --manifest-path backend/Cargo.toml`。`./mac/run.sh` 在缺少编译产物或源码有更新时自动构建。本机音视频模型约 6.3 GiB，按 [MiniCPM 说明](minicpm/README.md) 在其目录下载与编译。桌面入口无需打开 MiniCPM 网页。
+
+安装应用前，准备好上面的语音和 MiniCPM 环境，退出 Terra，再运行 `bash mac/package-app.sh`。也可以指定已存在的父目录，例如 `bash mac/package-app.sh "$HOME/Applications"`。脚本会在目标磁盘构建、进行本机签名并验证，再整体替换旧版应用。当前内置的 Python 运行库要求 macOS 26.0 及以上。应用包含约 6.6 GiB 的运行文件和模型，不包含个人数据或密钥。此构建用于本机，未作 Developer ID 签名和公证。
 
 - `cargo test --locked --manifest-path backend/Cargo.toml` 运行 Rust 离线测试和 Swift 无界面通信测试，需先构建原生程序。
 - `cargo test --locked --manifest-path backend/Cargo.toml --lib desktop::fixture::synthetic_session -- --ignored --nocapture` 使用系统合成中文和测试图片，调用真实火山识别、Sol 和本地 MiniCPM，消耗云端额度。测试进程只连接模拟桌面，不访问实际麦克风、屏幕和鼠标。

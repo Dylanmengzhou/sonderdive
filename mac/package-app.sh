@@ -1,0 +1,55 @@
+#!/bin/bash
+# Build a self-contained native bundle using already provisioned model files.
+set -euo pipefail
+parent="$(cd "${1:-/Applications}" && pwd -P)"
+cd "$(dirname "$0")/.."
+destination="$parent/Terra.app"
+export PATH="$HOME/.cargo/bin:$PATH"
+check_destination() {
+  if [[ -e "$destination" || -L "$destination" ]]; then
+    if [[ -L "$destination" || ! -d "$destination" ||
+          "$(plutil -extract CFBundleIdentifier raw "$destination/Contents/Info.plist")" != local.terra.desktop ]]; then
+      echo "目标已有其他文件，请另选安装目录。 $destination" >&2
+      exit 1
+    fi
+    if pgrep -x Terra >/dev/null; then
+      echo "请先退出 Terra 再更新应用。" >&2
+      exit 1
+    fi
+  fi
+}
+check_destination
+work="$(mktemp -d "$parent/.terra-build.XXXXXX")"
+trap 'rm -rf "$work"' EXIT
+app="$work/Terra.app"
+contents="$app/Contents"
+mkdir -p "$contents"/{MacOS,Resources,Helpers,Frameworks}
+plutil -lint mac/app/Info.plist
+cp mac/app/Info.plist "$contents/Info.plist"
+swift mac/app/Icon.swift mac/app/Terra.png "$work/Terra.iconset"
+iconutil -c icns "$work/Terra.iconset" -o "$contents/Resources/Terra.icns"
+
+cargo build --locked --release --manifest-path backend/Cargo.toml --target-dir backend/target
+install -m 755 backend/target/release/terra-backend "$contents/Helpers/terra-backend"
+codesign --force --sign - --timestamp=none "$contents/Helpers/terra-backend"
+swiftc -swift-version 5 -O -D TERRA_APP \
+  mac/{Desktop,Computer,Mic,Recorder,ScreenFeed,Video,PanelOrb,Panel,app/AppHost,main}.swift \
+  -o "$contents/MacOS/Terra"
+bash mac/package-speech.sh "$contents"
+bash mac/package-omni.sh "$contents"
+codesign --force --sign - --timestamp=none "$app"
+codesign --verify --deep --strict --verbose=1 "$app"
+
+# Swap a verified build into place on the same volume. On failure the
+# previous app remains untouched. User data always lives outside the bundle.
+check_destination
+swift - "$app" "$destination" <<'SWIFT'
+import Darwin
+let from = CommandLine.arguments[1], to = CommandLine.arguments[2]
+let mode = access(to, F_OK) == 0 ? RENAME_SWAP : RENAME_EXCL
+guard renamex_np(from, to, UInt32(mode)) == 0 else {
+  perror("安装 Terra 失败")
+  exit(1)
+}
+SWIFT
+echo "已安装 $destination"

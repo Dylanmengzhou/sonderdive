@@ -84,13 +84,19 @@ async fn run(
     cancel: Arc<Notify>,
     overflow: Arc<Notify>,
 ) -> anyhow::Result<()> {
-    let root = if cfg!(test) {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+    let mut cmd = if let Some(bundle) = crate::bundle_contents() {
+        Command::new(bundle.join("Helpers/terra-speech"))
     } else {
-        std::env::current_dir()?
+        let root = if cfg!(test) {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+        } else {
+            std::env::current_dir()?
+        };
+        let mut cmd = Command::new(root.join("voice/.venv/bin/python"));
+        cmd.current_dir(root).arg("voice/asr.py");
+        cmd
     };
-    let mut cmd = Command::new(root.join("voice/.venv/bin/python"));
-    cmd.current_dir(root).args(["voice/asr.py", "--clock"]);
+    cmd.arg("--clock");
     if engine.key.is_some() {
         cmd.args(["--fast-clock", "--no-preview"]);
     }

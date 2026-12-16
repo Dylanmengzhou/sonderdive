@@ -2,8 +2,13 @@ import AVFoundation
 import Darwin
 import Foundation
 
-/// Main-queue lifecycle. fd 3 belongs to the host and stays open across sessions.
+/// The supplied audio channel stays open across sessions. The command-line
+/// harness inherits fd 3, while the application owns a dedicated socket.
 final class Mic {
+  private let output: FileHandle
+  init(output: FileHandle = FileHandle(fileDescriptor: 3, closeOnDealloc: false)) {
+    self.output = output
+  }
   private var engine: AVAudioEngine?
   private var stream: MicStream?
   private var observer: NSObjectProtocol?
@@ -69,17 +74,17 @@ final class Mic {
 
   private func open(_ id: Int) {
     guard id == generation else { return }
-    guard fcntl(3, F_GETFL) >= 0 else {
+    guard fcntl(output.fileDescriptor, F_GETFL) >= 0 else {
       fail("麦克风输出通道不可用")
       return
     }
-    _ = fcntl(3, F_SETNOSIGPIPE, 1)
+    _ = fcntl(output.fileDescriptor, F_SETNOSIGPIPE, 1)
     let device = AVAudioEngine()
     let input = device.inputNode
     let format = input.outputFormat(forBus: 0)
     guard format.sampleRate > 0, format.channelCount > 0,
       let output = MicStream(
-        from: format,
+        from: format, pipe: self.output,
         failure: { [weak self] in
           guard let self, self.generation == id else { return }
           self.fail("麦克风音频转换或传输失败")
@@ -127,14 +132,14 @@ final class Mic {
 private final class MicStream {
   private let converter: AVAudioConverter
   private let format: AVAudioFormat
-  private let pipe = FileHandle(fileDescriptor: 3, closeOnDealloc: false)
+  private let pipe: FileHandle
   private let queue = DispatchQueue(label: "terra.mic.write", qos: .userInitiated)
   private let slots = DispatchSemaphore(value: 6)
   private let lock = NSLock()
   private var cancelled = false
   private let failure: () -> Void
 
-  init?(from input: AVAudioFormat, failure: @escaping () -> Void) {
+  init?(from input: AVAudioFormat, pipe: FileHandle, failure: @escaping () -> Void) {
     guard
       let mono = AVAudioFormat(
         commonFormat: .pcmFormatInt16, sampleRate: 16000,
@@ -143,6 +148,7 @@ private final class MicStream {
     else { return nil }
     converter.sampleRateConverterQuality = AVAudioQuality.medium.rawValue
     converter.primeMethod = .none
+    self.pipe = pipe
     self.converter = converter
     self.format = mono
     self.failure = failure

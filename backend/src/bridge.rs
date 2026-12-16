@@ -62,7 +62,7 @@ impl Bridge {
         mpsc::Receiver<Native>,
         JoinHandle<io::Result<std::process::ExitStatus>>,
     )> {
-        let (mut mic, remote) = UnixStream::pair()?;
+        let (mic, remote) = UnixStream::pair()?;
         // The native AVAudio tap writes from a dedicated queue with blocking writes.
         let remote = remote.into_std()?;
         remote.set_nonblocking(false)?;
@@ -86,14 +86,45 @@ impl Bridge {
         }
         let mut child = cmd.spawn()?;
         drop(remote);
-        let mut input = child.stdin.take().unwrap();
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
         let (tx, rx) = mpsc::channel(128);
+        let (bridge, _writer) = Self::connect(
+            child.stdin.take().unwrap(),
+            child.stdout.take().unwrap(),
+            mic,
+            tx.clone(),
+        );
+        let wait = tokio::spawn(async move {
+            let exit = child.wait().await;
+            let _ = tx.try_send(Native::Closed);
+            exit
+        });
+        Ok((bridge, rx, wait))
+    }
+
+    /// Finder launches the Swift UI. The Rust helper uses private, inherited
+    /// sockets, so no listening port or shared socket file is needed.
+    pub fn attach(
+        control: UnixStream,
+        mic: UnixStream,
+    ) -> (Self, mpsc::Receiver<Native>, JoinHandle<()>) {
+        let (reader, writer) = control.into_split();
+        let (tx, rx) = mpsc::channel(128);
+        let (bridge, drained) = Self::connect(writer, reader, mic, tx);
+        (bridge, rx, drained)
+    }
+
+    fn connect(
+        mut input: impl tokio::io::AsyncWrite + Unpin + Send + 'static,
+        output: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+        mut mic: UnixStream,
+        tx: mpsc::Sender<Native>,
+    ) -> (Self, JoinHandle<()>) {
+        let mut lines = BufReader::new(output).lines();
         let (bridge, mut outgoing) = Self::channel();
         let replies = bridge.replies.clone();
         let events = tx.clone();
         let audio = tx.clone();
-        tokio::spawn(async move {
+        let drained = tokio::spawn(async move {
             while let Some(msg) = outgoing.recv().await {
                 let Ok(mut line) = serde_json::to_vec(&msg) else {
                     continue;
@@ -145,12 +176,7 @@ impl Bridge {
                 }
             }
         });
-        let wait = tokio::spawn(async move {
-            let exit = child.wait().await;
-            let _ = tx.try_send(Native::Closed);
-            exit
-        });
-        Ok((bridge, rx, wait))
+        (bridge, drained)
     }
     pub fn send(&self, msg: Value) {
         let _ = self.send.send(msg);

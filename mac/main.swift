@@ -4,32 +4,67 @@ import AppKit
 func emit(_ value: Obj) {
   guard var bytes = try? JSONSerialization.data(withJSONObject: value) else { return }
   bytes.append(10)
-  FileHandle.standardOutput.write(bytes)
+  try? commandOutput.write(contentsOf: bytes)
 }
+#if TERRA_APP
+  let previousApplication = NSWorkspace.shared.frontmostApplication
+#endif
 let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
-let mic = Mic()
+#if TERRA_APP
+  app.setActivationPolicy(.regular)
+#else
+  app.setActivationPolicy(.accessory)
+#endif
 let recorder = MainActor.assumeIsolated { Recorder() }
 umask(0o077)
-let quiet = CommandLine.arguments.contains("--quiet")
+#if TERRA_APP
+  let quiet = false
+#else
+  let quiet = CommandLine.arguments.contains("--quiet")
+#endif
 // Avoid two live listeners posting duplicate events. The test bridge is headless.
 var instance: Int32 = -1
 if !quiet {
   let lock = NSTemporaryDirectory() + "local.terra.voice.lock"
   instance = open(lock, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
   if instance < 0 || flock(instance, LOCK_EX | LOCK_NB) != 0 {
-    FileHandle.standardError.write(Data("请检查已打开的 Terra 语音面板。\n".utf8))
+    #if TERRA_APP
+      MainActor.assumeIsolated { TerraAppDelegate.alert("已有一个 Terra 语音面板在运行。请先退出原有实例。") }
+    #else
+      FileHandle.standardError.write(Data("请检查已打开的 Terra 语音面板。\n".utf8))
+    #endif
     exit(1)
   }
 }
+#if TERRA_APP
+  let link: WorkerLink
+  do { link = try WorkerLink() } catch {
+    MainActor.assumeIsolated { TerraAppDelegate.alert("启动内置后端失败。请检查应用是否完整。") }
+    exit(1)
+  }
+  let commandOutput = link.control
+  let mic = Mic(output: link.audio)
+#else
+  let commandOutput = FileHandle.standardOutput
+  let mic = Mic()
+#endif
 let panel = MainActor.assumeIsolated { () -> VoicePanel in
   let panel = VoicePanel { event in
     cancelComputerInput()
     emit(["event": event])
   }
-  if !quiet { panel.showPanel() }
+  #if !TERRA_APP
+    if !quiet { panel.showPanel() }
+  #endif
   return panel
 }
+
+#if TERRA_APP
+  let lifecycle = MainActor.assumeIsolated {
+    TerraAppDelegate(panel, previous: previousApplication)
+  }
+  app.delegate = lifecycle
+#endif
 
 // The independent window capture does not include our HUD. Keep the stop button
 // available by moving it to the opposite edge before hit testing the actual point.
@@ -110,8 +145,9 @@ mic.onFailure = { message in emit(["event": "micError", "message": message]) }
     case "computer":
       let epoch = computerInputEpoch
       Task { @MainActor in
-        do { reply(try await computerInput(r, epoch: epoch)) }
-        catch { reply(["error": (error as? Issue)?.reason ?? "电脑输入失败"]) }
+        do { reply(try await computerInput(r, epoch: epoch)) } catch {
+          reply(["error": (error as? Issue)?.reason ?? "电脑输入失败"])
+        }
       }
     case "scene" where quiet: reply(try Scene().summary)
     case "videoFrame" where quiet, "pinFrame" where quiet: recorder.videoFrame(r, completion: reply)
@@ -143,7 +179,15 @@ mic.onFailure = { message in emit(["event": "micError", "message": message]) }
     case "exit":
       cancelComputerInput()
       mic.stop()
-      app.terminate(nil)
+      #if TERRA_APP
+        lifecycle.end()
+      #else
+        app.terminate(nil)
+      #endif
+    #if TERRA_APP
+      case "launchError":
+        lifecycle.end(r["message"] as? String ?? "无法启动内置服务")
+    #endif
     default:
       // Older regression fixtures talk to the headless bridge only.
       guard quiet else { throw Issue("未知的电脑接口") }
@@ -152,15 +196,31 @@ mic.onFailure = { message in emit(["event": "micError", "message": message]) }
   } catch { reply(["error": (error as? Issue)?.reason ?? "操作失败"]) }
 }
 DispatchQueue.global(qos: .userInitiated).async {
-  while let line = readLine() {
-    if let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? Obj {
+  func receive(_ data: Data) {
+    if let obj = try? JSONSerialization.jsonObject(with: data) as? Obj {
       DispatchQueue.main.async { route(obj) }
     }
   }
+  #if TERRA_APP
+    var pending = Data()
+    while let bytes = try? link.control.read(upToCount: 65536), !bytes.isEmpty {
+      pending.append(bytes)
+      while let newline = pending.firstIndex(of: 10) {
+        receive(pending.prefix(upTo: newline))
+        pending.removeSubrange(...newline)
+      }
+    }
+  #else
+    while let line = readLine() { receive(Data(line.utf8)) }
+  #endif
   DispatchQueue.main.async {
     cancelComputerInput()
     mic.stop()
-    app.terminate(nil)
+    #if TERRA_APP
+      lifecycle.end("内置服务已意外停止，请重新打开 Terra。")
+    #else
+      app.terminate(nil)
+    #endif
   }
 }
 app.run()
