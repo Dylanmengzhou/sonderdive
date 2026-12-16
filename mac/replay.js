@@ -42,6 +42,8 @@ function player() {
     live_plan: '说话中规划',
     live_executed: '提前操作回执',
     speech_final: '最终转写',
+    visual_assessment: 'Sol 对比画面',
+    reconcile: '修正提前操作',
     asr_cloud_partial: '火山中间结果',
     asr_cloud_final: '火山最终转写',
     asr_local_final: '本机最终转写',
@@ -151,6 +153,9 @@ function player() {
               'model_input',
               'live_plan',
               'live_executed',
+              'visual_assessment',
+              'reconcile',
+              'observation',
               'early_dispatch',
               'early_executed',
             ].includes(e.event)
@@ -162,6 +167,14 @@ function player() {
     return [
       e.speculative ? '预测文字' : '',
       e.name,
+      e.actualModel || e.model,
+      e.evidence,
+      Number.isInteger(e.bestTurn) ? '保留第 ' + e.bestTurn + ' 轮' : '',
+      Number.isInteger(e.returnedTo) ? '回到第 ' + e.returnedTo + ' 轮画面' : '',
+      Number.isFinite(e.pathCoverage) ? '轨迹附近变化 ' + Math.round(100 * e.pathCoverage) + '%' : '',
+      Number.isFinite(e.speechLeadMs)
+        ? (e.speechLeadMs >= 0 ? '早于' : '晚于') + '估计尾音 ' + Math.abs(e.speechLeadMs) + ' ms'
+        : '',
       Number.isFinite(e.leadMs) ? '早于最终转写 ' + e.leadMs + ' ms' : '',
       e.reviewId ? '确认 #' + e.reviewId : '',
       e.source === 'voice' ? '语音' : e.source === 'button' ? '按钮' : '',

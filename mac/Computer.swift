@@ -114,16 +114,40 @@ private struct ComputerKey {
 
 @MainActor private final class ComputerGesture {
   let screen: ComputerScreen
+  private let pace: Double
   private var buttonUp: CGEvent?
+  private static var pressNumber: Int64 = 0
+  private static var lastPress: (point: CGPoint, right: Bool, time: TimeInterval)?
+  private static var lastRelease: TimeInterval = 0
   private(set) var events = 0
 
   init(_ request: Obj) throws {
     screen = try ComputerScreen(request)
+    if let value = request["inputPace"] {
+      guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+        number.doubleValue.isFinite, number.doubleValue >= 1
+      else { throw Issue("鼠标速度倍率无效") }
+      pace = number.doubleValue
+    } else {
+      pace = 1
+    }
   }
 
-  func check() throws {
+  func check(sameTarget: Bool = true) throws {
     guard currentInput === self, !Task.isCancelled else { throw Issue("电脑动作已打断") }
-    try screen.check()
+    if sameTarget { try screen.check() }
+  }
+
+  // Sleep relative to the last actual post. A busy run loop must not catch up
+  // by delivering a burst of points in a single display frame.
+  private func wait(_ milliseconds: Double, sameTarget: Bool = true) async throws {
+    let end = ProcessInfo.processInfo.systemUptime + milliseconds / 1000
+    while true {
+      try check(sameTarget: sameTarget)
+      let remaining = end - ProcessInfo.processInfo.systemUptime
+      if remaining <= 0 { return }
+      try await Task.sleep(nanoseconds: UInt64(min(0.024, remaining) * 1_000_000_000))
+    }
   }
 
   private func send(_ event: CGEvent) {
@@ -138,15 +162,59 @@ private struct ComputerKey {
         mouseEventSource: nil, mouseType: type, mouseCursorPosition: pt,
         mouseButton: right ? .right : .left)
     else { throw Issue("无法生成鼠标事件") }
-    event.flags = []
+    event.flags = type == .mouseMoved || type == .leftMouseDragged ? [.maskNonCoalesced] : []
     return event
   }
 
   func releaseButton() {
     if let event = buttonUp {
       buttonUp = nil
+      Self.lastRelease = ProcessInfo.processInfo.systemUptime
       event.timestamp = DispatchTime.now().uptimeNanoseconds
       send(event)
+    }
+  }
+
+  // Separate independent gestures, especially two presses near the same spot.
+  // A caller-requested double click uses its own explicit click counts below.
+  private func approach(_ pt: CGPoint, right: Bool) async throws {
+    var earliest = Self.lastRelease + 0.032 * pace
+    if let last = Self.lastPress, last.right == right,
+      hypot(pt.x - last.point.x, pt.y - last.point.y) <= 4
+    {
+      earliest = max(earliest, last.time + NSEvent.doubleClickInterval)
+    }
+    try await wait((earliest - ProcessInfo.processInfo.systemUptime) * 1000)
+    try clearPanel(at: pt)
+    send(try mouse(.mouseMoved, pt))
+    try await wait(18 * pace)
+  }
+
+  private func press(_ pt: CGPoint, right: Bool, count: Int64) throws {
+    let down = try mouse(right ? .rightMouseDown : .leftMouseDown, pt, right: right)
+    let up = try mouse(right ? .rightMouseUp : .leftMouseUp, pt, right: right)
+    Self.pressNumber &+= 1
+    for event in [down, up] {
+      event.setIntegerValueField(.mouseEventNumber, value: Self.pressNumber)
+      event.setIntegerValueField(.mouseEventClickState, value: count)
+    }
+    down.setDoubleValueField(.mouseEventPressure, value: 1)
+    up.setDoubleValueField(.mouseEventPressure, value: 0)
+    Self.lastPress = (pt, right, ProcessInfo.processInfo.systemUptime)
+    buttonUp = up
+    send(down)
+  }
+
+  private func click(at pt: CGPoint, right: Bool, twice: Bool) async throws {
+    try await approach(pt, right: right)
+    // Stay within the system's double-click interval for an explicit pair.
+    let hold = twice ? min(24 * pace, 200 * NSEvent.doubleClickInterval) : 24 * pace
+    for count in 1...(twice ? 2 : 1) {
+      if count > 1 { try await wait(hold * 1.5) }
+      try press(pt, right: right, count: Int64(count))
+      defer { releaseButton() }
+      // A click may legitimately bring a different application forward.
+      try await wait(hold, sameTarget: false)
     }
   }
 
@@ -161,35 +229,41 @@ private struct ComputerKey {
       return try screen.point(pair[0], pair[1])
     }
     var start = path[0]
-    try clearPanel(at: start)
-    try check()
-    let move = try mouse(.mouseMoved, start)
-    let down = try mouse(.leftMouseDown, start)
-    let up = try mouse(.leftMouseUp, start)
-    down.setIntegerValueField(.mouseEventClickState, value: 1)
-    up.setIntegerValueField(.mouseEventClickState, value: 1)
-    send(move)
-    buttonUp = up
-    send(down)
+    try await approach(start, right: false)
+    try press(start, right: false, count: 1)
     defer { releaseButton() }
+    var previous = start
+    var delay = 24.0
     for end in path.dropFirst() {
       let dx = end.x - start.x
       let dy = end.y - start.y
-      let steps = max(1, Int(ceil(hypot(dx, dy) / 12)))
+      let distance = hypot(dx, dy)
+      // Keep the polyline's exact vertices. Interpolating straight segments
+      // prevents rounded corners or overshoot beyond the requested path.
+      let steps = max(distance >= 2 ? 2 : 1, Int(ceil(distance / 6)))
       for i in 1...steps {
-        try await Task.sleep(nanoseconds: 4_000_000)
-        try check()
+        try await wait(delay * pace)
         let t = CGFloat(i) / CGFloat(steps)
-        let pt = CGPoint(x: start.x + t * dx, y: start.y + t * dy)
+        let pt = i == steps ? end : CGPoint(x: start.x + t * dx, y: start.y + t * dy)
         try clearPanel(at: pt)
         let event = try mouse(.leftMouseDragged, pt)
-        up.location = pt
+        event.setIntegerValueField(.mouseEventNumber, value: Self.pressNumber)
+        event.setIntegerValueField(.mouseEventClickState, value: 1)
+        event.setDoubleValueField(.mouseEventPressure, value: 1)
+        event.setIntegerValueField(
+          .mouseEventDeltaX, value: Int64(pt.x.rounded() - previous.x.rounded()))
+        event.setIntegerValueField(
+          .mouseEventDeltaY, value: Int64(pt.y.rounded() - previous.y.rounded()))
+        buttonUp?.location = pt
         send(event)
+        previous = pt
+        // Consumers may still sample once per animation frame even when
+        // Quartz delivers every point. Give each waypoint its own frame.
+        delay = i == steps ? 20 : 8
       }
       start = end
     }
-    try await Task.sleep(nanoseconds: 4_000_000)
-    try check()
+    try await wait(24 * pace)
   }
 
   private func keyboard(_ code: CGKeyCode, flags: CGEventFlags = [], text: [UInt16] = []) throws {
@@ -234,13 +308,17 @@ private struct ComputerKey {
       try await typeText(action["text"] as? String ?? "")
     case "move", "click", "right", "double", "scroll":
       let pt = try screen.point(action["x"], action["y"])
+      let op = action["op"] as? String
+      if op != "move" && op != "scroll" {
+        try await click(at: pt, right: op == "right", twice: op == "double")
+        return
+      }
       try clearPanel(at: pt)
       try check()
       let move = try mouse(.mouseMoved, pt)
-      let op = action["op"] as? String
       if op == "move" {
         send(move)
-      } else if op == "scroll" {
+      } else {
         guard let dx = Int32(exactly: try integer(action["dx"])),
           let dy = Int32(exactly: try integer(action["dy"])),
           dx != .min, dy != .min, dx != 0 || dy != 0,
@@ -252,17 +330,6 @@ private struct ComputerKey {
         scroll.flags = []
         send(move)
         send(scroll)
-      } else {
-        let right = op == "right"
-        send(move)
-        for count in 1...(op == "double" ? 2 : 1) {
-          let down = try mouse(right ? .rightMouseDown : .leftMouseDown, pt, right: right)
-          let up = try mouse(right ? .rightMouseUp : .leftMouseUp, pt, right: right)
-          down.setIntegerValueField(.mouseEventClickState, value: Int64(count))
-          up.setIntegerValueField(.mouseEventClickState, value: Int64(count))
-          send(down)
-          send(up)
-        }
       }
     default: throw Issue("未知的电脑动作")
     }

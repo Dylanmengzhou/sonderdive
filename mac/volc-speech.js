@@ -5,7 +5,7 @@ import { asrContext } from './asr-context.js'
 import { audioPacket, configPacket, openVolc, readPacket } from './volc-protocol.js'
 export { readVolcKey } from './volc-protocol.js'
 
-const samplesPerPacket = 2048 // 128 ms
+const samplesPerPacket = 1024 // 64 ms, aligned to the fast VAD watermark
 const rate = 16000
 const ms = (s) => Math.round(performance.now() - s.start)
 const dispose = (socket) => {
@@ -17,12 +17,31 @@ const dispose = (socket) => {
 class AudioRing {
   bytes = 0
   buffer = Buffer.alloc(40 * rate * 2)
+  arrivals = []
   write(data) {
     const at = this.bytes % this.buffer.length
     if (data.length > this.buffer.length) throw Error('音频写入过长')
     const first = data.copy(this.buffer, at)
     if (first < data.length) data.copy(this.buffer, 0, first)
     this.bytes += data.length
+    this.arrivals.push({ end: this.bytes / 2, at: performance.now() })
+    const oldest = (this.bytes - this.buffer.length) / 2
+    while (this.arrivals[0]?.end <= oldest) this.arrivals.shift()
+  }
+  // Use arrival of the real PCM block containing the VAD end. This includes
+  // both local processing time and cloud latency, even if the mic later stalls.
+  // Device buffering before the block arrived cannot be measured here.
+  timing({ startSample, endSample, voiceEndSample }) {
+    if (
+      !Number.isSafeInteger(voiceEndSample) ||
+      !(startSample < voiceEndSample && voiceEndSample <= endSample) ||
+      voiceEndSample * 2 <= this.bytes - this.buffer.length
+    )
+      return {}
+    const stamp = this.arrivals.find((entry) => entry.end >= voiceEndSample)
+    if (!stamp) return {}
+    const lag = performance.now() - stamp.at + ((stamp.end - voiceEndSample) * 1000) / rate
+    return { voiceEndSample, voiceEndLagMs: Math.round(lag) }
   }
   read(start, end) {
     const from = start * 2,
@@ -94,6 +113,7 @@ export function volcSpeech(
     const text = cloudText || s.endpoint.text || ''
     const provider = cloudText ? 'volcengine' : 'local'
     const event = text ? 'final' : 'empty'
+    const timing = audio.timing(s.endpoint)
     report(s, cloudText ? 'asr_cloud_final' : 'asr_local_final', {
       provider,
       text,
@@ -101,10 +121,11 @@ export function volcSpeech(
       afterEndpointMs: ms(s) - s.endedAt,
       firstPartialMs: s.firstPartial,
       samples: s.endpoint.endSample - s.origin,
+      ...timing,
     })
     if (cloudText && s.socket?.readyState === 1) s.socket.close()
     else dispose(s.socket)
-    publish({ ...s.endpoint, provider, event, text, allowHistory: !!s.allowHistory })
+    publish({ ...s.endpoint, ...timing, provider, event, text, allowHistory: !!s.allowHistory })
     if (exitArgs) exit(...exitArgs)
     else if (!s.failed) preheat()
   }
@@ -124,12 +145,12 @@ export function volcSpeech(
         s.sent = true
         report(s, 'asr_connected')
       }
-      // Don't delay an exact-size chunk by another 128 ms. At EOF a
+      // Don't delay an exact-size chunk by another packet. At EOF a
       // zero-length final packet can terminate an already complete stream.
-      while (s.limit - s.cursor >= samplesPerPacket || (s.endpoint && !s.ended)) {
+      while (s.limit - s.cursor >= samplesPerPacket || (s.sealed && !s.ended)) {
         const end = Math.min(s.cursor + samplesPerPacket, s.limit)
         if (s.socket.bufferedAmount > 256 * 1024) return fail(s, 'congestion')
-        const last = !!s.endpoint && end === s.limit
+        const last = !!s.sealed && end === s.limit
         if (end < s.cursor) throw Error('invalid_position')
         s.socket.send(audioPacket(end === s.cursor ? Buffer.alloc(0) : audio.read(s.cursor, end), last))
         s.cursor = end
@@ -139,8 +160,16 @@ export function volcSpeech(
       fail(s, 'audio_stream')
     }
   }
+  function seal(s, e) {
+    if (s.failed || s.sealed) return
+    s.sealed = true
+    s.endedAt = ms(s)
+    s.limit = e.endSample
+    s.timer = setTimeout(() => fail(s, 'final_timeout'), finalTimeout)
+    pump(s)
+  }
   function receive(s, data) {
-    if (closed || turn !== s || s.failed) return
+    if (closed || turn !== s || s.failed || s.cloudText) return
     let value
     try {
       value = readPacket(data)
@@ -151,11 +180,16 @@ export function volcSpeech(
     const { text, last } = value
     if (text.includes(key)) return fail(s, 'invalid_response')
     if (last) {
-      if (!s.ended || !s.endpoint) return fail(s, 'early_final')
+      if (!s.ended) return fail(s, 'early_final')
       if (!text) return fail(s, 'empty_result')
-      return finish(s, text)
+      if (s.endpoint) return finish(s, text)
+      // The server may win the race against the local decoder's last pass.
+      // Preserve its answer but publish exactly once with the local boundary.
+      clearTimeout(s.timer)
+      s.cloudText = text
+      return
     }
-    if (!text || s.endpoint || s.last === text) return
+    if (!text || s.sealed || s.last === text) return
     s.last = text
     s.firstPartial ??= ms(s)
     report(s, 'asr_cloud_partial', { text })
@@ -163,6 +197,7 @@ export function volcSpeech(
       event: 'partial',
       provider: 'volcengine',
       text,
+      ...(s.localHint && s.localHint !== text ? { localHint: s.localHint } : {}),
       flushing: false,
       speculative: false,
       audioMs: Math.round((s.limit - s.onset) / 16),
@@ -187,8 +222,12 @@ export function volcSpeech(
     try {
       const ws = (s.socket = standby && standby.readyState < 2 ? standby : connect(key))
       standby = undefined
-      ws.on('error', () => fail(s, s.sent ? 'transport' : 'handshake'))
-      ws.once('close', () => fail(s, 'closed'))
+      ws.on('error', () => {
+        if (!s.cloudText) fail(s, s.sent ? 'transport' : 'handshake')
+      })
+      ws.once('close', () => {
+        if (!s.cloudText) fail(s, 'closed')
+      })
       ws.on('message', (data) => receive(s, data))
       ws.once('open', () => pump(s))
       s.lifetime = setTimeout(() => fail(s, 'utterance_limit'), 34000)
@@ -216,14 +255,23 @@ export function volcSpeech(
     const s = turn
     if (!s) return
     if (e.event === 'partial') {
-      if (!s.last && s.failed) publish({ ...e, provider: 'local' })
-      // The first local words often arrive before the first server packet.
-      // A tentative caption may warm the planner, but must never act.
-      else if (!s.last && !e.flushing) publish({ ...e, provider: 'local', speculative: true })
+      if (e.text && !e.flushing) s.localHint = e.text
+      if (s.failed) publish({ ...e, provider: 'local' })
+      // Let local captions pre-plan ahead of the cloud, never supersede its
+      // text or authorize input. Only the primary stream can back a prefix.
+      else if (
+        !e.flushing &&
+        !s.sealed &&
+        e.text &&
+        (!s.last || (e.text !== s.last && e.text.startsWith(s.last)))
+      ) {
+        publish({ ...e, provider: 'local', speculative: true })
+      }
       return
     }
     if (e.event === 'position') {
       if (
+        s.sealed ||
         e.startSample !== s.origin ||
         !Number.isSafeInteger(e.endSample) ||
         e.endSample < s.limit ||
@@ -231,14 +279,23 @@ export function volcSpeech(
       )
         return fail(s, 'clock')
       s.limit = e.endSample
-      pump(s)
+      if (e.flushing) seal(s, e)
+      else pump(s)
       return publish(e)
     }
     if (e.event !== 'final' && e.event !== 'empty') return
     s.endpoint = e
-    s.endedAt = ms(s)
+    s.endedAt ??= ms(s)
     if (s.failed) return finish(s)
-    if (e.startSample !== s.origin || e.endSample < s.limit) return fail(s, 'clock')
+    if (
+      e.startSample !== s.origin ||
+      !Number.isSafeInteger(e.endSample) ||
+      e.endSample < s.limit ||
+      e.endSample * 2 > audio.bytes ||
+      (s.sealed && e.endSample !== s.limit)
+    )
+      return fail(s, 'clock')
+    if (s.cloudText) return finish(s, s.cloudText)
     // Disarm pending local timers immediately, while awaiting the second pass.
     publish({
       event: 'partial',
@@ -249,9 +306,7 @@ export function volcSpeech(
       speculative: false,
     })
     if (closed || turn !== s) return
-    s.limit = e.endSample
-    s.timer = setTimeout(() => fail(s, 'final_timeout'), finalTimeout)
-    pump(s)
+    seal(s, e)
   }
   function stop() {
     closed = true
@@ -263,6 +318,7 @@ export function volcSpeech(
     dispose(standby)
     standby = turn = undefined
     stdin.destroy()
+    audio.arrivals.length = 0
     audio.buffer.fill(0)
   }
   function exit(...args) {

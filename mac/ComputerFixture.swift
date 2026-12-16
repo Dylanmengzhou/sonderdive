@@ -15,7 +15,13 @@ let prior = NSWorkspace.shared.frontmostApplication
 let window = NSWindow(
   contentRect: NSRect(x: 0, y: 0, width: 552, height: 292), styleMask: [.titled],
   backing: .buffered, defer: false)
-let targets = [CGPoint(x: 78, y: 184), CGPoint(x: 262, y: 86), CGPoint(x: 470, y: 188)]
+let precision = CommandLine.arguments.contains("--precision")
+let targets =
+  precision
+  ? [
+    CGPoint(x: 270, y: 146), CGPoint(x: 276, y: 140), CGPoint(x: 282, y: 146),
+    CGPoint(x: 276, y: 152), CGPoint(x: 270, y: 146),
+  ] : [CGPoint(x: 78, y: 184), CGPoint(x: 262, y: 86), CGPoint(x: 470, y: 188)]
 var ready = false
 var stopped = false
 func stop() {
@@ -29,6 +35,7 @@ final class Pad: NSView {
   private let path = NSBezierPath()
   private var phase = 0
   private var intermediate = 0
+  private var next = 1
 
   override func draw(_ dirty: NSRect) {
     (phase == 4 ? NSColor.systemGreen : NSColor.windowBackgroundColor).setFill()
@@ -40,7 +47,9 @@ final class Pad: NSView {
 
   override func mouseDown(with event: NSEvent) {
     let p = convert(event.locationInWindow, from: nil)
-    guard !stopped, phase == 0, hypot(p.x - targets[0].x, p.y - targets[0].y) < 6 else {
+    guard !stopped, phase == 0,
+      hypot(p.x - targets[0].x, p.y - targets[0].y) < (precision ? 2.75 : 6)
+    else {
       return stop()
     }
     path.move(to: p)
@@ -50,18 +59,27 @@ final class Pad: NSView {
   override func mouseDragged(with event: NSEvent) {
     let p = convert(event.locationInWindow, from: nil)
     guard !stopped, phase == 1, bounds.contains(p) else { return stop() }
-    if p.x > targets[0].x + 12 && p.x < targets[2].x - 12 && p.y < 164 { intermediate += 1 }
+    if precision {
+      // Count in-order motion samples, including closure before mouse-up.
+      // Seeing the same down/up location alone would also match a click.
+      if next < targets.count && hypot(p.x - targets[next].x, p.y - targets[next].y) < 2.75 {
+        next += 1
+      }
+      intermediate += 1
+    } else if p.x > targets[0].x + 12 && p.x < targets[2].x - 12 && p.y < 164 {
+      intermediate += 1
+    }
     path.line(to: p)
     needsDisplay = true
   }
 
   override func mouseUp(with event: NSEvent) {
     let p = convert(event.locationInWindow, from: nil)
-    guard !stopped, phase == 1, intermediate >= 2,
-      hypot(p.x - targets[2].x, p.y - targets[2].y) < 6
+    guard !stopped, phase == 1, intermediate >= 2, let end = targets.last,
+      hypot(p.x - end.x, p.y - end.y) < (precision ? 2.75 : 6)
     else { return stop() }
     phase = 2
-    report("drag", ["samples": intermediate])
+    report("drag", ["samples": intermediate, "waypoints": next])
   }
 
   override func keyDown(with event: NSEvent) {

@@ -96,7 +96,20 @@ def listen(source, publish=emit, *, preview=True, clock=False, step_samples=4096
         if stream is None:
             return
         ended = not block or not vad.empty()
-        if clock and not ended and samples - tick >= step_samples:
+        voice_end = {}
+        if ended and not vad.empty():
+            # Silero closes a segment only after its trailing silence. Its
+            # sample range estimates the speech boundary before that delay.
+            segment = vad.front
+            tail = segment.start + len(segment.samples)
+            if start < tail <= samples:
+                voice_end['voiceEndSample'] = tail
+        if clock and ended:
+            # Let streaming ASR flush immediately in parallel with the local
+            # recognizer's look-ahead. PCM and the eventual final agree exactly.
+            publish('position', startSample=start, endSample=samples,
+                    flushing=True, audioMs=round((samples - onset) * 1000 / RATE), **voice_end)
+        elif clock and samples - tick >= step_samples:
             # Publish only consumed PCM. Bytes buffered in the stdin pipe
             # might already belong to the next command.
             tick = samples
@@ -129,7 +142,7 @@ def listen(source, publish=emit, *, preview=True, clock=False, step_samples=4096
                     publish('partial', text=guess, speculative=True, **timing)
         last = text
         if ended:
-            timing.update(startSample=start, endSample=samples)
+            timing.update(startSample=start, endSample=samples, **voice_end)
             if text:
                 publish('final', text=text, **timing)
             else:
@@ -143,4 +156,4 @@ def listen(source, publish=emit, *, preview=True, clock=False, step_samples=4096
 
 if __name__ == '__main__':
     listen(sys.stdin.buffer, preview='--no-preview' not in sys.argv, clock='--clock' in sys.argv,
-           step_samples=2048 if '--fast-clock' in sys.argv else 4096)
+           step_samples=1024 if '--fast-clock' in sys.argv else 4096)

@@ -265,3 +265,87 @@ test('PCM packet extraction remains exact across a ring wrap when there is a lon
   ws.receive('云端', true)
   assert.equal(f.finals()[0].provider, 'volcengine')
 })
+
+test('one more 64 ms watermark releases audio, and local captions can only speculate beyond cloud text', async (t) => {
+  const f = fixture(t)
+  const ws = await f.begin()
+  f.send({ event: 'position', startSample: 100, endSample: 7268 })
+  assert.deepEqual(ws.data, f.pcm.subarray(200, 14536))
+  ws.receive('找一下')
+  f.send({ event: 'partial', text: '找一些', speculative: false })
+  f.send({ event: 'partial', text: '找一下', speculative: false })
+  assert.equal(f.events.at(-1).provider, 'volcengine')
+  f.send({ event: 'partial', text: '找一下会议', speculative: false })
+  assert.equal(f.events.at(-1).speculative, true)
+  assert.equal(f.events.at(-1).provider, 'local')
+  ws.receive('找一下会议')
+  assert.equal(f.events.at(-1).provider, 'volcengine')
+  assert.equal(f.events.at(-1).speculative, false)
+  f.end()
+  ws.receive('找一下会议安排', true)
+  assert.equal(f.finals()[0].text, '找一下会议安排')
+})
+
+test('speech end seals exactly the VAD range ahead of local flushing and preserves a fast server final', async (t) => {
+  const f = fixture(t)
+  const ws = await f.begin()
+  const boundary = { startSample: 100, endSample: 9450, voiceEndSample: 8000, flushing: true }
+  f.send({ event: 'position', ...boundary })
+  assert.equal(ws.packets.at(-1)[1], 0x22)
+  assert.deepEqual(ws.data, f.pcm.subarray(200, 18900))
+  const count = ws.packets.length
+  ws.receive('选中', true)
+  ws.close()
+  assert.deepEqual(f.finals(), [])
+  f.send({ event: 'final', text: '选择', ...boundary })
+  assert.equal(ws.packets.length, count)
+  assert.equal(f.finals().length, 1)
+  const out = f.finals()[0]
+  assert.equal(out.text, '选中')
+  assert.equal(out.voiceEndSample, boundary.voiceEndSample)
+  assert.ok(out.voiceEndLagMs >= Math.floor((f.pcm.length / 2 - 8000) / 16))
+  const log = f.logs.at(-1)
+  assert.equal(log.localText, '选择')
+  assert.equal(log.voiceEndLagMs, out.voiceEndLagMs)
+})
+
+test('an early cloud result cannot cross a conflicting local boundary', async (t) => {
+  const f = fixture(t)
+  const ws = await f.begin()
+  f.send({ event: 'position', startSample: 100, endSample: 9200, flushing: true })
+  ws.receive('不要采纳', true)
+  f.end('后续本机文本')
+  assert.equal(f.finals()[0].provider, 'local')
+  assert.equal(f.finals()[0].text, '后续本机文本')
+  assert.equal(f.finals()[0].voiceEndLagMs, undefined)
+  assert.equal(f.logs.find((e) => e.event === 'asr_fallback').reason, 'clock')
+})
+
+test('the cloud timeout runs during local flush and cannot duplicate the fallback', async (t) => {
+  const f = fixture(t, { finalTimeout: 12 })
+  const ws = await f.begin()
+  f.send({ event: 'position', startSample: 100, endSample: 9450, flushing: true })
+  await delay(32)
+  ws.receive('迟到', true)
+  assert.equal(f.finals().length, 0)
+  f.end('本机终稿')
+  assert.equal(f.finals().length, 1)
+  assert.equal(f.finals()[0].provider, 'local')
+  assert.equal(f.finals()[0].text, '本机终稿')
+})
+
+test('local fallback timestamps the VAD speech tail independently of the final callback', async (t) => {
+  const f = fixture(t, { key: null })
+  await f.begin()
+  const endSample = f.pcm.length / 2
+  f.send({
+    event: 'final',
+    text: '本机',
+    startSample: 100,
+    endSample,
+    voiceEndSample: endSample - 5760,
+    flushing: true,
+  })
+  assert.ok(f.finals()[0].voiceEndLagMs >= 360)
+  assert.equal(f.finals()[0].voiceEndLagMs, f.logs.at(-1).voiceEndLagMs)
+})

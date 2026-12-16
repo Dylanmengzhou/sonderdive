@@ -13,9 +13,11 @@ import { AVInput } from './av.js'
 import { Brain } from './brain.js'
 import { ComputerLoop } from './computer.js'
 
-const utterance =
-  process.argv[2] ||
-  '请在这块白板的左边画一个三角形，然后在它的右边再画一个稍微小一点的圆形，两个图形之间留一点距离。'
+const form = process.argv[2] === '--form'
+const utterance = form
+  ? '请先把通知方式选成邮件，然后提醒时间我想想，改一下主意，通知方式换成短信，提醒时间选下午。'
+  : process.argv[2] ||
+    '请在这块白板的左边画一个三角形，然后在它的右边再画一个稍微小一点的圆形，两个图形之间留一点距离。'
 const directory = await mkdtemp(join(tmpdir(), 'terra-computer-'))
 const signal = AbortSignal.timeout(90000)
 const ready = Promise.withResolvers(),
@@ -30,6 +32,10 @@ let start,
   firstPlan,
   firstEncoded,
   firstCloud,
+  firstInput,
+  firstEffect,
+  speechLeadMs,
+  model,
   final,
   strokes = 0
 const elapsed = () => Math.round(performance.now() - start)
@@ -40,7 +46,24 @@ const trace = (e) => {
   if (e.event === 'av_encoded' && e.visual) firstEncoded ??= elapsed()
   if (e.event === 'live_plan') firstPlan ??= elapsed()
   if (e.event === 'asr_cloud_partial') firstCloud ??= elapsed()
-  if (e.event === 'speech_final') final = elapsed()
+  if (e.event === 'dispatch') firstInput ??= elapsed()
+  if (e.event === 'stream_end') model ??= e.actualModel
+  if (e.event === 'speech_final') {
+    final = elapsed()
+    speechLeadMs = e.speechLeadMs
+  }
+  if (['visual_assessment', 'observation', 'stream_end'].includes(e.event) && e.turn)
+    console.log(
+      JSON.stringify({
+        event: e.event,
+        turn: e.turn,
+        actualModel: e.actualModel,
+        evidence: e.evidence,
+        alignment: e.alignment,
+        coverage: e.pathCoverage,
+        returnedTo: e.returnedTo,
+      }),
+    )
   if (e.event === 'end') ended.resolve(e.state)
   if (e.event === 'command_failed' || e.event === 'asr_fallback') failed.reject(Error(e.reason))
   if (
@@ -52,6 +75,7 @@ const trace = (e) => {
         event: e.event,
         op: e.op,
         text: e.text,
+        localHint: e.localHint,
         reason: e.reason,
         result: e.result,
         key: e.action?.key,
@@ -70,7 +94,12 @@ try {
   browser = await chromium.launch({ headless: true })
   const page = await browser.newPage({ viewport: { width: 640, height: 448 } })
   await page.context().setOffline(true)
-  await page.setContent(`<body style="margin:0;background:#eee;font:18px system-ui"><header style="padding:8px 18px">白板　　✎ 黑色画笔</header>
+  if (form)
+    await page.setContent(`<style>body{font:22px system-ui;padding:30px}fieldset{margin:24px;padding:22px}label{margin:18px}input{width:18px;height:18px}</style><h2>提醒设置</h2>
+  <fieldset><legend>通知方式</legend><label><input type="radio" name="channel" value="message">短信</label><label><input type="radio" name="channel" value="email">邮件</label></fieldset>
+  <fieldset><legend>提醒时间</legend><label><input name="when" type="radio" value="am">上午</label><label><input name="when" type="radio" value="pm">下午</label></fieldset>`)
+  else
+    await page.setContent(`<body style="margin:0;background:#eee;font:18px system-ui"><header style="padding:8px 18px">白板　　✎ 黑色画笔</header>
  <canvas width=640 height=400 style="display:block;background:white"></canvas>
  <script>
  const board=document.querySelector('canvas'), ctx=board.getContext('2d')
@@ -90,6 +119,7 @@ try {
   const pixels = () =>
     page.evaluate(() => {
       const c = document.querySelector('canvas')
+      if (!c) return document.querySelectorAll('input:checked').length
       const a = c.getContext('2d').getImageData(0, 0, c.width, c.height).data
       let count = 0
       for (let i = 3; i < a.length; i += 4) if (a[i]) count++
@@ -123,6 +153,7 @@ try {
           for (const point of rest) {
             if (ctrl.signal.aborted) break
             await page.mouse.move(...point)
+            if (!firstEffect && (await pixels()) > 0) firstEffect = elapsed()
           }
         } finally {
           await page.mouse.up()
@@ -155,6 +186,8 @@ try {
         )
       } else if (action.op === 'type') await page.keyboard.insertText(action.text)
       else throw Error('Unexpected test-page input: ' + action.op)
+      if (form && !firstEffect && (await page.locator('input[value=email]').isChecked()))
+        firstEffect = elapsed()
       return { ok: true }
     },
   }
@@ -175,7 +208,12 @@ try {
         summary = av.finish(e, signal)
         // Keep observing actual desktop results even if local interpretation fails.
         summary.catch((error) => console.log(JSON.stringify({ summaryError: error.message })))
-        computer.final(e.text, { provider: e.provider, audiovisual: summary })
+        computer.final(e.text, {
+          provider: e.provider,
+          audiovisual: summary,
+          voiceEndLagMs: e.voiceEndLagMs,
+          voiceEndSample: e.voiceEndSample,
+        })
       } else if (e.event === 'empty') failed.reject(Error('Empty audio'))
     },
     { key: await readVolcKey(), trace, context: () => ({ app: 'Chromium' }) },
@@ -195,17 +233,25 @@ try {
   const duration = source.pcm.length / 32
   const ink = await pixels()
   if (process.env.TERRA_TEST_CAPTURE) await page.screenshot({ path: '.debug/computer-check.png' })
+  const selected = form
+    ? await page.locator('input:checked').evaluateAll((items) => items.map((i) => i.value))
+    : undefined
   const evidence = await bounded(summary)
   console.log(
     JSON.stringify({
       state,
+      model,
+      firstInput,
+      firstEffect,
+      speechLeadMs,
+      selected,
       duration,
       firstPlan,
       firstCloud,
       firstEncoded,
       firstStroke,
       final,
-      leadMs: Math.round(duration - firstStroke),
+      leadMs: Math.round(duration - firstEffect),
       strokes,
       ink,
       frames: evidence.frames,
@@ -214,7 +260,9 @@ try {
   )
   assert.equal(state, 'done')
   assert.ok(firstCloud < duration && firstPlan < duration && firstEncoded < duration)
-  assert.ok(firstStroke < duration && firstStroke < final && strokes > 0 && ink > 0 && evidence.frames > 0)
+  assert.ok(firstEffect < duration && firstEffect < final && ink > 0 && evidence.frames > 0)
+  if (form) assert.deepEqual(selected, ['message', 'pm'])
+  else assert.ok(firstStroke < duration && strokes > 0)
 } finally {
   voice?.kill()
   computer?.cancel('test_end')

@@ -10,6 +10,8 @@ struct Issue: Error {
 }
 
 @MainActor private var posted = [CGEvent]()
+@MainActor private var times = [TimeInterval]()
+@MainActor private var onPress: (() -> Void)?
 @MainActor private var cleared = [CGPoint]()
 @MainActor private var pid: pid_t = 32
 @MainActor private var onDrag: (() -> Void)?
@@ -23,6 +25,12 @@ func AXIsProcessTrusted() -> Bool { true }
 @MainActor func post(_ event: CGEvent?) {
   guard let event else { fatalError("invalid event") }
   posted.append(event)
+  times.append(ProcessInfo.processInfo.systemUptime)
+  if event.type == .leftMouseDown {
+    let once = onPress
+    onPress = nil
+    once?()
+  }
   if event.type == .leftMouseDragged {
     let once = onDrag
     onDrag = nil
@@ -32,12 +40,14 @@ func AXIsProcessTrusted() -> Bool { true }
 @MainActor func clearPanel(at point: CGPoint) throws { cleared.append(point) }
 
 @main @MainActor struct ComputerTests {
-  static func replay(_ action: Obj, epoch: UInt64? = nil) async throws -> Obj {
+  static func replay(_ action: Obj, epoch: UInt64? = nil, pace: Any? = nil) async throws -> Obj {
     posted.removeAll()
+    times.removeAll()
     cleared.removeAll()
-    let request: Obj = [
+    var request: Obj = [
       "op": "computer", "pid": 32, "displayID": 19, "width": 800, "height": 450, "action": action,
     ]
+    request["inputPace"] = pace
     let json = try JSONSerialization.data(withJSONObject: request)
     let decoded = try JSONSerialization.jsonObject(with: json) as! Obj
     let result = try await computerInput(decoded, epoch: epoch)
@@ -45,16 +55,75 @@ func AXIsProcessTrusted() -> Bool { true }
     return result
   }
 
-  static func rejected(_ action: Obj, epoch: UInt64? = nil) async {
+  static func rejected(_ action: Obj, epoch: UInt64? = nil, pace: Any? = nil) async {
     do {
-      _ = try await replay(action, epoch: epoch)
+      _ = try await replay(action, epoch: epoch, pace: pace)
       fatalError("Invalid action accepted")
     } catch {
       precondition(error is Issue && posted.isEmpty)
     }
   }
 
+  static func compactPath() async throws {
+    let loop = [[411, 310], [414, 307], [417, 310], [414, 313], [411, 310]]
+    let vertices = loop.map { CGPoint(x: -1600 + 2 * $0[0], y: -100 + 2 * $0[1]) }
+    _ = try await replay(["op": "drag", "points": loop])
+    let down = posted[1]
+    let up = posted.last!
+    precondition(down.location == vertices.first && up.location == vertices.last)
+    let id = down.getIntegerValueField(.mouseEventNumber)
+    precondition(id == up.getIntegerValueField(.mouseEventNumber))
+    var previous = down.location
+    let moves = posted.indices.filter { posted[$0].type == .leftMouseDragged }
+    for i in moves {
+      let event = posted[i]
+      precondition(event.getIntegerValueField(.mouseEventNumber) == id)
+      precondition(event.getDoubleValueField(.mouseEventPressure) > 0)
+      precondition(event.flags.contains(.maskNonCoalesced))
+      precondition(hypot(event.location.x - previous.x, event.location.y - previous.y) <= 6.01)
+      previous = event.location
+    }
+    precondition(previous == up.location)
+    // Model a consumer keeping only the latest point each 60 Hz frame,
+    // at multiple offsets relative to button-down. Every corner must survive.
+    for offset in 0...16 {
+      var sample = [Int: CGPoint]()
+      for i in moves {
+        let bucket = Int((times[i] - times[1] + Double(offset) / 1000) * 60)
+        sample[bucket] = posted[i].location
+      }
+      var remaining = vertices.dropFirst()
+      for frame in sample.keys.sorted() where remaining.first == sample[frame] {
+        remaining = remaining.dropFirst()
+      }
+      precondition(remaining.isEmpty)
+    }
+  }
+
+  static func timing() async throws {
+    let short: Obj = ["op": "drag", "points": [[32, 71], [33, 71]]]
+    _ = try await replay(short, pace: 1.5)
+    precondition(posted.count == 5)
+    precondition(posted[2].location == CGPoint(x: -1535, y: 42))
+    precondition(posted[3].location == CGPoint(x: -1534, y: 42))
+    precondition(posted[4].location == posted[3].location)
+    precondition(times[2] - times[1] >= 0.035 && times[4] - times[3] >= 0.035)
+    for pace in [0, -1, true, "2"] as [Any] { await rejected(short, pace: pace) }
+    let click: Obj = ["op": "click", "x": 90, "y": 74]
+    _ = try await replay(click)
+    let first = times[1]
+    _ = try await replay(click)
+    precondition(times[1] - first >= NSEvent.doubleClickInterval)
+    precondition(posted[1].getIntegerValueField(.mouseEventClickState) == 1)
+    onPress = { cancelComputerInput() }
+    let stopped = try await replay(["op": "double", "x": 124, "y": 90])
+    precondition(stopped["ok"] as? Bool == false)
+    precondition(posted.map(\.type) == [.mouseMoved, .leftMouseDown, .leftMouseUp])
+  }
+
   static func main() async throws {
+    try await compactPath()
+    try await timing()
     _ = try await replay(["op": "double", "x": 125, "y": 100])
     precondition(
       posted.map(\.type) == [

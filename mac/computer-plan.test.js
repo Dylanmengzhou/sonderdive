@@ -344,3 +344,35 @@ test('cancellation and consumer errors stop queued effects immediately', async (
     assert.deepEqual(h.http, [])
   }
 })
+
+test('Sol evaluates the changed region before dispatch, preserving image order and canonical stream', () => {
+  const seen = []
+  const q = {
+    ...base,
+    goal: '同步刚才的设置',
+    visual: { reference: { jpeg: 'best' }, detail: { jpeg: 'detail' }, feedback: { returnedTo: 2 } },
+    image: 'new',
+    initial: 'initial',
+    onAssessment: (e) => seen.push(e),
+    onAction: (a) => seen.push(a),
+  }
+  const body = request(q)
+  assert.equal(body.model, 'gpt-6.2-sol')
+  assert.equal(body.reasoning.effort, 'low')
+  assert.deepEqual(
+    body.input[0].content.filter((i) => i.type === 'input_image').map((i) => i.image_url.split(',')[1]),
+    ['initial', 'best', 'detail', 'new'],
+  )
+  const report = { alignment: 'consistent', better: 'current', approach: 'change', evidence: '选项已更新' }
+  const value = JSON.stringify({ ...report, actions: [key] })
+  const stream = computerStream(q, new AbortController().signal)
+  for (const ch of value) stream.push(ch)
+  assert.deepEqual(stream.finish(value), [key])
+  assert.deepEqual(seen, [report, key])
+  const invalid = computerStream(q, new AbortController().signal)
+  assert.throws(() => invalid.push(value.replace('current', 'invalid')))
+  assert.deepEqual(seen, [report, key])
+  const partial = request({ ...q, initial: undefined, partial: true })
+  assert.deepEqual(partial.text.format.schema.required, ['actions'])
+  assert.equal(partial.input[0].content.length, 2)
+})

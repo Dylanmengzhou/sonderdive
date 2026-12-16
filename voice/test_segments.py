@@ -7,6 +7,29 @@ from benchmark import synthesize
 
 
 class SegmentTest(unittest.TestCase):
+    def test_streaming_watermarks_and_vad_tail(self):
+        clip = synthesize('把这个文件夹放在左边一点')
+        source = io.BytesIO(clip + bytes(RATE * 2))
+        events = []
+
+        def collect(event, **data):
+            if event in ('onset', 'position', 'final', 'empty'):
+                self.assertEqual(data['endSample'], source.tell() // 2)
+                events.append((event, data))
+
+        listen(source, collect, preview=False, clock=True, step_samples=1024)
+        positions = [e for event, e in events if event == 'position']
+        self.assertGreater(len(positions), 3)
+        self.assertEqual(positions[2]['endSample'] - positions[1]['endSample'], 1024)
+        self.assertEqual(sum(bool(e.get('flushing')) for e in positions), 1)
+        self.assertEqual(events[-1][0], 'final')
+        end = events[-1][1]
+        for key in ('startSample', 'endSample', 'voiceEndSample'):
+            self.assertEqual(positions[-1][key], end[key])
+        self.assertLess(end['startSample'], end['voiceEndSample'])
+        self.assertLess(end['voiceEndSample'], end['endSample'])
+        self.assertLess(abs(end['voiceEndSample'] - len(clip) // 2), RATE // 3)
+
     def test_continuous_audio(self):
         phrases = ['打开计算器', '确认执行']
         first, second = (synthesize(text) for text in phrases)

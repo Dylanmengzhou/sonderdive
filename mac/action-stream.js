@@ -23,8 +23,20 @@ function* value(raw, depth) {
   }
 }
 
-function* envelope({ maxItems = maxActions, arrayDepth = 0 }) {
-  requireValue((yield) === '{' && JSON.parse(yield) === 'actions' && (yield) === ':' && (yield) === '[')
+function* envelope({ maxItems = maxActions, arrayDepth = 0, header }, acceptHeader) {
+  requireValue((yield) === '{')
+  if (header) {
+    const fields = {}
+    for (const [key, spec] of Object.entries(header)) {
+      requireValue(JSON.parse(yield) === key && (yield) === ':')
+      const item = JSON.parse(yield)
+      requireValue(typeof item === 'string' && item.length > 0 && (!spec.enum || spec.enum.includes(item)))
+      fields[key] = item
+      requireValue((yield) === ',')
+    }
+    acceptHeader(fields)
+  }
+  requireValue(JSON.parse(yield) === 'actions' && (yield) === ':' && (yield) === '[')
   for (let i = 0; ; i++) {
     requireValue(i < maxItems && (yield) === '{')
     const action = {}
@@ -44,9 +56,9 @@ function* envelope({ maxItems = maxActions, arrayDepth = 0 }) {
   requireValue((yield) === '}')
 }
 
-function decoder(options, accept) {
+function decoder(options, accept, acceptHeader) {
   const { validate, placement, maxSize = limit } = options
-  const parser = envelope(options)
+  const parser = envelope(options, acceptHeader)
   let count = 0,
     terminal = false
   parser.next()
@@ -126,11 +138,26 @@ export function actionStream(options) {
     }
     signal.throwIfAborted()
   }
-  let heldState
-  const partial = decoder(options, (action, terminal) => {
-    if (terminal) heldState = action
-    else deliver(action)
-  })
+  let header, heldState
+  function confirmHeader(fields) {
+    if (header) return requireValue(isDeepStrictEqual(fields, header))
+    signal.throwIfAborted()
+    header = fields
+    try {
+      options.onHeader?.({ ...fields })
+    } catch (error) {
+      callbackFailed = true
+      throw error
+    }
+  }
+  const partial = decoder(
+    options,
+    (action, terminal) => {
+      if (terminal) heldState = action
+      else deliver(action)
+    },
+    confirmHeader,
+  )
   return {
     get count() {
       return emitted.length
@@ -166,9 +193,17 @@ export function actionStream(options) {
       // HTTP may have no deltas. Validate the entire result, including suffix,
       // before delivering anything not already seen on the socket.
       const actions = []
-      const final = decoder(options, (action) => actions.push(action))
+      let finalHeader
+      const final = decoder(
+        options,
+        (action) => actions.push(action),
+        (fields) => {
+          finalHeader = fields
+        },
+      )
       final.push(text)
       final.end()
+      if (options.header) confirmHeader(finalHeader)
       if (heldState)
         requireValue(actions.length === emitted.length + 1 && isDeepStrictEqual(actions.at(-1), heldState))
       if (!isDeepStrictEqual(actions.slice(0, emitted.length), emitted))

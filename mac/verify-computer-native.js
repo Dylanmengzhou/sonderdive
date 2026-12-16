@@ -1,6 +1,7 @@
 // npm run build:mac
 // swiftc -swift-version 5 mac/ComputerFixture.swift -o mac/bin/computer-fixture
-// node mac/verify-computer-native.js
+// node mac/verify-computer-native.js [--precision] [--pace=1.5]
+// Precision mode requires all vertices of a 12 x 12 point closed path in order.
 // Use an idle Mac. A foreground test window receives a drag, one letter and
 // a left-arrow key. Esc or physical input aborts. No mic, network or planner.
 import { spawn, execFileSync } from 'node:child_process'
@@ -10,8 +11,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { isDeepStrictEqual } from 'node:util'
+import { isDeepStrictEqual, parseArgs } from 'node:util'
 import { Bridge, root } from './bridge.js'
+
+const {
+  values: { precision, pace },
+} = parseArgs({
+  options: { precision: { type: 'boolean', default: false }, pace: { type: 'string', default: '1' } },
+})
+const inputPace = Number(pace)
+if (!Number.isFinite(inputPace) || inputPace < 1) throw Error('Expected --pace >= 1')
 
 process.umask(0o077)
 const directory = await mkdtemp(join(tmpdir(), 'terra-input-'))
@@ -59,7 +68,10 @@ function receive(event) {
 
 function launch() {
   const ready = receive('ready')
-  fixture = spawn('mac/bin/computer-fixture', [], { cwd: root, stdio: ['pipe', 'pipe', 'ignore'] })
+  fixture = spawn('mac/bin/computer-fixture', precision ? ['--precision'] : [], {
+    cwd: root,
+    stdio: ['pipe', 'pipe', 'ignore'],
+  })
   fixture.once('error', abort)
   fixture.stdin.on('error', () => {
     if (!cleaning) abort()
@@ -89,7 +101,7 @@ async function pin() {
   geometry ??= board
   assert(isDeepStrictEqual(board, geometry) && board.width > 0 && board.height > 0)
   assert(Number.isSafeInteger(board.window) && board.window > 0)
-  assert(Array.isArray(board.path) && board.path.length === 3)
+  assert(Array.isArray(board.path) && board.path.length === (precision ? 5 : 3))
   const scene = await native.ask('scene')
   sceneToken ??= scene.token
   assert(
@@ -137,7 +149,7 @@ async function dispatch(action, frame) {
   assert(fixture.exitCode === null && !fixture.signalCode && (await native.ask('front')).pid === pid)
   signal.throwIfAborted()
   const received = receive(action.op)
-  const result = await native.ask('computer', { pid, displayID, width, height, action })
+  const result = await native.ask('computer', { pid, displayID, width, height, action, inputPace })
   assert(result.ok && result.posted && result.events >= 2)
   return received
 }
@@ -166,6 +178,10 @@ async function run() {
   stage = 'drag'
   const drag = await dispatch({ op: 'drag', points }, full)
   assert(drag.samples >= 2)
+  if (precision) {
+    stage = 'closed path'
+    assert(isDeepStrictEqual(points[0], points.at(-1)) && drag.waypoints === points.length)
+  }
   stage = 'type'
   await dispatch({ op: 'type', text: 'v' }, await capture())
   stage = 'key'
@@ -216,6 +232,8 @@ async function run() {
     preview: [small.width, small.height],
     sequenceAdvanced: true,
     intermediatePoints: drag.samples,
+    inputPace,
+    ...(precision ? { closedPathWaypoints: drag.waypoints } : {}),
     typed: true,
     key: true,
     recorded: true,

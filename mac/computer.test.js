@@ -242,3 +242,84 @@ test('an unacknowledged OS input is never sent again on timeout', async (t) => {
   assert.deepEqual(signals, ['cancelComputer'])
   assert.equal(actions.length, 1)
 })
+
+test('a new partial need not wait behind a slow plan and a late proposal cannot duplicate native events', async (t) => {
+  const slow = Promise.withResolvers()
+  const calls = []
+  const primary = {
+    plan: (q) => {
+      calls.push(q)
+      return q.partial ? slow.promise : reply(done)
+    },
+    fork: () => ({
+      plan: (q) => {
+        calls.push(q)
+        return reply({ op: 'key', key: 'cmd+f' })
+      },
+    }),
+  }
+  const { c, actions, events } = rig(t, null, undefined, { brain: primary })
+  c.partial({ text: '请找' })
+  await until(() => calls.length === 1)
+  c.partial({ text: '请找今年的' })
+  await until(() => actions.length === 1)
+  assert.equal(calls[1].partial, true)
+  assert.equal(calls[0].image, calls[1].image)
+  assert.ok(calls[0].signal.aborted)
+  c.final('请找今年的订单', { voiceEndLagMs: 400 })
+  slow.resolve(reply({ op: 'key', key: 'enter' }))
+  await until(() => !c.current)
+  assert.deepEqual(actions, [{ op: 'key', key: 'cmd+f' }])
+  const final = events.find((e) => e.event === 'speech_final')
+  assert.ok(final.speechLeadMs < 0)
+  assert.ok(Math.abs(final.leadMs - final.speechLeadMs - 400) <= 2)
+})
+
+test('a replaced ASR prefix is paired with the original screen for post-action reconciliation', async (t) => {
+  const { c, actions, calls, events } = rig(t, (q, n) =>
+    n === 1 ? reply({ op: 'click', x: 12, y: 20 }) : reply(q.partial ? { op: 'wait' } : done),
+  )
+  c.partial({ text: '选中南边' })
+  await until(() => actions.length)
+  c.final('选中蓝边的那条记录')
+  await until(() => !c.current)
+  const last = calls.at(-1)
+  assert.equal(last.initial, calls[0].image)
+  assert.notEqual(last.initial, last.image)
+  assert.deepEqual(last.supersededSpeech, ['选中南边'])
+  assert.ok(events.some((e) => e.event === 'reconcile' && e.hasBaseline))
+})
+
+test('a more complete primary transcript can take over before a stale word fragment drives input', async (t) => {
+  const a = Promise.withResolvers(),
+    b = Promise.withResolvers()
+  const calls = []
+  const brain = {
+    plan: (q) => {
+      calls.push(q)
+      if (!q.partial) return reply(done)
+      return calls.length === 1 ? a.promise : reply({ op: 'wait' })
+    },
+    fork: () => ({
+      plan: (q) => {
+        calls.push(q)
+        return calls.length === 2 ? b.promise : reply({ op: 'wait' })
+      },
+    }),
+  }
+  const { c, actions, events } = rig(t, null, undefined, { brain })
+  c.partial({ text: '选中项', speculative: true })
+  await until(() => calls.length)
+  c.partial({ text: '选中' })
+  assert.equal(calls[0].signal.aborted, false)
+  c.partial({ text: '选中项目二' })
+  await until(() => calls.length === 2)
+  a.resolve(reply({ op: 'click', x: 20, y: 12 }))
+  await until(() => events.some((e) => e.reason === 'fresher_prefix'))
+  assert.equal(actions.length, 0)
+  b.resolve(reply({ op: 'click', x: 20, y: 50 }))
+  await until(() => actions.length === 1)
+  c.final('选中项目二')
+  await until(() => !c.current)
+  assert.deepEqual(actions, [{ op: 'click', x: 20, y: 50 }])
+})

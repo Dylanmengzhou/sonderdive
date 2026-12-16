@@ -351,6 +351,10 @@ function exchange(socket, body, signal, onDelta, stream) {
 
 export class Brain {
   #key
+  #partner
+  fork() {
+    return (this.#partner ??= new Brain(this.#key, { connect: this.#connect, fetch: this.#fetch }))
+  }
   #socket
   #connecting
   #active
@@ -387,6 +391,7 @@ export class Brain {
   }
 
   close() {
+    this.#partner?.close()
     this.#active?.abort()
     this.#socket?.terminate()
     this.#socket = null
@@ -467,7 +472,13 @@ export class Brain {
       if (stream) {
         if (response.status !== 'completed') throw Error('Terra 动作流未完成')
         const actions = stream.finish(text)
-        return { actions, action: actions[0], tier: response.service_tier, usage: response.usage }
+        return {
+          actions,
+          action: actions[0],
+          tier: response.service_tier,
+          ...(computer && response.model ? { model: response.model } : {}),
+          usage: response.usage,
+        }
       }
       let action
       try {
@@ -502,6 +513,7 @@ export class Brain {
           actions,
           action: actions[0],
           tier: response?.service_tier,
+          ...(response?.model ? { model: response.model } : {}),
           usage: response?.usage,
           incomplete: true,
           reason: error.message,

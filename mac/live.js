@@ -9,6 +9,7 @@ import { Dialog } from './dialog.js'
 import { createAudit } from './audit.js'
 import { Archive, archiveRoot, ensureSpace } from './archive.js'
 import { AVInput } from './av.js'
+import { desktopModel } from './computer-plan.js'
 import { ComputerLoop } from './computer.js'
 
 process.umask(0o077)
@@ -85,7 +86,13 @@ function listenTo(e) {
     }
     // The optional local summary runs alongside Terra. Never block input on it.
     const { result } = av.finishLive(e, new AbortController().signal)
-    computer.final(e.text, { provider: e.provider, allowHistory: e.allowHistory, audiovisual: result })
+    computer.final(e.text, {
+      provider: e.provider,
+      allowHistory: e.allowHistory,
+      audiovisual: result,
+      voiceEndLagMs: e.voiceEndLagMs,
+      voiceEndSample: e.voiceEndSample,
+    })
   }
 }
 
@@ -104,6 +111,7 @@ async function start() {
     return
   }
   brain.warm()
+  brain.fork().warm()
   av.warm().catch(() => {
     if (id === generation) trace({ event: 'av_deferred', reason: 'warm_failed' })
   })
@@ -139,7 +147,7 @@ async function start() {
           if (!computer.current)
             show(
               videoReady
-                ? '正在听 · ' + (volcKey ? '火山识别' : '本机识别') + ' · Terra 直接操作 · Esc 暂停'
+                ? '正在听 · ' + (volcKey ? '火山识别' : '本机识别') + ' · Sol 6.2 直接操作 · Esc 暂停'
                 : '正在听 · 等待屏幕画面，Esc 暂停',
             )
         })
@@ -284,13 +292,13 @@ bridge.on('closed', async () => {
 process.on('SIGINT', exit)
 process.on('SIGTERM', exit)
 process.on('SIGHUP', exit)
-trace({ event: 'launch', mode: 'computer' })
+trace({ event: 'launch', mode: 'computer', model: desktopModel })
 show('Terra · ' + notice)
 av.warm()
   .then(() => {
     if (!listening && !exiting && !stopping) {
       trace({ event: 'av_warm' })
-      show('已就绪 · ' + notice)
+      show('已就绪 · Sol 6.2 · ' + notice)
       release = setTimeout(() => {
         if (!listening) av.close()
       }, 300000)
