@@ -93,7 +93,7 @@ final class TerraAppDelegate: NSObject, NSApplicationDelegate {
       name: NSWorkspace.didActivateApplicationNotification, object: nil)
   }
   @objc private func permissionWindowResigned(_ note: Notification) {
-    guard note.object is PermissionWindow else { return }
+    guard note.object is PermissionWindow || note.object is ModelWindow else { return }
     DispatchQueue.main.async { self.restoreTarget() }
   }
   @objc private func rememberApp(_ note: Notification) {
@@ -122,6 +122,9 @@ final class TerraAppDelegate: NSObject, NSApplicationDelegate {
       keyEquivalent: "")
     menu.addItem(.separator())
     menu.addItem(withTitle: "显示控制面板", action: #selector(reveal), keyEquivalent: "0").target = self
+    menu.addItem(withTitle: "模型设置…", action: #selector(modelSettings), keyEquivalent: ",").target =
+      self
+    menu.addItem(withTitle: "打开日志文件夹", action: #selector(logs), keyEquivalent: "").target = self
     menu.addItem(withTitle: "打开回放文件夹", action: #selector(recordings), keyEquivalent: "").target =
       self
     menu.addItem(.separator())
@@ -137,10 +140,15 @@ final class TerraAppDelegate: NSObject, NSApplicationDelegate {
   func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
     let menu = NSMenu()
     menu.addItem(withTitle: "显示控制面板", action: #selector(reveal), keyEquivalent: "").target = self
+    menu.addItem(withTitle: "模型设置…", action: #selector(modelSettings), keyEquivalent: ",").target =
+      self
+    menu.addItem(withTitle: "打开日志文件夹", action: #selector(logs), keyEquivalent: "").target = self
     menu.addItem(withTitle: "打开回放文件夹", action: #selector(recordings), keyEquivalent: "").target =
       self
     return menu
   }
+  @objc private func modelSettings() { panelAction("models") }
+  @objc private func logs() { panelAction("logs") }
   @objc private func recordings() {
     let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
       "Library/Application Support/Terra")

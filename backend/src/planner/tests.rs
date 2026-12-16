@@ -356,7 +356,7 @@ async fn pair() -> (Planner, WebSocketStream<TcpStream>) {
                 .unwrap()
         }
     );
-    let planner = Planner::new(String::new());
+    let planner = Planner::new("local-fixture".into());
     *planner.socket.lock().await = Some(client);
     (planner, server)
 }
@@ -470,4 +470,87 @@ async fn completed_socket_is_reused_without_replaying_prefix() {
     }
     responder.await.unwrap();
     assert!(planner.http.get().is_none());
+}
+
+#[test]
+fn selection_routes_the_model_effort_vision_and_never_the_key() {
+    for (provider, model, effort) in [
+        ("openai", MODEL, "low"),
+        ("openai", "gpt-5.5", "none"),
+        ("openai", "gpt-6.3-astra", "max"),
+        ("deepseek", "deepseek-flash", "auto"),
+        ("anthropic", "claude-sonnet-5-5", "xhigh"),
+    ] {
+        let p = Profile::parse(
+            json!({"provider":provider,"model":model,"effort":effort,"apiKey":"test-key"}),
+        )
+        .unwrap();
+        let mut input = args();
+        input["image"] = json!("data");
+        let body = protocol::configured_request(&input, shape(), &p);
+        assert_eq!(body["model"], model);
+        assert_eq!(
+            body["reasoning"]["effort"].as_str(),
+            (effort != "auto").then_some(effort)
+        );
+        assert_eq!(body["service_tier"].is_string(), model == MODEL);
+        assert_eq!(p.public()["screenInput"], "image");
+        assert!(
+            !body.to_string().contains("test-key") && !p.public().to_string().contains("test-key")
+        );
+    }
+    for (provider, model, effort) in [
+        ("unknown", MODEL, "low"),
+        ("openai", "sk-key", "high"),
+        ("anthropic", "claude-opus-4-8", "none"),
+        ("deepseek", "deepseek-flash", "xhigh"),
+    ] {
+        assert!(
+            Profile::parse(
+                json!({"provider":provider,"model":model,"effort":effort,"apiKey":"fake"})
+            )
+            .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "Requires an explicit model profile on stdin. Uses the provider on synthetic data only."]
+async fn synthetic_model_request() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let raw: Value = serde_json::from_reader(std::io::stdin()).context("缺少测试设置")?;
+    let p = Profile::parse(raw)?;
+    let mut input = json!({"width":480,"height":320,"goal":"请读出画面中的文字。只回答，不进行操作。","context":[],"history":[]});
+    if p.text_only() {
+        input["screenText"] = json!([{"text":"Local preview","rect":[10,20,90,34]}]);
+    } else {
+        input["goal"] = json!("画面是什么颜色？只回答，不操作。");
+        let mut jpeg = Vec::new();
+        let pixels = [32_u8, 190, 65].repeat(480 * 320);
+        jpeg_encoder::Encoder::new(&mut jpeg, 90).encode(
+            &pixels,
+            480,
+            320,
+            jpeg_encoder::ColorType::Rgb,
+        )?;
+        input["image"] = json!(STANDARD.encode(jpeg));
+    }
+    let planner = Planner::configured(Arc::new(p));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let receipt = planner
+        .plan(input, move |v| {
+            let _ = tx.send(v);
+        })
+        .await?;
+    ensure!(receipt["incomplete"] == false, "响应未完成");
+    let reply = rx.recv().await.context("未收到回复")?;
+    ensure!(
+        reply["op"] == "done" && reply["text"].is_string(),
+        "未收到回答"
+    );
+    println!(
+        "Planner {:?} / {} returned a validated answer",
+        planner.profile.model, planner.profile.effort
+    );
+    Ok(())
 }

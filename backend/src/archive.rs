@@ -239,6 +239,7 @@ impl Writer {
     }
 }
 enum Record {
+    Protect(String),
     Start(Archive),
     Event(Value),
     Audio(Vec<u8>, i64),
@@ -277,6 +278,10 @@ impl Log {
                             failed = false;
                             Ok(())
                         }
+                        Record::Protect(key) => {
+                            if !key.is_empty() && !w.secrets.contains(&key) { w.secrets.push(key); }
+                            Ok(())
+                        }
                         Record::Event(e) => w.event(e),
                         Record::Audio(data, at) => match &mut w.archive {
                             Some(a) => a.audio(&data, at),
@@ -310,6 +315,11 @@ impl Log {
             base,
             request: Default::default(),
         })
+    }
+    pub(crate) fn protect(&self, key: &str) -> Result<()> {
+        self.writer
+            .send(Record::Protect(key.to_owned()))
+            .map_err(|_| anyhow::anyhow!("日志写入已中断"))
     }
     pub fn start(&self) -> Result<PathBuf> {
         let a = Archive::new(&self.base)?;
@@ -375,6 +385,8 @@ mod tests {
         let (tx, mut errors) = mpsc::unbounded_channel();
         let log = Log::new(tmp.path().to_owned(), vec!["fake-key".into()], tx).unwrap();
         let dir = log.start().unwrap();
+        log.protect("second-test-key").unwrap();
+        log.event(json!({"event":"test","text":"second-test-key","apiKey":"never-expose"}));
         log.event(json!({"event":"model_input","image":"YWJj","text":"</script>fake-key","payload":{"authorization":"hidden"}}));
         log.audio(vec![7; 32002]);
         let page = log.finish().await.unwrap().unwrap();
@@ -383,6 +395,7 @@ mod tests {
         assert_eq!(log.latest().unwrap(), page);
         let html = fs::read_to_string(page).unwrap();
         assert!(html.contains("\\u003c/script>[redacted]") && html.contains("frame-"));
+        assert!(!html.contains("second-test-key") && !html.contains("never-expose"));
         assert!(!html.contains("fake-key") && !html.contains("YWJj"));
         assert!(
             !fs::read_to_string(tmp.path().join("voice.jsonl"))

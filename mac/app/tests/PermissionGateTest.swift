@@ -27,7 +27,7 @@ enum PermissionGateTest {
       var gate = PermissionGate()
       precondition(state.ready == (mask == 0))
       precondition(state.missing.count == mask.nonzeroBitCount)
-      precondition(gate.check(state) == (state.ready ? .hide : .present))
+      precondition(gate.check(state) == (state.ready ? .hide : .update))
       for _ in 0..<3 {
         precondition(gate.check(state) == (state.ready ? .hide : .update))
       }
@@ -45,7 +45,7 @@ enum PermissionGateTest {
     for mic in [AVAuthorizationStatus.notDetermined, .restricted, .denied] {
       let state = TerraAccess(microphone: mic, screen: true, accessibility: true)
       precondition(state.missing == [.microphone])
-      precondition(gate.check(state) == (mic == .notDetermined ? .present : .update))
+      precondition(gate.check(state) == .update)
       precondition(state.fields["mic"] as? Int == mic.rawValue)
     }
     precondition(gate.check(states[0]) == .hide)

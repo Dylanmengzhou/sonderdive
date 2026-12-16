@@ -1,4 +1,4 @@
-// Run from mac/ with swiftc -swift-version 5 Panel{Orb,,Tests}.swift -o bin/panel-tests && bin/panel-tests
+// Run from mac/ with swiftc -swift-version 5 {PanelOrb,ReplyPlacement,ReplyCard,Panel,PanelTests}.swift -o bin/panel-tests && bin/panel-tests
 // Exercise a real non-activating panel with synthetic status messages only.
 import AppKit
 
@@ -46,56 +46,101 @@ enum PanelTests {
       let menu = surface.menu(for: event(.rightMouseDown))!
       return menu.items.first { $0.identifier?.rawValue == name }!
     }
-    func settle() async { try? await Task.sleep(nanoseconds: 360_000_000) }
+    func tap(x: CGFloat = 198, y: CGFloat = 30) {
+      let down = event(.leftMouseDown, x: x, y: y)
+      precondition(surface.hitTest(down.locationInWindow) === surface)
+      surface.mouseDown(with: down)
+      surface.mouseUp(with: event(.leftMouseUp, x: x, y: y))
+    }
+    func select(_ name: String) {
+      let item = menuItem(name)
+      precondition(item.isEnabled && NSApp.sendAction(item.action!, to: item.target, from: item))
+    }
+    func settle(_ name: String = "") async {
+      try? await Task.sleep(for: .milliseconds(360))
+      let orb = surface.subviews.first { $0 is PanelOrb }!
+      precondition(!orb.isHidden && orb.frame.size == NSSize(width: 58, height: 58))
+      let fields = textFields(surface)
+      precondition(fields.count == 1 && !fields[0].isEditable && !fields[0].isSelectable)
+      precondition(abs(fields[0].convert(fields[0].bounds, to: surface).midY - 67) < 1)
+      guard !name.isEmpty, CommandLine.arguments.contains("--preview") else { return }
+      print(name, panel.windowNumber)
+      fflush(stdout)
+      try? await Task.sleep(for: .milliseconds(800))
+    }
     panel.showPanel()
+    panel.setPermissionBlocked(true)
+    update("listening")
+    await settle("locked")
+    precondition(textFields(surface).first!.stringValue == "待授权")
+    tap()
+    tap(x: 180, y: 67)
+    button(228, 67).performClick(nil)
+    select("models")
+    select("logs")
+    precondition(events == ["permissions", "permissions", "permissions", "models", "logs"])
+    events.removeAll()
+    surface.mouseDown(with: event(.leftMouseDown))
+    panel.setPermissionBlocked(false)
+    surface.mouseUp(with: event(.leftMouseUp))
+    precondition(events.isEmpty)
     update("ready", live: false)
-    await settle()
+    await settle("ready")
     precondition(panel.isVisible && !panel.canBecomeKey && !panel.canBecomeMain)
-    precondition(textFields(surface).map(\.stringValue) == ["Terra"])
+    precondition(textFields(surface).map(\.stringValue) == ["开始聆听"])
     precondition(menuItem("replay").isEnabled && !menuItem("stop").isEnabled)
     precondition(surface.hitTest(NSPoint(x: 1, y: 1)) == nil)
-    button(302, 30).performClick(nil)
-    precondition(events == ["toggle"])
+    precondition(surface.hitTest(event(.leftMouseDown, x: 302, y: 30).locationInWindow) == nil)
+    tap()
+    tap(x: 180, y: 67)
+    button(228, 67).performClick(nil)
+    precondition(events == ["toggle", "toggle", "toggle"])
+    events.removeAll()
     update("listening")
-    await settle()
+    await settle("listening")
     let listening = textFields(surface).first!
     precondition(listening.stringValue == "正在聆听")
     precondition(listening.frame.width >= listening.intrinsicContentSize.width)
     precondition(!menuItem("replay").isEnabled && menuItem("stop").isEnabled)
     button(228, 67).performClick(nil)
-    precondition(events == ["toggle", "stop"])
+    tap()
+    tap(x: 180, y: 67)
+    precondition(events == ["stop", "stop", "stop"])
+    events.removeAll()
     let sentence = String(repeating: "请打开浏览器", count: 12)
     update("speaking", caption: sentence)
     await settle()
     let line = textFields(surface).first!
     precondition(line.stringValue == sentence && line.lineBreakMode == .byTruncatingHead)
     precondition(!line.isEditable && !line.isSelectable && line.frame.width < surface.bounds.width)
-    surface.mouseDown(with: event(.leftMouseDown))
-    surface.mouseUp(with: event(.leftMouseUp))
+    tap()
     update("working", caption: "打开浏览器")
-    await settle()
-    precondition(textFields(surface).count == 2)
-    precondition(textFields(surface).contains { $0.stringValue.contains("录音录屏") })
-    button(272, 30).performClick(nil)
-    precondition(events == ["toggle", "stop", "toggle"])
+    await settle("working")
+    precondition(textFields(surface).first!.stringValue == "打开浏览器")
+    precondition(surface.toolTip?.contains("录音和录屏") == true)
+    precondition(events == ["stop"])
     surface.mouseMoved(with: event(.mouseMoved))
-    button(73, 13).performClick(nil)
-    precondition(!panel.isVisible && events.count == 3)
+    button(147, 54).performClick(nil)
+    precondition(!panel.isVisible && events.count == 1)
     panel.showPanel()
     update("saving", live: false)
+    tap()
+    precondition(events == ["stop"])
     precondition(!menuItem("toggle").isEnabled && !menuItem("replay").isEnabled)
+    surface.mouseDown(with: event(.leftMouseDown))
     update("paused", live: false)
-    await settle()
+    surface.mouseUp(with: event(.leftMouseUp))
+    precondition(events == ["stop"])
+    await settle("paused")
+    tap()
+    precondition(events == ["stop", "toggle"])
     precondition(menuItem("toggle").title == "继续语音")
     precondition(menuItem("replay").isEnabled && panel.isVisible && !panel.isKeyWindow)
     update("notice", "授权失败", live: false)
     precondition(textFields(surface).contains { $0.stringValue == "授权失败" })
-    for action in ["replay", "reset", "quit"] {
-      let item = menuItem(action)
-      precondition(NSApp.sendAction(item.action!, to: item.target, from: item))
-    }
-    precondition(events == ["toggle", "stop", "toggle", "replay", "reset", "quit"])
+    for action in ["models", "logs", "replay", "reset", "quit"] { select(action) }
+    precondition(events == ["stop", "toggle", "models", "logs", "replay", "reset", "quit"])
     panel.orderOut(nil)
-    print("Panel passed: voice states, events, menu, hover, minimize, restore, non-activation")
+    print("Panel passed: orb and status in all states, voice actions, permissions, menus, collapse and restore")
   }
 }

@@ -33,6 +33,12 @@ swiftc -swift-version 5 -parse-as-library mac/ReplyPlacement.swift \
 swiftc -swift-version 5 -parse-as-library mac/{Permissions,PermissionWindow}.swift \
   mac/app/tests/PermissionGateTest.swift -o "$work/test-permissions"
 "$work/test-permissions"
+swiftc -swift-version 5 -parse-as-library mac/ModelSettings.swift \
+  mac/app/tests/ModelSettingsTest.swift -o "$work/test-model-settings"
+"$work/test-model-settings"
+swiftc -swift-version 5 -parse-as-library mac/ScreenText.swift \
+  mac/app/tests/ScreenTextTest.swift -o "$work/test-screen-text"
+"$work/test-screen-text"
 plutil -lint mac/app/Info.plist
 cp mac/app/PermissionArt.png "$contents/Resources/PermissionArt.png"
 cp mac/app/Info.plist "$contents/Info.plist"
@@ -43,7 +49,7 @@ cargo build --locked --release --manifest-path backend/Cargo.toml --target-dir b
 install -m 755 backend/target/release/terra-backend "$contents/Helpers/terra-backend"
 codesign --force --sign - --timestamp=none "$contents/Helpers/terra-backend"
 swiftc -swift-version 5 -O -D TERRA_APP \
-  mac/{Desktop,Computer,Mic,Recorder,ScreenFeed,Video,PanelOrb,ReplyPlacement,ReplyCard,Permissions,PermissionWindow,Panel,app/ControlStream,app/AppHost,main}.swift \
+  mac/{Desktop,Computer,Mic,Recorder,ScreenFeed,Video,PanelOrb,ReplyPlacement,ReplyCard,Permissions,PermissionWindow,ModelSettings,ModelWindow,ScreenText,Panel,app/ControlStream,app/AppHost,main}.swift \
   -o "$contents/MacOS/Terra"
 bash mac/package-speech.sh "$contents"
 bash mac/package-omni.sh "$contents"

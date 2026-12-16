@@ -108,12 +108,29 @@ pub(super) struct Sse {
 
 impl Sse {
     pub fn push(&mut self, bytes: &[u8], stream: &mut Stream<'_>) -> Result<Option<Value>> {
+        self.decode(bytes, |data| {
+            ensure!(data != b"[DONE]", "OpenAI 动作流提前结束");
+            let event =
+                serde_json::from_slice(data).map_err(|_| anyhow::anyhow!("OpenAI 事件格式错误"))?;
+            match update(event, stream)? {
+                Update::Continue => Ok(None),
+                Update::Response(response) => Ok(Some(response)),
+                Update::TransportLost => bail!("OpenAI HTTP 动作流失败"),
+            }
+        })
+    }
+
+    pub(super) fn decode(
+        &mut self,
+        bytes: &[u8],
+        mut on_data: impl FnMut(&[u8]) -> Result<Option<Value>>,
+    ) -> Result<Option<Value>> {
         // Split on ASCII LF in raw bytes; a Unicode scalar may straddle
         // any network boundary, even inside a single delta.
         for part in bytes.split_inclusive(|b| *b == b'\n') {
             ensure!(
                 self.line.len() + self.data.len() + part.len() <= 8 * 1024 * 1024,
-                "OpenAI 响应事件过长"
+                "响应事件过长"
             );
             self.line.extend_from_slice(part);
             if !self.line.ends_with(b"\n") {
@@ -129,14 +146,10 @@ impl Sse {
                 }
                 self.data.extend_from_slice(data.trim_ascii_start());
             } else if self.line.is_empty() && !self.data.is_empty() {
-                ensure!(self.data != b"[DONE]", "OpenAI 动作流提前结束");
-                let event = serde_json::from_slice(&self.data)
-                    .map_err(|_| anyhow::anyhow!("OpenAI 事件格式错误"))?;
+                let response = on_data(&self.data)?;
                 self.data.clear();
-                match update(event, stream)? {
-                    Update::Continue => {}
-                    Update::Response(response) => return Ok(Some(response)),
-                    Update::TransportLost => bail!("OpenAI HTTP 动作流失败"),
+                if response.is_some() {
+                    return Ok(response);
                 }
             }
             self.line.clear();

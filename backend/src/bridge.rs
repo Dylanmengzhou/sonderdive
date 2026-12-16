@@ -195,7 +195,7 @@ impl Bridge {
         args["op"] = json!(op);
         let sent = self.send.send(args).is_ok();
         let ms = match op {
-            "listen" => 45000,
+            "listen" | "modelProfile" => 45000,
             "computer" => 60000,
             "recordStart" | "recordStop" | "catalog" => 21000,
             _ => 6500,

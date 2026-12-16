@@ -51,6 +51,18 @@ if !quiet {
   let commandOutput = FileHandle.standardOutput
   let mic = Mic()
 #endif
+private var modelWindow: ModelWindow?
+private var openingModels = false
+private let screenTextQueue = DispatchQueue(label: "local.terra.screen-text", qos: .userInitiated)
+
+@MainActor private func showModels(_ message: String? = nil) {
+  openingModels = false
+  if modelWindow?.isVisible != true {
+    modelWindow = ModelWindow(settings: ModelSettings(), message: message)
+  }
+  modelWindow?.reveal()
+}
+
 @MainActor func panelAction(_ event: String) {
   #if TERRA_APP
     if event == "quit" {
@@ -58,6 +70,40 @@ if !quiet {
       return
     }
   #endif
+  if event == "logs" {
+    #if TERRA_APP
+      let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
+        "Library/Application Support/Terra")
+    #else
+      let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        .appendingPathComponent(".debug")
+    #endif
+    try? FileManager.default.createDirectory(
+      at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    NSWorkspace.shared.open(root)
+    return
+  }
+  if event == "models" {
+    if modelWindow?.isVisible == true {
+      showModels()
+      return
+    }
+    #if TERRA_APP
+      if !link.started {
+        showModels()
+        return
+      }
+    #endif
+    // Wait for the recorder to flush before displaying a key entry field.
+    openingModels = true
+    cancelComputerInput()
+    emit(["event": "models"])
+    return
+  }
+  if event == "toggle", openingModels || modelWindow?.isVisible == true {
+    modelWindow?.reveal()
+    return
+  }
   if event == "permissions" {
     permissions.refresh(requested: true)
     return
@@ -175,6 +221,31 @@ mic.onFailure = { message in emit(["event": "micError", "message": message]) }
           })
       }
       return
+    case "openModels" where !quiet:
+      showModels(r["message"] as? String)
+    case "modelProfile" where !quiet:
+      guard permissions.ready, !openingModels, modelWindow?.isVisible != true else {
+        reply(["error": "请先完成设置"])
+        return
+      }
+      Task { @MainActor in
+        do {
+          let profile = try await Task.detached(priority: .userInitiated) {
+            try ModelSettings().profile()
+          }.value
+          reply(profile)
+        } catch {
+          reply(["error": error.localizedDescription])
+        }
+      }
+    case "screenText" where !quiet:
+      guard permissions.ready, let jpeg = r["jpeg"] as? String else { throw Issue("无法读取屏幕文字") }
+      screenTextQueue.async {
+        let items = try? ScreenText.recognize(jpeg)
+        DispatchQueue.main.async {
+          if let items { reply(["items": items]) } else { reply(["error": "本机屏幕文字识别失败"]) }
+        }
+      }
     case "permissions":
       if quiet {
         var fields = TerraAccess.current().fields

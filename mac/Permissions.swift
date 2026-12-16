@@ -55,7 +55,8 @@ struct PermissionGate {
     let previous = access
     access = next
     if next.ready { return .hide }
-    if requested || !next.missing.isSubset(of: previous?.missing ?? []) { return .present }
+    if requested { return .present }
+    if let previous, !next.missing.isSubset(of: previous.missing) { return .present }
     return .update
   }
 }
@@ -117,6 +118,7 @@ final class PermissionController: NSObject {
       if window?.isVisible == true { window?.orderOut(nil) }
       return current
     }
+    if window == nil && presentation != .present { return current }
     if window == nil {
       window = PermissionWindow(
         jump: { [weak self] in self?.jump($0) },

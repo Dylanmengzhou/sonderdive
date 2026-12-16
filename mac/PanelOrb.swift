@@ -12,6 +12,7 @@ final class PanelOrb: NSView {
   private var speaking = false
   private var working = false
   private var hovered = false
+  private var blocked = false
 
   override init(frame frameRect: NSRect) {
     super.init(frame: frameRect)
@@ -62,9 +63,17 @@ final class PanelOrb: NSView {
     update(animated: false)
   }
 
-  func setState(listening: Bool, speaking: Bool, working: Bool, hovered: Bool) {
+  func setState(listening: Bool, speaking: Bool, working: Bool, hovered: Bool, blocked: Bool) {
     guard self.listening != listening || self.speaking != speaking
-      || self.working != working || self.hovered != hovered else { return }
+      || self.working != working || self.hovered != hovered || self.blocked != blocked else { return }
+    if self.blocked != blocked {
+      self.blocked = blocked
+      CATransaction.begin()
+      CATransaction.setDisableActions(true)
+      petals.contents = blocked ? Self.mutedGlass : Self.quietGlass
+      pointer.contents = blocked ? Self.mutedArrow : Self.arrow
+      CATransaction.commit()
+    }
     self.listening = listening
     self.speaking = speaking
     self.working = working
@@ -87,13 +96,13 @@ final class PanelOrb: NSView {
     CATransaction.setDisableActions(!animated || !motion)
     CATransaction.setAnimationDuration(bright ? 0.16 : 0.27)
     CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeInEaseOut))
-    luminous.opacity = bright ? 1 : (hovered ? 0.23 : 0)
-    litPointer.opacity = bright ? 1 : 0
+    luminous.opacity = blocked ? 0 : bright ? 1 : (hovered ? 0.23 : 0)
+    litPointer.opacity = !blocked && bright ? 1 : 0
     pointer.opacity = working && !speaking ? 0.42 : (bright ? 1 : 0.75)
     let zoom: CGFloat = hovered && motion ? 1.025 : 1
     petals.transform = CATransform3DMakeScale(zoom, zoom, 1)
     CATransaction.commit()
-    guard motion && (listening || bright) else { stopMotion(); return }
+    guard motion && !blocked && (listening || bright) else { stopMotion(); return }
     // The compositor drives the motion. No display link, redraws or per-frame allocations.
     if petals.animation(forKey: "sway") == nil {
       let turn = CABasicAnimation(keyPath: "transform.rotation.z")
@@ -119,14 +128,36 @@ final class PanelOrb: NSView {
     }
   }
 
-  // Two static optical profiles blended by the compositor. Distances are in
+  // Static optical profiles blended by the compositor. Distances are in
   // normalized panel coordinates so highlights stay crisp on Retina displays.
   private static let quietGlass = glass(live: false)
+  private static let mutedGlass = grayscale(quietGlass)
+  private static let mutedArrow = grayscale(arrow)
   private static let liveGlass = glass(live: true)
   private static let arrow = cursor(live: false)
   private static let activeArrow = cursor(live: true)
   private static let resolution = 256
   private static let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+
+  // Desaturate once, preserving the premultiplied alpha of the translucent rim.
+  private static func grayscale(_ image: CGImage?) -> CGImage? {
+    guard let image,
+      let canvas = CGContext(data: nil, width: resolution, height: resolution, bitsPerComponent: 8,
+        bytesPerRow: 4 * resolution, space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+      let data = canvas.data
+    else { return nil }
+    canvas.draw(image, in: CGRect(x: 0, y: 0, width: resolution, height: resolution))
+    let pixel = data.assumingMemoryBound(to: UInt8.self)
+    for i in stride(from: 0, to: resolution * resolution * 4, by: 4) {
+      let light = 54 * Int(pixel[i]) + 183 * Int(pixel[i + 1]) + 19 * Int(pixel[i + 2])
+      let gray = UInt8(light >> 8)
+      pixel[i] = gray
+      pixel[i + 1] = gray
+      pixel[i + 2] = gray
+    }
+    return canvas.makeImage()
+  }
 
   private static func glass(live: Bool) -> CGImage? {
     let side = resolution

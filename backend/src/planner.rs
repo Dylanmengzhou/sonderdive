@@ -1,7 +1,8 @@
-//! Streaming Sol planner for one desktop planning lane.
+//! Streaming desktop planner for one desktop planning lane.
 //! Each in-flight request owns its socket. Dropping the future also drops
 //! that socket, isolating the next prediction from every cancelled answer.
 mod protocol;
+mod providers;
 mod stream;
 #[cfg(test)]
 mod tests;
@@ -48,9 +49,63 @@ pub fn read_key() -> Result<String> {
     official_key(&settings)
 }
 
+// No Debug/Serialize: a profile exists only on the local control channel and
+// inside one listening session. Receipts use explicit public fields below.
+#[derive(Clone, serde::Deserialize)]
+pub(crate) struct Profile {
+    pub provider: String,
+    pub model: String,
+    pub effort: String,
+    #[serde(rename = "apiKey")]
+    pub key: String,
+}
+
+impl Profile {
+    pub(crate) fn parse(raw: Value) -> Result<Self> {
+        let profile: Self =
+            serde_json::from_value(raw).context("请在模型设置中选择服务商和模型")?;
+        ensure!(
+            !profile.key.is_empty()
+                && profile.key.len() <= 4096
+                && profile.key.bytes().all(|b| b.is_ascii_graphic()),
+            "请检查模型密钥"
+        );
+        ensure!(
+            !profile.model.is_empty()
+                && profile.model.len() <= 128
+                && !profile.model.starts_with("sk-")
+                && profile
+                    .model
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)),
+            "模型 ID 无效"
+        );
+        let levels: &[&str] = match profile.provider.as_str() {
+            "openai" => &[
+                "auto", "none", "minimal", "low", "medium", "high", "xhigh", "max",
+            ],
+            "deepseek" => &["auto", "none", "low", "high", "max"],
+            "anthropic" => &["auto", "low", "medium", "high", "xhigh", "max"],
+            _ => bail!("不支持的模型服务"),
+        };
+        ensure!(levels.contains(&profile.effort.as_str()), "请检查推理档位");
+        Ok(profile)
+    }
+    pub(crate) fn deep_reasoning(&self) -> bool {
+        matches!(self.effort.as_str(), "high" | "xhigh" | "max")
+    }
+    pub(crate) fn text_only(&self) -> bool {
+        self.provider == "deepseek" && self.model == "deepseek-v4-pro"
+    }
+    pub(crate) fn public(&self) -> Value {
+        json!({"provider":self.provider,"model":self.model,"effort":self.effort,
+            "screenInput":if self.text_only() {"ocr"} else {"image"}})
+    }
+}
+
 #[derive(Clone)]
 pub struct Planner {
-    key: Arc<str>,
+    pub(crate) profile: Arc<Profile>,
     socket: Arc<Mutex<Option<Socket>>>,
     http: Arc<tokio::sync::OnceCell<reqwest::Client>>,
     #[cfg(test)]
@@ -59,8 +114,16 @@ pub struct Planner {
 
 impl Planner {
     pub fn new(key: String) -> Self {
+        Self::configured(Arc::new(Profile {
+            provider: "openai".into(),
+            model: MODEL.into(),
+            effort: "low".into(),
+            key,
+        }))
+    }
+    pub(crate) fn configured(profile: Arc<Profile>) -> Self {
         Self {
-            key: key.into(),
+            profile,
             socket: Arc::new(Mutex::new(None)),
             http: Arc::new(tokio::sync::OnceCell::new()),
             #[cfg(test)]
@@ -80,9 +143,12 @@ impl Planner {
         if self.mock.is_some() {
             return;
         }
+        if self.profile.provider != "openai" || self.profile.key.is_empty() {
+            return;
+        }
         let mut idle = self.socket.lock().await;
         if idle.is_none() {
-            *idle = transport::connect(&self.key).await;
+            *idle = transport::connect(&self.profile.key).await;
         }
     }
 
@@ -99,23 +165,44 @@ impl Planner {
             return Ok(json!({"model":MODEL,"incomplete":false}));
         }
         let shape = RequestShape::from_args(&args);
-        let body = protocol::request(&args, shape);
+        ensure!(!self.profile.key.is_empty(), "未选择模型");
+        let body = protocol::configured_request(&args, shape, &self.profile);
         drop(args);
         let mut stream = Stream::new(shape, &emit);
-        let result = timeout(Duration::from_secs(60), self.exchange(body, &mut stream)).await;
+        let budget = if self.profile.deep_reasoning() {
+            120
+        } else {
+            60
+        };
+        let result = timeout(
+            Duration::from_secs(budget),
+            self.exchange(body, &mut stream),
+        )
+        .await;
         let response = match result {
             Ok(response) => response,
-            Err(_) => Err(anyhow::anyhow!("OpenAI 动作流超时")),
+            Err(_) => Err(anyhow::anyhow!("模型动作流超时")),
         };
         completed(response, &mut stream)
     }
 
     async fn exchange(&self, mut body: Value, stream: &mut Stream<'_>) -> Result<Value> {
+        if self.profile.provider != "openai" {
+            let client = self.client().await?;
+            return providers::exchange(
+                client,
+                &self.profile.provider,
+                &self.profile.key,
+                body,
+                stream,
+            )
+            .await;
+        }
         let socket = {
             let mut idle = self.socket.lock().await;
             match idle.take() {
                 Some(socket) => Some(socket),
-                None => transport::connect(&self.key).await,
+                None => transport::connect(&self.profile.key).await,
             }
         };
         if let Some(mut socket) = socket {
@@ -130,16 +217,17 @@ impl Planner {
             ensure!(!stream.committed(), "OpenAI WebSocket 已断开");
             stream.restart();
         }
-        let client = self
-            .http
+        transport::http(self.client().await?, &self.profile.key, body, stream).await
+    }
+    async fn client(&self) -> Result<&reqwest::Client> {
+        self.http
             .get_or_try_init(|| async {
                 reqwest::Client::builder()
                     .redirect(reqwest::redirect::Policy::none())
                     .build()
             })
             .await
-            .context("无法建立 OpenAI HTTP 客户端")?;
-        transport::http(client, &self.key, body, stream).await
+            .context("无法建立模型连接")
     }
 }
 
@@ -160,10 +248,10 @@ fn finalize(response: &Value, stream: &mut Stream<'_>) -> Result<()> {
             stream.restart();
             stream.push(text, None)?;
         }
-        bail!("OpenAI 响应不完整");
+        bail!("模型响应不完整");
     }
     ensure!(response["status"] == "completed", "动作流未完成");
-    stream.finish(text.context("OpenAI 未返回动作")?)
+    stream.finish(text.context("模型未返回动作")?)
 }
 
 fn completed(response: Result<Value>, stream: &mut Stream<'_>) -> Result<Value> {

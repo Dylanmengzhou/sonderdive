@@ -41,14 +41,17 @@ enum PermissionWindowTest {
     }
     panel.showPanel()
     controller.start()
-    let window = controller.window!
-    precondition(window.isVisible && panel.permissionBlocked)
     func buttons(_ view: NSView) -> [NSButton] {
       view.subviews.flatMap { item in
         if let b = item as? NSButton { return [b] }
         return buttons(item)
       }
     }
+    precondition(controller.window == nil && panel.permissionBlocked)
+    let initial = buttons(panel.contentView!).first { $0.accessibilityLabel() == "打开权限设置" }!
+    initial.performClick(nil)
+    let window = controller.window!
+    precondition(window.isVisible && panel.permissionBlocked)
     let actions = buttons(window.contentView!)
     let later = actions.first { $0.title == "稍后设置" }!
     func preview(_ name: String) async throws {

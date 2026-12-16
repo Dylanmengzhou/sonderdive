@@ -10,7 +10,6 @@ private enum PanelPhase: String {
 private final class CapsuleGlass: NSView {
   let content = NSView()
   private let material: NSView
-  private let focus = CALayer()
   private let rim = CALayer()
   private let rimOverlay = NSView()
 
@@ -43,11 +42,6 @@ private final class CapsuleGlass: NSView {
     addSubview(rimOverlay)
     rimOverlay.wantsLayer = true
     rimOverlay.layer?.addSublayer(rim)
-    focus.borderColor = NSColor.systemBlue.withAlphaComponent(0.52).cgColor
-    focus.borderWidth = 2
-    focus.opacity = 0
-    rimOverlay.layer?.masksToBounds = false
-    rimOverlay.layer?.addSublayer(focus)
     setAccessibilityElement(false)
   }
   required init?(coder: NSCoder) { nil }
@@ -68,25 +62,15 @@ private final class CapsuleGlass: NSView {
     rimOverlay.frame = bounds
     rim.frame = bounds
     rim.cornerRadius = bounds.height / 2
-    focus.frame = bounds.insetBy(dx: -2, dy: -2)
-    focus.cornerRadius = focus.frame.height / 2
-    CATransaction.commit()
-  }
-  func focused(_ on: Bool) {
-    CATransaction.begin()
-    CATransaction.setAnimationDuration(0.14)
-    focus.opacity = on ? 1 : 0
     CATransaction.commit()
   }
 }
 
 private final class CapsuleButton: NSButton {
-  enum Symbol { case mic, stop, collapse }
-  let symbol: Symbol
-  var locked = false { didSet { needsDisplay = true } }
+  enum Symbol { case play, stop, lock, collapse }
+  var symbol: Symbol { didSet { if oldValue != symbol { needsDisplay = true } } }
+  private var pressSymbol: Symbol?
   var hot = false { didSet { if oldValue != hot { needsDisplay = true } } }
-  var large = false { didSet { needsDisplay = true } }
-  var active = false { didSet { needsDisplay = true } }
   init(_ symbol: Symbol, label: String) {
     self.symbol = symbol
     super.init(frame: .zero)
@@ -100,6 +84,18 @@ private final class CapsuleButton: NSButton {
   }
   required init?(coder: NSCoder) { nil }
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+  override func menu(for event: NSEvent) -> NSMenu? { (window as? VoicePanel)?.options() }
+  // A grant or an asynchronous pause while the mouse is down must not turn
+  // a click on the lock or stop control into a new recording.
+  override func mouseDown(with event: NSEvent) {
+    pressSymbol = symbol
+    defer { pressSymbol = nil }
+    super.mouseDown(with: event)
+  }
+  override func sendAction(_ action: Selector?, to target: Any?) -> Bool {
+    guard pressSymbol == nil || pressSymbol == symbol else { return false }
+    return super.sendAction(action, to: target)
+  }
   override func highlight(_ flag: Bool) {
     super.highlight(flag)
     needsDisplay = true
@@ -112,27 +108,38 @@ private final class CapsuleButton: NSButton {
       let edge = d * scale
       return NSRect(x: c.x - edge / 2, y: c.y - edge / 2, width: edge, height: edge)
     }
-    if symbol == .stop {
-      let circle = NSBezierPath(ovalIn: square(large ? 24 : 16))
-      circle.append(
-        NSBezierPath(
-          roundedRect: square(large ? 9 : 6), xRadius: large ? 2 : 1.4, yRadius: large ? 2 : 1.4))
-      circle.windingRule = .evenOdd
-      ink.setFill()
-      circle.fill()
-      if hot {
-        ink.withAlphaComponent(0.12).setFill()
-        NSBezierPath(ovalIn: square(large ? 28 : 21)).fill()
-      }
-      return
-    }
     let close = symbol == .collapse
     if hot || isHighlighted || close {
       let fill: NSColor = close ? .windowBackgroundColor : .labelColor
-      fill.withAlphaComponent(close ? (hot ? 1 : 0.91) : isHighlighted ? 0.22 : 0.1).setFill()
-      NSBezierPath(ovalIn: square(close ? 17 : 24)).fill()
+      fill.withAlphaComponent(close ? (hot ? 1 : 0.91) : isHighlighted ? 0.22 : 0.12).setFill()
+      NSBezierPath(ovalIn: square(close ? 17 : 21)).fill()
     }
-    let name = close ? "xmark" : locked ? "lock.fill" : active ? "mic.fill" : "mic"
+    let name: String
+    switch symbol {
+    case .stop, .play:
+      // Punch out the glyph so the glass shows through in either appearance.
+      let circle = NSBezierPath(ovalIn: square(16))
+      if symbol == .stop {
+        circle.append(NSBezierPath(roundedRect: square(6), xRadius: 1.4, yRadius: 1.4))
+      } else {
+        func pt(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
+          NSPoint(x: c.x + x * scale, y: c.y + y * scale)
+        }
+        circle.move(to: pt(-2.4, -2.9))
+        circle.curve(to: pt(-1.2, -3.6), controlPoint1: pt(-2.4, -3.7), controlPoint2: pt(-1.9, -4))
+        circle.line(to: pt(3.5, -0.7))
+        circle.curve(to: pt(3.5, 0.7), controlPoint1: pt(4.2, -0.3), controlPoint2: pt(4.2, 0.3))
+        circle.line(to: pt(-1.2, 3.6))
+        circle.curve(to: pt(-2.4, 2.9), controlPoint1: pt(-1.9, 4), controlPoint2: pt(-2.4, 3.7))
+        circle.close()
+      }
+      circle.windingRule = .evenOdd
+      ink.setFill()
+      circle.fill()
+      return
+    case .lock: name = "lock.fill"
+    case .collapse: name = "xmark"
+    }
     let conf = NSImage.SymbolConfiguration(
       pointSize: (close ? 8 : 13) * scale, weight: close ? .bold : .medium
     )
@@ -176,22 +183,19 @@ private final class PanelSurface: NSView {
 @MainActor final class VoicePanel: NSPanel {
   private let surface = PanelSurface()
   private let bubble = CapsuleGlass(frame: .zero)
-  private let secondary = CapsuleGlass(frame: .zero)
   private let orb = PanelOrb(frame: .zero)
-  private let label = NSTextField(labelWithString: "Terra")
-  private let detail = NSTextField(labelWithString: "")
-  private let mic = CapsuleButton(.mic, label: "开始语音")
-  private let stop = CapsuleButton(.stop, label: "停止 Esc")
+  private let label = NSTextField(labelWithString: "")
+  private let action = CapsuleButton(.play, label: "开始语音")
   private let closeControl = CapsuleButton(.collapse, label: "收起面板")
   private let sink: (String) -> Void
   private var phase: PanelPhase = .boot
   private(set) var permissionBlocked = false
-  private var listening = false, recording = false, expanded = false, hot = false
+  private var listening = false, recording = false, hot = false
   private var turns = 0
   private var statusText = "正在准备…", caption = "", notice = ""
   let reply = ReplyCard()
   private var item: NSStatusItem?
-  private var trackingStart: (mouse: NSPoint, origin: NSPoint)?
+  private var trackingStart: (mouse: NSPoint, origin: NSPoint, intent: CapsuleButton.Symbol?)?
   private var moved = false
   private var anchor: Anchor = .center
   private enum Anchor { case left, center, right }
@@ -199,11 +203,10 @@ private final class PanelSurface: NSView {
     if recording { return listening ? "正在录音和录屏" : "正在保存本机回放" }
     return listening ? "正在准备麦克风及录屏" : "麦克风及录制已关"
   }
-  private var compact: Bool { (listening || recording) && !expanded }
   private var reduced: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
   private var primaryFrame: NSRect = .zero
   private var historyTitle: String { turns > 0 ? "继续语音" : "开始语音" }
-  private var allButtons: [CapsuleButton] { [mic, stop, closeControl] }
+  private var allButtons: [CapsuleButton] { [action, closeControl] }
   private var currentScreen: NSScreen? { screen ?? NSScreen.main }
 
   init(sink: @escaping (String) -> Void) {
@@ -225,26 +228,23 @@ private final class PanelSurface: NSView {
     contentView = surface
     surface.owner = self
     surface.wantsLayer = true
-    for element in [bubble, secondary, orb, closeControl] as [NSView] {
+    for element in [bubble, orb, closeControl] as [NSView] {
       surface.addSubview(element)
     }
-    for element in [label, mic, stop] as [NSView] { bubble.content.addSubview(element) }
-    secondary.content.addSubview(detail)
-    for field in [label, detail] {
-      field.alignment = .center
-      field.textColor = .labelColor
-      field.maximumNumberOfLines = 1
-      field.lineBreakMode = .byTruncatingTail
-      field.isSelectable = false
-      field.isEditable = false
-      field.wantsLayer = true
-    }
+    bubble.content.addSubview(label)
+    bubble.content.addSubview(action)
+    label.font = .systemFont(ofSize: 11.5, weight: .medium)
+    label.alignment = .center
+    label.textColor = .labelColor
+    label.maximumNumberOfLines = 1
+    label.isSelectable = false
+    label.isEditable = false
+    label.wantsLayer = true
     for button in allButtons {
       button.target = self
       button.action = #selector(pressed(_:))
       button.menu = nil
     }
-    stop.toolTip = "停止操作并暂停语音 · Esc"
     closeControl.toolTip = "收起到菜单栏，不结束会话"
     surface.setAccessibilityHelp("拖动到屏幕上方两角或居中。右键打开控制菜单。")
     NotificationCenter.default.addObserver(
@@ -302,20 +302,16 @@ private final class PanelSurface: NSView {
     reply.dismiss()
     listening = false
     recording = false
-    expanded = false
     caption = ""
     statusText = ""
     phase = .ready
-    mic.locked = blocked
-    mic.alphaValue = blocked ? 0.68 : 1
-    bubble.alphaValue = blocked ? 0.8 : 1
+    bubble.alphaValue = blocked ? 0.86 : 1
     if blocked && item != nil { showPanel() }
     render(animate: false)
   }
 
   func update(_ state: [String: Any]) {
     guard !permissionBlocked else { return }
-    let wasLive = listening || recording
     listening = state["listening"] as? Bool == true
     recording = state["recording"] as? Bool == true
     turns = max(0, state["turns"] as? Int ?? turns)
@@ -323,99 +319,60 @@ private final class PanelSurface: NSView {
     caption = state["caption"] as? String ?? ""
     phase = (state["phase"] as? String).flatMap(PanelPhase.init(rawValue:)) ?? .notice
     if let info = state["notice"] as? String { notice = info }
-    if wasLive != (listening || recording) { expanded = false }
     if !listening || phase == .speaking || phase == .working || phase == .starting {
       reply.dismiss()
     }
     render(animate: isVisible)
   }
 
-  private func render(animate: Bool) {
-    let active = listening || recording
-    let small = compact
-    let speaking = phase == .speaking
-    let working = phase == .working
-    let showDetail = !small && (active || phase == .notice || phase == .paused)
-    let state: String
+  private var stateTitle: String {
+    if permissionBlocked { return "待授权" }
     switch phase {
-    case .boot: state = "正在准备…"
-    case .ready: state = "已就绪"
-    case .starting: state = "正在准备…"
-    case .saving: state = "正在保存…"
-    case .speaking: state = "正在聆听"
-    case .listening: state = "正在聆听"
-    case .working: state = "正在操作"
-    case .paused: state = "已暂停"
-    case .result: state = "正在聆听"
-    case .notice: state = statusText
+    case .boot, .ready: return "开始聆听"
+    case .starting: return "正在准备…"
+    case .saving: return "正在保存…"
+    case .speaking, .working:
+      if !caption.isEmpty { return caption }
+      return phase == .speaking ? "正在聆听" : "正在操作"
+    case .listening, .result: return "正在聆听"
+    case .paused: return "已暂停"
+    case .notice: return statusText
     }
-    let placeholder = !small && (!active || caption.isEmpty)
-    let primary: String
-    if small {
-      primary = (speaking || working) && !caption.isEmpty ? caption : state
-    } else if active && !caption.isEmpty {
-      primary = caption
-    } else {
-      primary = permissionBlocked ? "Terra  ·  待授权" : "Terra"
-    }
-    label.stringValue = primary
-    label.font = .systemFont(ofSize: small ? 11.5 : 14, weight: placeholder ? .semibold : .medium)
-    label.alignment = small ? .center : .left
-    label.lineBreakMode = speaking ? .byTruncatingHead : .byTruncatingTail
-    label.alphaValue = permissionBlocked ? 0.68 : placeholder ? 0.8 : 1
-    detail.stringValue =
-      recording && listening && phase != .notice && phase != .result
-      ? state + " · 录音录屏中" : state
-    detail.font = .systemFont(ofSize: 12, weight: .medium)
-    let h: CGFloat = small ? 28 : 36
-    let w: CGFloat = small ? min(336, max(88, ceil(label.intrinsicContentSize.width) + 38)) : 244
+  }
+
+  private func render(animate: Bool) {
+    label.stringValue = stateTitle
+    label.lineBreakMode = phase == .speaking ? .byTruncatingHead : .byTruncatingTail
+    let w = min(336, max(88, ceil(label.intrinsicContentSize.width) + 38))
     let cx = centerX(w)
-    let pad: CGFloat = small ? 8 : 12
-    let secondaryWidth = min(336, max(58, ceil(detail.intrinsicContentSize.width) + 24))
-    let dst = NSRect(x: cx - w / 2, y: small ? 53 : 12, width: w, height: h)
-    let scx = centerX(secondaryWidth)
-    let sub = NSRect(x: scx - secondaryWidth / 2, y: 54, width: secondaryWidth, height: 28)
+    let dst = NSRect(x: cx - w / 2, y: 53, width: w, height: 28)
     primaryFrame = dst
-    let oldSmall = !orb.isHidden
-    let switching = animate && oldSmall != small
-    if switching { hover(nil) }
-    let speed: Double = !animate || reduced ? 0 : switching ? 0.27 : 0.15
     let info =
       permissionBlocked
       ? ["点击打开权限设置"]
       : [
-        phase == .result ? state : statusText, "已记住 \(turns) 轮 · " + captureStatus,
+        phase == .result ? stateTitle : statusText, "已记住 \(turns) 轮 · " + captureStatus,
         phase == .boot || phase == .ready ? "" : notice,
       ]
       .filter { !$0.isEmpty }
     surface.toolTip = info.joined(separator: "\n")
-    label.setAccessibilityLabel(primary)
+    label.setAccessibilityLabel(stateTitle)
     label.setAccessibilityHelp(info.joined(separator: "。"))
-    orb.isHidden = !small || !isVisible
-    orb.setState(
-      listening: small && isVisible && listening, speaking: speaking, working: working, hovered: hot
-    )
-    secondary.isHidden = !showDetail
-    detail.isHidden = !showDetail
-    mic.isHidden = small
-    mic.active = listening
-    mic.isEnabled = phase != .saving
-    stop.isHidden = !active
-    stop.large = !small
-    stop.isEnabled = listening
-    let toggleTitle = permissionBlocked ? "打开权限设置" : listening ? "暂停语音" : historyTitle
-    mic.setAccessibilityLabel(toggleTitle)
-    mic.toolTip = permissionBlocked ? toggleTitle : toggleTitle + " · ⌃⌥空格\n" + notice
+    orb.isHidden = !isVisible
+    updateOrb()
+    action.symbol = permissionBlocked ? .lock : listening ? .stop : .play
+    action.isHidden = phase == .saving
+    action.isEnabled = !action.isHidden
+    let title = permissionBlocked ? "打开权限设置" : listening ? "停止 Esc" : historyTitle
+    action.setAccessibilityLabel(title)
+    action.toolTip = permissionBlocked ? title :
+      listening ? "停止操作并暂停语音 · Esc" : title + " · ⌃⌥空格\n" + notice
     closeControl.isHidden = permissionBlocked || !hot
-    bubble.focused(!small && hot)
-    let left = pad
-    let right = w - (small ? 23 : active ? 67 : 40)
+
     let lineHeight = ceil(label.intrinsicContentSize.height)
     let textFrame = NSRect(
-      x: left, y: h / 2 - lineHeight / 2, width: right - left, height: lineHeight)
-    let micFrame = NSRect(x: w - (active ? 62 : 32), y: h / 2 - 14, width: 28, height: 28)
-    let stopFrame = NSRect(x: w - (small ? 28 : 32), y: h / 2 - 14, width: 28, height: 28)
-    let closeFrame = NSRect(x: dst.minX - 14, y: dst.minY - 10, width: 22, height: 22)
+      x: 8, y: 14 - lineHeight / 2, width: w - (action.isHidden ? 16 : 31), height: lineHeight)
+    let speed: Double = !animate || reduced ? 0 : 0.15
     NSAnimationContext.runAnimationGroup { context in
       context.duration = speed
       context.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -430,25 +387,16 @@ private final class PanelSurface: NSView {
       set(bubble, dst)
       set(label, textFrame)
       set(orb, NSRect(x: cx - 29, y: 3, width: 58, height: 58))
-      set(mic, micFrame)
-      set(stop, stopFrame)
-      set(closeControl, closeFrame)
-      set(secondary, sub)
-      set(
-        detail,
-        NSRect(origin: .zero, size: sub.size).insetBy(
-          dx: 10, dy: (sub.height - ceil(detail.intrinsicContentSize.height)) / 2)
-      )
-    }
-    if switching && speed > 0 {
-      let appear = CABasicAnimation(keyPath: "transform.scale")
-      appear.fromValue = 0.6
-      appear.toValue = 1
-      appear.duration = speed
-      appear.timingFunction = CAMediaTimingFunction(name: .easeOut)
-      if small { orb.layer?.add(appear, forKey: "appear") }
+      set(action, NSRect(x: w - 28, y: 0, width: 28, height: 28))
+      set(closeControl, NSRect(x: dst.minX - 14, y: dst.minY - 10, width: 22, height: 22))
     }
     updateItem()
+  }
+
+  private func updateOrb() {
+    orb.setState(
+      listening: isVisible && listening, speaking: phase == .speaking, working: phase == .working,
+      hovered: hot, blocked: permissionBlocked)
   }
 
   fileprivate func target(_ p: NSPoint) -> NSView? {
@@ -462,7 +410,6 @@ private final class PanelSurface: NSView {
   private func inside(_ p: NSPoint) -> Bool {
     if primaryFrame.insetBy(dx: -3, dy: -3).contains(p) { return true }
     if !orb.isHidden && orb.frame.contains(p) { return true }
-    if !secondary.isHidden && secondary.frame.contains(p) { return true }
     return false
   }
   fileprivate func hover(_ p: NSPoint?) {
@@ -474,17 +421,14 @@ private final class PanelSurface: NSView {
     if on == hot { return }
     hot = on
     closeControl.isHidden = permissionBlocked || !hot
-    bubble.focused(hot && !compact)
-    orb.setState(
-      listening: compact && listening, speaking: phase == .speaking, working: phase == .working,
-      hovered: hot)
+    updateOrb()
   }
   fileprivate func beginDrag(with event: NSEvent) {
     if event.modifierFlags.contains(.control) {
       showOptions(at: event)
       return
     }
-    trackingStart = (NSEvent.mouseLocation, frame.origin)
+    trackingStart = (NSEvent.mouseLocation, frame.origin, action.isEnabled ? action.symbol : nil)
     moved = false
   }
   fileprivate func dragPanel() {
@@ -495,7 +439,7 @@ private final class PanelSurface: NSView {
     if moved { setFrameOrigin(NSPoint(x: start.origin.x + dx, y: start.origin.y + dy)) }
   }
   fileprivate func endDrag() {
-    guard trackingStart != nil else { return }
+    guard let start = trackingStart else { return }
     trackingStart = nil
     if moved {
       let p = NSEvent.mouseLocation
@@ -506,22 +450,15 @@ private final class PanelSurface: NSView {
       hover(nil)
       place(on: display, animated: true)
       render(animate: true)
-    } else if permissionBlocked {
-      sink("permissions")
-    } else if listening {
-      expanded.toggle()
-      render(animate: true)
-    } else {
-      showOptions(at: NSApp.currentEvent)
+    } else if start.intent == action.symbol {
+      pressed(action)
     }
   }
   @objc private func pressed(_ sender: NSButton) {
     if sender === closeControl {
       collapse()
-    } else if sender === stop {
-      sink("stop")
-    } else if sender === mic {
-      sink(permissionBlocked ? "permissions" : "toggle")
+    } else if sender === action && action.isEnabled {
+      sink(permissionBlocked ? "permissions" : listening ? "stop" : "toggle")
     }
   }
   private func collapse() {
@@ -571,18 +508,19 @@ private final class PanelSurface: NSView {
     }
     if permissionBlocked {
       add("打开权限设置", "permissions")
+    } else {
+      add("Terra · 已记住 \(turns) 轮")
+      add(captureStatus)
+      if !notice.isEmpty { add(notice) }
       menu.addItem(.separator())
-      add("退出 Terra", "quit")
-      return menu
+      add(listening ? "暂停语音" : historyTitle, "toggle", enabled: phase != .saving)
+      add("停止 Esc", "stop", enabled: listening)
+      add("清空记忆", "reset")
     }
-    add("Terra · 已记住 \(turns) 轮")
-    add(captureStatus)
-    if !notice.isEmpty { add(notice) }
     menu.addItem(.separator())
-    add(listening ? "暂停语音" : historyTitle, "toggle", enabled: phase != .saving)
-    add("停止 Esc", "stop", enabled: listening)
-    add("回放日志", "replay", enabled: !recording && !listening)
-    add("清空记忆", "reset")
+    add("模型设置…", "models")
+    add("打开日志文件夹", "logs")
+    if !permissionBlocked { add("回放日志", "replay", enabled: !recording && !listening) }
     menu.addItem(.separator())
     add("退出 Terra", "quit")
     return menu

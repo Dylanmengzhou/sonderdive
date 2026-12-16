@@ -3,7 +3,7 @@
 use crate::{
     Bridge,
     archive::Log,
-    planner::{MODEL, Planner},
+    planner::{Planner, Profile},
     vision::{Memory, Observation},
 };
 use serde_json::{Value, json};
@@ -240,6 +240,19 @@ impl Turn {
     }
 }
 
+// A text-only planner sees OCR from exactly the frame used by the action
+// validator. Keep the full local recording and visual comparison pipeline.
+async fn prepare_screen_text(bridge: &Bridge, args: &mut Value) -> anyhow::Result<()> {
+    let jpeg = args["image"].take();
+    args["initial"] = Value::Null;
+    let feedback = args["visual"]["feedback"].clone();
+    args["visual"] = json!({"feedback":feedback});
+    let mut result = bridge.ask("screenText", json!({"jpeg":jpeg})).await?;
+    anyhow::ensure!(result["items"].is_array(), "未收到本机屏幕文字");
+    args["screenText"] = result["items"].take();
+    Ok(())
+}
+
 pub struct Computer {
     pub dialog: Dialog,
     bridge: Bridge,
@@ -254,6 +267,18 @@ pub struct Computer {
     warming: [Option<JoinHandle<()>>; 2],
 }
 impl Computer {
+    pub(crate) fn idle(bridge: Bridge, log: Log) -> Self {
+        Self::new(
+            Dialog::default(),
+            bridge,
+            log,
+            std::array::from_fn(|_| Planner::new(String::new())),
+        )
+    }
+    pub(crate) fn configure(&mut self, profile: Profile) {
+        let profile = Arc::new(profile);
+        self.planners = std::array::from_fn(|_| Planner::configured(profile.clone()));
+    }
     pub fn new(dialog: Dialog, bridge: Bridge, log: Log, planners: [Planner; 2]) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         Self {
@@ -490,7 +515,11 @@ impl Computer {
     }
     fn plan(&self, t: &Turn, j: &mut Job, frame: Arc<Value>, visual: Value, shared: bool) {
         let tag = j.tag;
-        j.meta = json!({"turn":tag.1,"app":frame["app"],"seq":frame["seq"],"width":frame["width"],"height":frame["height"],"model":MODEL,"partial":j.partial,"overlap":shared});
+        let planner = self.planners[j.lane].clone();
+        j.meta = merge(
+            planner.profile.public(),
+            json!({"turn":tag.1,"app":frame["app"],"seq":frame["seq"],"width":frame["width"],"height":frame["height"],"partial":j.partial,"overlap":shared}),
+        );
         t.log(merge(j.meta.clone(),json!({"event":if j.partial{"live_plan"}else{"model_input"},"image":frame["jpeg"],"text":j.goal,"localHint":t.hint})));
         let superseded: Vec<_> = t
             .acted_on
@@ -515,14 +544,20 @@ impl Computer {
             args["supersededSpeech"] = json!(superseded);
         }
         j.frame = Some(frame);
-        let (planner, tx) = (self.planners[j.lane].clone(), self.tx.clone());
+        let (bridge, tx) = (self.bridge.clone(), self.tx.clone());
         j.task = Some(tokio::spawn(async move {
             let stream = tx.clone();
-            let done = planner
-                .plan(args, move |piece| {
-                    let _ = stream.send(Signal::Piece(tag, piece));
-                })
-                .await;
+            let done = async {
+                if planner.profile.text_only() {
+                    prepare_screen_text(&bridge, &mut args).await?;
+                }
+                planner
+                    .plan(args, move |piece| {
+                        let _ = stream.send(Signal::Piece(tag, piece));
+                    })
+                    .await
+            }
+            .await;
             let _ = tx.send(Signal::End(tag, done.map_err(|e| e.to_string())));
         }));
     }
@@ -833,9 +868,17 @@ impl Computer {
             .map(|j| (j.tag.1, j.last_focus.unwrap_or(t.start)))
             .min_by_key(|p| p.1)
     }
+    fn progress_budget(&self) -> Duration {
+        // Let an explicitly deeper planning request finish within its own timeout.
+        Duration::from_secs(if self.planners[0].profile.deep_reasoning() {
+            125
+        } else {
+            35
+        })
+    }
     fn deadline(&self) -> Option<Instant> {
         let t = self.current.as_ref()?;
-        let stall = t.is_final.then(|| t.progress + Duration::from_secs(35));
+        let stall = t.is_final.then(|| t.progress + self.progress_budget());
         if self.posting.is_some() {
             return stall;
         }
@@ -845,7 +888,7 @@ impl Computer {
             .min()
     }
     fn drive(&mut self, t: &mut Turn) -> Option<ComputerReply> {
-        if t.is_final && t.progress.elapsed() >= Duration::from_secs(35) {
+        if t.is_final && t.progress.elapsed() >= self.progress_budget() {
             return Some(ComputerReply::failed("持续没有观察到进展，请检查当前画面"));
         }
         if self.posting.is_none() {

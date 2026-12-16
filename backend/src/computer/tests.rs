@@ -130,7 +130,7 @@ impl Rig {
         self.c.tx.send(s).unwrap();
     }
     fn close_stream(&self, tag: Tag) {
-        self.emit(Signal::End(tag, Ok(json!({"model":MODEL}))));
+        self.emit(Signal::End(tag, Ok(json!({"model":crate::planner::MODEL}))));
     }
     async fn finish(&mut self) -> String {
         self.response().await.text
@@ -626,4 +626,19 @@ async fn reply_references_only_the_final_observation_and_degrades_to_text() {
         );
         assert!(r.actions().is_empty());
     }
+}
+
+#[tokio::test]
+async fn text_only_profile_sends_exact_screen_text_without_any_screen_pixels() {
+    let bridge = Bridge::mock(|req| {
+        assert_eq!(req["op"], "screenText");
+        assert_eq!(req["jpeg"], "current-jpeg");
+        json!({"items":[{"text":"Now","rect":[1,8,20,9]}]})
+    });
+    let mut args = json!({"image":"current-jpeg","initial":"initial-jpeg",
+        "visual":{"reference":{"jpeg":"old-jpeg"},"detail":{"jpeg":"detail-jpeg"},"feedback":{"changed":true}}});
+    prepare_screen_text(&bridge, &mut args).await.unwrap();
+    assert_eq!(args["screenText"][0]["rect"], json!([1, 8, 20, 9]));
+    assert_eq!(args["visual"]["feedback"]["changed"], true);
+    assert!(!args.to_string().contains("jpeg"));
 }

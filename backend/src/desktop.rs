@@ -6,7 +6,7 @@ use crate::{
     av::Av,
     bridge::Native,
     computer::{Computer, Dialog},
-    planner::{MODEL, Planner},
+    planner::Profile,
     speech::{self, Speech},
 };
 use anyhow::Result;
@@ -29,6 +29,7 @@ enum Phase {
 enum Update {
     Warm(bool),
     Permissions(Value),
+    Configured(Result<Profile>),
     Recording(Value),
     Ready(Value, tokio::sync::oneshot::Receiver<bool>),
     Listening(Value, bool),
@@ -49,7 +50,6 @@ fn permissions_ready(state: &Value) -> bool {
 }
 
 struct Desktop {
-    key: String,
     volc: Option<String>,
     log: Log,
     bridge: Bridge,
@@ -61,6 +61,7 @@ struct Desktop {
     speech: Option<Speech>,
     tx: Sender,
     ignored: bool,
+    models_pending: bool,
     release: Option<Instant>,
 }
 impl Desktop {
@@ -118,7 +119,7 @@ impl Desktop {
         }
     }
     fn start(&mut self) {
-        if self.phase != Phase::Idle {
+        if self.phase != Phase::Idle || self.models_pending {
             return;
         }
         self.generation += 1;
@@ -130,7 +131,7 @@ impl Desktop {
         let permissions = self.permissions("start");
         self.post(async move { Ok(Update::Permissions(permissions.await?)) });
     }
-    fn start_recording(&mut self, p: Value) -> Result<()> {
+    fn prepare_model(&mut self, p: Value) -> Result<()> {
         if p["enforceAll"] == true && !permissions_ready(&p) {
             // Nothing has started yet. Leave the panel idle and invalidate
             // this attempt without sending any audio or recording commands.
@@ -152,13 +153,21 @@ impl Desktop {
             self.bridge.send(json!({"op":"request"}));
             return Ok(());
         }
+        let choice = self.bridge.request("modelProfile", json!({}));
+        self.post(async move { Ok(Update::Configured(choice.await.and_then(Profile::parse))) });
+        Ok(())
+    }
+    fn start_recording(&mut self, profile: Profile) -> Result<()> {
+        self.log.protect(&profile.key)?;
+        let selection = profile.public();
         self.phase = Phase::Starting;
+        self.computer.configure(profile);
         self.computer.warm();
         self.warm();
         let dir = self.log.start()?;
         self.archive = Some(dir.clone());
         self.log.event(
-            json!({"event":"starting","mode":"computer","contextTurns":self.computer.dialog.turns}),
+            json!({"event":"starting","mode":"computer","planner":selection,"contextTurns":self.computer.dialog.turns}),
         );
         self.show("starting", "正在启动屏幕视频流和语音…", "");
         let started = self.bridge.request("recordStart", json!({"directory":dir}));
@@ -216,12 +225,7 @@ impl Desktop {
         self.release = None;
         self.speech = None;
         self.av.close();
-        let idle = Computer::new(
-            Dialog::default(),
-            self.bridge.clone(),
-            self.log.clone(),
-            planners(&self.key),
-        );
+        let idle = Computer::idle(self.bridge.clone(), self.log.clone());
         let previous = std::mem::replace(&mut self.computer, idle);
         self.computer.dialog = previous.close();
         self.show("saving", "正在保存本机回放…", "");
@@ -326,7 +330,7 @@ impl Desktop {
                 if self.phase == Phase::Idle {
                     if ready {
                         self.log.event(json!({"event":"av_warm"}));
-                        self.show("ready", "已就绪 · Sol 6.2", "");
+                        self.show("ready", "已就绪", "");
                     } else {
                         self.show("notice", "本机摘要未就绪", "");
                     }
@@ -336,7 +340,14 @@ impl Desktop {
                         .event(json!({"event":"av_deferred","reason":"warm_failed"}));
                 }
             }
-            Update::Permissions(p) => self.start_recording(p)?,
+            Update::Permissions(p) => self.prepare_model(p)?,
+            Update::Configured(Ok(profile)) => self.start_recording(profile)?,
+            Update::Configured(Err(error)) => {
+                self.phase = Phase::Idle;
+                self.show("notice", "请检查模型设置", "");
+                self.bridge
+                    .send(json!({"op":"openModels","message":error.to_string()}));
+            }
             Update::Recording(stats) => self.start_speech(stats),
             Update::Ready(e, video) => {
                 let listen = self.bridge.request("listen", json!({}));
@@ -352,7 +363,7 @@ impl Desktop {
                 self.log.event(e);
                 if !self.computer.active() {
                     if video {
-                        self.show("listening", "正在听 · Sol 6.2 直接操作 · Esc 暂停", "");
+                        self.show("listening", "正在听 · Esc 暂停", "");
                     } else {
                         self.show("notice", "正在听 · 等待屏幕画面，Esc 暂停", "");
                     }
@@ -369,6 +380,9 @@ impl Desktop {
             Update::Saved(message) => {
                 self.archive = None;
                 self.phase = Phase::Idle;
+                if std::mem::take(&mut self.models_pending) {
+                    self.bridge.send(json!({"op":"openModels"}));
+                }
                 if let Some(msg) = message {
                     self.show("notice", &msg, "");
                 } else {
@@ -389,6 +403,16 @@ impl Desktop {
                     // Retire pending permission/recorder/ASR replies before
                     // closing the archive. Restoring access never starts it.
                     self.pause(None);
+                }
+            }
+            "models" => {
+                if self.phase == Phase::Idle {
+                    self.bridge.send(json!({"op":"openModels"}));
+                } else {
+                    self.models_pending = true;
+                    if self.listening() {
+                        self.pause(None);
+                    }
                 }
             }
             "toggle" if !self.listening() => self.start(),
@@ -435,14 +459,10 @@ impl Desktop {
         }
     }
 }
-fn planners(key: &str) -> [Planner; 2] {
-    std::array::from_fn(|_| Planner::new(key.to_owned()))
-}
 
 pub async fn run(
     bridge: Bridge,
     mut native: mpsc::Receiver<Native>,
-    key: String,
     volc: Option<String>,
     root: PathBuf,
 ) -> Result<()> {
@@ -454,19 +474,13 @@ pub async fn run(
     );
     let (mut exiting, mut closed) = (false, false);
     let (errors, mut failures) = mpsc::unbounded_channel();
-    let secrets = std::iter::once(key.clone()).chain(volc.clone()).collect();
+    let secrets = volc.iter().cloned().collect();
     let log = Log::new(root, secrets, errors)?;
     let (tx, mut updates) = mpsc::unbounded_channel();
-    let computer = Computer::new(
-        Dialog::default(),
-        bridge.clone(),
-        log.clone(),
-        planners(&key),
-    );
+    let computer = Computer::idle(bridge.clone(), log.clone());
     let av = Av::new(bridge.clone(), log.trace());
     let mut app = Desktop {
         bridge,
-        key,
         volc,
         log,
         computer,
@@ -477,10 +491,11 @@ pub async fn run(
         speech: None,
         tx,
         ignored: false,
+        models_pending: false,
         release: None,
     };
     app.log
-        .event(json!({"event":"launch","mode":"computer","backend":"rust","model":MODEL}));
+        .event(json!({"event":"launch","mode":"computer","backend":"rust"}));
     app.show("boot", "Terra", "");
     if crate::bundle_contents().is_some() {
         let preflight = app.permissions("launch");
@@ -546,6 +561,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::planner::Planner;
     use std::sync::{Arc, Mutex};
     type Calls = Arc<Mutex<Vec<Value>>>;
     fn setup(
@@ -574,7 +590,6 @@ mod tests {
         );
         let app = Desktop {
             bridge,
-            key: String::new(),
             volc: None,
             log,
             computer,
@@ -585,9 +600,66 @@ mod tests {
             speech: None,
             tx,
             ignored: false,
+            models_pending: false,
             release: None,
         };
         (app, rx, ops)
+    }
+
+    #[tokio::test]
+    async fn model_settings_wait_for_capture_shutdown_and_retire_inflight_profiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, mut rx, ops) = setup(&tmp, json!({"ax":true,"screen":true}));
+        app.phase = Phase::Listening;
+        app.computer.dialog.turns = 3;
+        app.archive = Some(app.log.start().unwrap());
+        let old = app.generation;
+        app.control(json!({"event":"models"}));
+        assert_eq!(app.phase, Phase::Saving);
+        app.bridge.ask("barrier", json!({})).await.unwrap();
+        assert!(!ops.lock().unwrap().iter().any(|r| r["op"] == "openModels"));
+        app.update(old, Update::Configured(Err(anyhow::anyhow!("late reply"))))
+            .unwrap();
+        let (id, saved) = timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        app.update(id, saved).unwrap();
+        assert_eq!(app.phase, Phase::Idle);
+        assert_eq!(app.computer.dialog.turns, 3);
+        app.bridge.ask("barrier", json!({})).await.unwrap();
+        let ops = ops.lock().unwrap();
+        let order: Vec<_> = ops
+            .iter()
+            .map(|v| v["op"].as_str().unwrap())
+            .filter(|op| ["mute", "recordStop", "openModels"].contains(op))
+            .collect();
+        assert_eq!(order, ["mute", "recordStop", "openModels"]);
+    }
+
+    #[tokio::test]
+    async fn unavailable_model_profile_keeps_voice_idle_without_starting_default_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, mut rx, ops) = setup(
+            &tmp,
+            json!({"ax":true,"screen":true,"mic":3,"enforceAll":true}),
+        );
+        app.control(json!({"event":"toggle"}));
+        for _ in 0..2 {
+            let (id, e) = timeout(Duration::from_secs(1), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            app.update(id, e).unwrap();
+        }
+        app.bridge.ask("barrier", json!({})).await.unwrap();
+        let ops = ops.lock().unwrap();
+        assert!(ops.iter().any(|r| r["op"] == "openModels"));
+        assert!(
+            !ops.iter()
+                .any(|r| r["op"] == "recordStart" || r["op"] == "listen")
+        );
+        assert_eq!(app.phase, Phase::Idle);
     }
 
     #[test]
