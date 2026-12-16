@@ -202,14 +202,7 @@ DispatchQueue.global(qos: .userInitiated).async {
     }
   }
   #if TERRA_APP
-    var pending = Data()
-    while let bytes = try? link.control.read(upToCount: 65536), !bytes.isEmpty {
-      pending.append(bytes)
-      while let newline = pending.firstIndex(of: 10) {
-        receive(pending.prefix(upTo: newline))
-        pending.removeSubrange(...newline)
-      }
-    }
+    receiveControlMessages(from: link.control, onMessage: receive)
   #else
     while let line = readLine() { receive(Data(line.utf8)) }
   #endif

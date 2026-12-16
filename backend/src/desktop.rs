@@ -80,6 +80,31 @@ impl Desktop {
         let av = self.av.clone();
         self.post(async move { Ok(Update::Warm(av.warm().await.is_ok())) });
     }
+    // Use the same round trip at launch and on every start. Preflight does
+    // not open the microphone, record the screen, or ask for permissions.
+    fn permissions(
+        &self,
+        stage: &'static str,
+    ) -> impl Future<Output = Result<Value>> + Send + 'static {
+        let start = Instant::now();
+        let log = self.log.clone();
+        let reply = self.bridge.request("permissions", json!({}));
+        async move {
+            let result = reply.await;
+            let mut event =
+                json!({"event":"native_check","stage":stage,"ms":start.elapsed().as_millis()});
+            match &result {
+                Ok(state) => {
+                    for field in ["ax", "screen", "mic"] {
+                        event[field] = state[field].clone();
+                    }
+                }
+                Err(err) => event["error"] = json!(err.to_string()),
+            }
+            log.event(event);
+            result
+        }
+    }
     fn start(&mut self) {
         if self.phase != Phase::Idle {
             return;
@@ -89,12 +114,19 @@ impl Desktop {
         self.release = None;
         self.ignored = false;
         self.show("starting", "正在检查麦克风、录屏和辅助功能…", "");
-        let permissions = self.bridge.request("permissions", json!({}));
+        self.log.event(json!({"event":"start_requested"}));
+        let permissions = self.permissions("start");
         self.post(async move { Ok(Update::Permissions(permissions.await?)) });
     }
     fn start_recording(&mut self, p: Value) -> Result<()> {
-        if p["ax"] != true || p["screen"] != true {
-            self.pause(Some("请在系统设置授权辅助功能和屏幕录制后重启".into()));
+        let missing = match (p["ax"] == true, p["screen"] == true) {
+            (false, false) => Some("辅助功能和屏幕录制"),
+            (false, true) => Some("辅助功能"),
+            (true, false) => Some("屏幕录制"),
+            (true, true) => None,
+        };
+        if let Some(permission) = missing {
+            self.pause(Some(format!("请在系统设置允许{permission}，再重启 Terra")));
             self.bridge.send(json!({"op":"request"}));
             return Ok(());
         }
@@ -418,6 +450,12 @@ pub async fn run(
     app.log
         .event(json!({"event":"launch","mode":"computer","backend":"rust","model":MODEL}));
     app.show("boot", "Terra", "");
+    if crate::bundle_contents().is_some() {
+        let preflight = app.permissions("launch");
+        tokio::spawn(async move {
+            let _ = preflight.await;
+        });
+    }
     app.warm();
     let mut check = tokio::time::interval(Duration::from_secs(5));
     println!("Terra Voice ready · Rust · ⌃⌥Space / Esc");
