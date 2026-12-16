@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 app=backend/target/release/terra-backend
-for input in mac/{Desktop,Computer,Mic,Recorder,ScreenFeed,Video,PanelOrb,Panel,main}.swift mac/{Info.plist,build.sh}; do
+for input in mac/{Desktop,Computer,Mic,Recorder,ScreenFeed,Video,PanelOrb,ReplyPlacement,ReplyCard,Panel,main}.swift mac/{Info.plist,build.sh}; do
   if [[ ! -x mac/bin/terra || "$input" -nt mac/bin/terra ]]; then
     bash mac/build.sh
     break

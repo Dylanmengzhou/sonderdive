@@ -54,6 +54,11 @@ final class Recorder {
     group.videoFrame(request, completion: completion)
   }
 
+  func replySnapshot() async -> ReplySnapshot? {
+    guard #available(macOS 15, *), let group = session as? CaptureGroup else { return nil }
+    return await group.replySnapshot()
+  }
+
   func computerFrame(_ request: Obj, completion: @escaping (Obj) -> Void) {
     guard #available(macOS 15, *), let group = session as? CaptureGroup else {
       completion(["error": "录屏未启动"])
@@ -147,6 +152,11 @@ private final class CaptureGroup: NSObject, RecordingSession, SCStreamDelegate,
   private var screen: ScreenFeed?
   private var videoStopped = false
   private var screenStopped = false
+
+  func replySnapshot() async -> ReplySnapshot? {
+    guard phase == .live else { return nil }
+    return await screen?.replySnapshot()
+  }
 
   // Only start the legacy isolated window stream when it actually has a reader.
   func videoFrame(_ request: Obj, completion: @escaping (Obj) -> Void) {

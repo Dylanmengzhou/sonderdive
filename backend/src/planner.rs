@@ -9,6 +9,7 @@ mod transport;
 
 use anyhow::{Context, Result, bail, ensure};
 use protocol::RequestShape;
+pub(crate) use protocol::reply_focus;
 use serde_json::{Value, json};
 use std::{collections::HashSet, fs, sync::Arc, time::Duration};
 use stream::Stream;

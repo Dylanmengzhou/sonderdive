@@ -9,7 +9,7 @@ import ScreenCaptureKit
 @MainActor
 final class ScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate {
   private let displays: [SCDisplay]
-  private let excluded: [SCWindow]
+  private let excluded: [SCRunningApplication]
   private let captures = DispatchGroup()
   private var stream: SCStream?
   private var running = false
@@ -20,7 +20,9 @@ final class ScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate {
 
   init(_ content: SCShareableContent) {
     displays = content.displays
-    excluded = content.windows.filter { $0.owningApplication?.processID == getpid() }
+    // A result card can appear after the stream starts. Exclude its owner,
+    // not just the windows present at session start.
+    excluded = content.applications.filter { $0.processID == getpid() }
   }
 
   private struct Target {
@@ -68,7 +70,8 @@ final class ScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate {
       return
     }
     retire()
-    let filter = SCContentFilter(display: target.display, excludingWindows: excluded)
+    let filter = SCContentFilter(
+      display: target.display, excludingApplications: excluded, exceptingWindows: [])
     filter.includeMenuBar = true
     let config = SCStreamConfiguration()
     let scale = min(1, 1440 / max(target.bounds.width, target.bounds.height))
@@ -152,6 +155,19 @@ final class ScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate {
     }
   }
 
+  // Reuse the latest video sample for placement without requesting another
+  // frame, reconfiguring capture or passing more pixels across the bridge.
+  func replySnapshot() async -> ReplySnapshot? {
+    guard let sample = source, let current = try? target(),
+      displayID == current.display.displayID, current.bounds == bounds,
+      sample.pid == current.app.processIdentifier,
+      let image = await sample.placementImage(),
+      source?.pid == sample.pid, displayID == current.display.displayID,
+      (try? target().token) == current.token
+    else { return nil }
+    return ReplySnapshot(displayID: current.display.displayID, token: current.token, image: image)
+  }
+
   func read(_ request: Obj, completion: @escaping (Obj) -> Void) {
     do {
       let active = try target()
@@ -214,6 +230,11 @@ private actor ScreenSample {
   init(_ pixels: CVPixelBuffer, _ pid: pid_t) {
     self.pixels = pixels
     self.pid = pid
+  }
+
+  func placementImage() -> CGImage? {
+    let image = CIImage(cvPixelBuffer: pixels)
+    return Self.context.createCGImage(image, from: image.extent)
   }
 
   func encoded(_ preview: Bool) throws -> Encoded {

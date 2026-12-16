@@ -20,6 +20,13 @@
 - 如果最终转写修正了已执行操作的前文，Sol 会在同一窗口对照本次指令开始时的画面和已发出的动作，优先修正误操作。可能有无法撤回的操作。
 - 规划可跨多批持续进行，没有固定笔数或总轮次上限。目标进程已变、数据无效或返回中断时会重新观察。连续报错最多重试两次，输入结果不明时停止重发。最终转写后持续约 35 秒未观察到进展会停下。系统受保护界面、网站验证、网络和模型本身都可能影响完成率。
 
+## 屏幕上的回复
+
+- 胶囊继续显示语音和操作状态。正式回答、追问、执行结果显示在独立浮卡里，长文可以滚动。左上角的 × 只关闭回复。下一次开口、开始执行、暂停或收起面板时，旧回复会让开。
+- 如果问题指向屏幕里的具体对象，Sol 可在同一次回答里附上当前画面的目标矩形 `focus`。本机优先在它旁边找空地。泛问、坐标越界或活动窗口已经改变时，忽略这个矩形。
+- 浮卡复用屏幕视频流里的最新画面，按局部对比度估算整张卡片覆盖的文字和图像密度，避让问题目标、控制面板和鼠标。画面过满时尽量减少覆盖。没有可用画面时按可见屏幕和已知障碍物选位。定位不会增加采集请求或云端调用。
+- `reply_placed` 记录显示器、卡片在 AppKit 全局坐标里的位置和大小，以及是否分析了画面、是否使用目标区域。回放仍保留用户实际看到的画面。送进模型的桌面视频流按进程排除 Terra 的窗口。
+
 ## 会话与数据
 
 本项目独立运行，只读本机 `~/.sonder/settings.json` 的官方 OpenAI 提供方配置和 `speech.apiKey`。云服务会消耗对应账号额度。
@@ -43,6 +50,8 @@
 
 安装应用前，准备好上面的语音和 MiniCPM 环境，退出 Terra，再运行 `bash mac/package-app.sh`。也可以指定已存在的父目录，例如 `bash mac/package-app.sh "$HOME/Applications"`。脚本会在目标磁盘构建、进行本机签名并验证，再整体替换旧版应用。当前内置的 Python 运行库要求 macOS 26.0 及以上。应用包含约 6.6 GiB 的运行文件和模型，不包含个人数据或密钥。此构建用于本机，未作 Developer ID 签名和公证。
 
+- 打包时自动检查长连接通信和浮卡位置。要在 Mac 上验证实际窗口的显示、滚动和关闭，在项目目录运行 `swiftc -swift-version 5 -parse-as-library mac/ReplyPlacement.swift mac/ReplyCard.swift mac/app/tests/ReplyCardTest.swift -o mac/bin/test-reply && mac/bin/test-reply`，需先用 `bash mac/build.sh` 创建目录。
+- `cargo test --locked --manifest-path backend/Cargo.toml --test reply -- --ignored --nocapture` 使用合成色块和文字问题验证 Sol 的目标定位，消耗云端额度。不会访问桌面或麦克风。
 - `cargo test --locked --manifest-path backend/Cargo.toml` 运行 Rust 离线测试和 Swift 无界面通信测试，需先构建原生程序。
 - `cargo test --locked --manifest-path backend/Cargo.toml --lib desktop::fixture::synthetic_session -- --ignored --nocapture` 使用系统合成中文和测试图片，调用真实火山识别、Sol 和本地 MiniCPM，消耗云端额度。测试进程只连接模拟桌面，不访问实际麦克风、屏幕和鼠标。
 - JavaScript 旧版对照测试、浏览器实验和日志命令仍可选用，需要 Node.js 22.16+ 和 `npm ci`。以下 npm 测试不覆盖 Rust 桌面主流程。

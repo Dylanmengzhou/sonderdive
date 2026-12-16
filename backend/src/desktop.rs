@@ -61,13 +61,16 @@ impl Desktop {
             Phase::Checking | Phase::Starting | Phase::Listening
         )
     }
-    fn show(&self, phase: &str, text: &str, caption: &str) {
+    fn status(&self, phase: &str, text: &str, caption: &str) -> Value {
         let notice = if self.volc.is_some() {
             "火山识别 · 语音、上下文和屏幕帧上云 · 本机录音录屏"
         } else {
             "本机识别 · 指令和屏幕帧上云 · 本机录音录屏"
         };
-        self.bridge.send(json!({"op":"status","text":text,"phase":phase,"caption":caption,"notice":notice,"turns":self.computer.dialog.turns,"listening":self.listening(),"recording":self.archive.is_some()}));
+        json!({"op":"status","text":text,"phase":phase,"caption":caption,"notice":notice,"turns":self.computer.dialog.turns,"listening":self.listening(),"recording":self.archive.is_some()})
+    }
+    fn show(&self, phase: &str, text: &str, caption: &str) {
+        self.bridge.send(self.status(phase, text, caption));
     }
     fn post(&self, task: impl Future<Output = Result<Update>> + Send + 'static) {
         let (tx, generation) = (self.tx.clone(), self.generation);
@@ -359,6 +362,7 @@ impl Desktop {
     }
     fn control(&mut self, event: Value) {
         match event["event"].as_str().unwrap_or_default() {
+            "reply_placed" => self.log.event(event),
             "toggle" if !self.listening() => self.start(),
             "stop" | "toggle" if self.listening() => self.pause(None),
             "micError" | "recordError" if self.listening() => {
@@ -479,7 +483,11 @@ pub async fn run(
             Some((generation,event))=updates.recv()=>{
                 if let Err(err)=app.update(generation,event){app.pause(Some(err.to_string()));}
             }
-            result=app.computer.step()=>if let Some(text)=result{app.show("result",&text,"");},
+            result=app.computer.step()=>if let Some(reply)=result{
+                let mut status=app.status("result",&reply.text,"");
+                status["layout"]=reply.layout;
+                app.bridge.send(status);
+            },
             Some(msg)=failures.recv()=>{
                 if app.listening(){app.pause(Some(msg));}else{eprintln!("{msg}");}
             },

@@ -187,8 +187,7 @@ private final class PanelSurface: NSView {
   private var listening = false, recording = false, expanded = false, hot = false
   private var turns = 0
   private var statusText = "正在准备…", caption = "", notice = ""
-  private var returnToIdle: DispatchWorkItem?
-  private var resultCollapsed = false
+  let reply = ReplyCard()
   private var item: NSStatusItem?
   private var trackingStart: (mouse: NSPoint, origin: NSPoint)?
   private var moved = false
@@ -254,7 +253,10 @@ private final class PanelSurface: NSView {
   }
   override var canBecomeKey: Bool { false }
   override var canBecomeMain: Bool { false }
-  @objc private func screensChanged() { place(on: currentScreen, animated: false) }
+  @objc private func screensChanged() {
+    reply.dismiss()
+    place(on: currentScreen, animated: false)
+  }
   private func place(on screen: NSScreen?, animated: Bool) {
     guard let screen else { return }
     let visible = screen.visibleFrame
@@ -302,16 +304,8 @@ private final class PanelSurface: NSView {
     phase = (state["phase"] as? String).flatMap(PanelPhase.init(rawValue:)) ?? .notice
     if let info = state["notice"] as? String { notice = info }
     if wasLive != (listening || recording) { expanded = false }
-    returnToIdle?.cancel()
-    resultCollapsed = false
-    if phase == .result {
-      let idle = DispatchWorkItem { [weak self] in
-        guard let self, self.listening, self.phase == .result else { return }
-        self.resultCollapsed = true
-        self.render(animate: true)
-      }
-      returnToIdle = idle
-      DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: idle)
+    if !listening || phase == .speaking || phase == .working || phase == .starting {
+      reply.dismiss()
     }
     render(animate: isVisible)
   }
@@ -332,7 +326,7 @@ private final class PanelSurface: NSView {
     case .listening: state = "正在聆听"
     case .working: state = "正在操作"
     case .paused: state = "已暂停"
-    case .result: state = small && resultCollapsed ? "正在聆听" : statusText
+    case .result: state = "正在聆听"
     case .notice: state = statusText
     }
     let placeholder = !small && (!active || caption.isEmpty)
@@ -367,7 +361,7 @@ private final class PanelSurface: NSView {
     if switching { hover(nil) }
     let speed: Double = !animate || reduced ? 0 : switching ? 0.27 : 0.15
     let info = [
-      statusText, "已记住 \(turns) 轮 · " + captureStatus,
+      phase == .result ? state : statusText, "已记住 \(turns) 轮 · " + captureStatus,
       phase == .boot || phase == .ready ? "" : notice,
     ]
     .filter { !$0.isEmpty }
@@ -507,6 +501,7 @@ private final class PanelSurface: NSView {
   }
   private func collapse() {
     guard item == nil else { return }
+    reply.dismiss()
     let tray = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     guard let b = tray.button else {
       NSStatusBar.system.removeStatusItem(tray)

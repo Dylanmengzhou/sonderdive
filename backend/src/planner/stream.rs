@@ -56,6 +56,7 @@ struct Decoder {
     size: usize,
     quoted: bool,
     escaped: bool,
+    nested_objects: usize,
     terminal: bool,
     actions: usize,
 }
@@ -69,6 +70,7 @@ impl Decoder {
             size: 0,
             quoted: false,
             escaped: false,
+            nested_objects: 0,
             terminal: false,
             actions: 0,
         }
@@ -125,10 +127,14 @@ impl Decoder {
                     self.token.push(c);
                     self.stage = Stage::Action;
                 }
+                // Frame the whole action before validating its fields. An
+                // ill-shaped focus object must not split or erase a reply.
+                Stage::Action if c == '{' => self.nested_objects += 1,
+                Stage::Action if c == '}' && self.nested_objects > 0 => self.nested_objects -= 1,
                 Stage::Action if c == '}' => {
-                    let action = Value::Object(fields(&self.token)?);
+                    let mut action = Value::Object(fields(&self.token)?);
                     self.token.clear();
-                    ensure!(self.shape.valid(&action), "动作参数无效");
+                    ensure!(self.shape.validate(&mut action), "动作参数无效");
                     let op = action["op"].as_str().unwrap_or_default();
                     let alone = matches!(op, "ask" | "blocked" | "done" | "recall");
                     ensure!(!alone || self.actions == 0, "对话状态必须单独返回");
@@ -137,7 +143,7 @@ impl Decoder {
                     accept(action, self.terminal);
                     self.stage = Stage::Separator;
                 }
-                Stage::Action => ensure!(c != '{', "动作不可嵌套"),
+                Stage::Action => {}
                 Stage::Separator if c == ',' => self.stage = Stage::StartAction,
                 Stage::Separator if c == ']' => self.stage = Stage::End,
                 Stage::End if c == '}' => self.stage = Stage::Complete,

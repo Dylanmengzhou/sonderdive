@@ -133,6 +133,9 @@ impl Rig {
         self.emit(Signal::End(tag, Ok(json!({"model":MODEL}))));
     }
     async fn finish(&mut self) -> String {
+        self.response().await.text
+    }
+    async fn response(&mut self) -> ComputerReply {
         timeout(Duration::from_secs(7), async {
             loop {
                 if let Some(message) = self.c.step().await {
@@ -594,4 +597,33 @@ async fn follow_up_can_recall_context_without_feeding_protected_lines_back_to_as
     assert_eq!(r.c.dialog.turns, 2);
     assert_eq!(r.c.dialog.speech_lines().len(), 1);
     assert!(r.actions().is_empty());
+}
+
+#[tokio::test]
+async fn reply_references_only_the_final_observation_and_degrades_to_text() {
+    for (focus, valid) in [
+        (json!([8, 12, 56, 23]), true),
+        (json!([61, 12, 8, 2]), false),
+        (json!([8, 12, 0, 23]), false),
+        (json!([8, 12, 6, u64::MAX]), false),
+        (json!(null), false),
+    ] {
+        let proposed = focus.clone();
+        let mut r = rig(
+            move |_, _| vec![json!({"op":"done","text":"第一行\n第二行","focus":proposed})],
+            ack,
+        );
+        r.confirm("说明当前内容");
+        let reply = r.response().await;
+        assert_eq!(reply.text, "第一行\n第二行");
+        assert_eq!(reply.layout["displayID"], 1);
+        assert_eq!(reply.layout["width"], 64);
+        assert_eq!(reply.layout["token"], "desktop");
+        assert!(reply.layout.get("jpeg").is_none());
+        assert_eq!(
+            reply.layout["focus"],
+            if valid { focus } else { Value::Null }
+        );
+        assert!(r.actions().is_empty());
+    }
 }

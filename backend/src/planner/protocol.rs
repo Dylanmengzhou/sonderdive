@@ -3,6 +3,7 @@ use super::MODEL;
 use serde_json::{Map, Value, json};
 
 const XY: &[&str] = &["x", "y"];
+const REPLY: &[&str] = &["text", "focus"];
 const OPS: &[(&str, &[&str])] = &[
     ("click", XY),
     ("double", XY),
@@ -13,9 +14,9 @@ const OPS: &[(&str, &[&str])] = &[
     ("type", &["text"]),
     ("key", &["key"]),
     ("wait", &[]),
-    ("done", &["text"]),
-    ("ask", &["text"]),
-    ("blocked", &["text"]),
+    ("done", REPLY),
+    ("ask", REPLY),
+    ("blocked", REPLY),
     ("recall", &["index"]),
 ];
 const ASSESSMENT: &[(&str, &[&str])] = &[
@@ -39,6 +40,10 @@ fn schema(compare: bool) -> Value {
             for &key in *fields {
                 let spec = match key {
                     "key" | "text" => json!({"type":"string"}),
+                    "focus" => json!({"anyOf":[
+                        {"type":"array","minItems":4,"maxItems":4,"items":{"type":"integer"}},
+                        {"type":"null"}
+                    ]}),
                     "points" => json!({"type":"array","minItems":2,"items":{
                         "type":"array","minItems":2,"maxItems":2,"items":{"type":"integer"}
                     }}),
@@ -91,6 +96,14 @@ pub(super) struct RequestShape {
     pub compare: bool,
 }
 
+pub(crate) fn reply_focus(value: &Value, width: u64, height: u64) -> Option<[u64; 4]> {
+    let [x, y, w, h] = value.as_array()?.as_slice() else {
+        return None;
+    };
+    let rect @ [x, y, w, h] = [x.as_u64()?, y.as_u64()?, w.as_u64()?, h.as_u64()?];
+    (w > 0 && h > 0 && x < width && y < height && w <= width - x && h <= height - y).then_some(rect)
+}
+
 impl RequestShape {
     pub fn from_args(a: &Value) -> Self {
         Self {
@@ -99,16 +112,11 @@ impl RequestShape {
             compare: !a["visual"]["reference"].is_null() && a["partial"] != true,
         }
     }
-    pub fn valid(&self, action: &Value) -> bool {
+    pub fn validate(&self, action: &mut Value) -> bool {
         let Some((op, fields)) = OPS.iter().find(|(name, _)| action["op"] == *name) else {
             return false;
         };
-        if !action
-            .as_object()
-            .is_some_and(|obj| obj.len() == fields.len() + 1)
-        {
-            return false;
-        }
+        let mut expected = fields.len() + 1;
         let inside = |x: &Value, y: &Value| {
             x.as_u64().is_some_and(|x| x < self.width)
                 && y.as_u64().is_some_and(|y| y < self.height)
@@ -120,6 +128,16 @@ impl RequestShape {
             let ok = match field {
                 "key" => x.as_str().is_some_and(|s| !s.trim().is_empty()),
                 "text" => x.as_str().is_some_and(|s| !s.is_empty()),
+                // Focus is a presentation hint. Preserve legacy replies and
+                // discard ungrounded rectangles without losing the answer.
+                "focus" => {
+                    if action.get(field).is_none() {
+                        expected -= 1;
+                    } else if !x.is_null() && reply_focus(x, self.width, self.height).is_none() {
+                        action[field] = Value::Null;
+                    }
+                    true
+                }
                 "points" => x.as_array().is_some_and(|path| {
                     path.len() >= 2
                         && path.iter().all(|p| {
@@ -133,6 +151,9 @@ impl RequestShape {
             if !ok {
                 return false;
             }
+        }
+        if !action.as_object().is_some_and(|obj| obj.len() == expected) {
+            return false;
         }
         if fields.contains(&"x") && !inside(&action["x"], &action["y"]) {
             return false;
@@ -251,6 +272,13 @@ pub(super) fn request(args: &Value, shape: RequestShape) -> Value {
             guide.push(' ');
             guide.push_str(include_str!("comparison.txt").trim_end());
         }
+        guide.push_str(
+            "\nFor questions, put the actual answer in done.text. Write replies in plain text. \
+             Separate longer answers into short paragraphs with line breaks. Keep action receipts brief. \
+             For done, ask and blocked, set focus to the tight bounds of the specific visible subject \
+             of your reply, [x, y, width, height] in current full-screen pixels from the top left. \
+             Use null for general replies or when no single visible subject can be located confidently.",
+        );
         guide
     };
     let mut body = json!({

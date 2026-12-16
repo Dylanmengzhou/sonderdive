@@ -72,6 +72,39 @@ impl Dialog {
         changed
     }
 }
+/// A reply travels with the exact observation the planner was looking at.
+/// Never send the archived JPEG back to the UI or reuse a speculative anchor.
+#[derive(Debug, PartialEq)]
+pub struct ComputerReply {
+    kind: String,
+    pub text: String,
+    pub layout: Value,
+}
+impl ComputerReply {
+    fn failed(text: impl Into<String>) -> Self {
+        Self {
+            kind: "failed".into(),
+            text: text.into(),
+            layout: Value::Null,
+        }
+    }
+    fn from_job(kind: &str, job: &Job) -> Self {
+        let mut reply = Self {
+            kind: kind.into(),
+            text: job.status["text"].as_str().unwrap_or_default().to_owned(),
+            layout: Value::Null,
+        };
+        if let Some(frame) = job.frame.as_deref() {
+            let width = frame["width"].as_u64().unwrap_or_default();
+            let height = frame["height"].as_u64().unwrap_or_default();
+            let focus = crate::planner::reply_focus(&job.status["focus"], width, height);
+            reply.layout = json!({"token":frame["token"], "displayID":frame["displayID"],
+                "width":width,"height":height,"focus":focus});
+        }
+        reply
+    }
+}
+
 struct Prepared {
     frame: Arc<Value>,
     memory: Memory,
@@ -724,7 +757,7 @@ impl Computer {
             ));
         });
     }
-    fn complete(&self, t: &mut Turn, mut j: Job) -> Option<(String, String)> {
+    fn complete(&self, t: &mut Turn, mut j: Job) -> Option<ComputerReply> {
         let turn = j.tag.1;
         let mut error = j.error.take();
         match j.ended.take().unwrap() {
@@ -753,9 +786,8 @@ impl Computer {
                 json!({"event":"retry_decision","turn":turn,"error":reason,"dispatched":j.posted}),
             );
             if j.unknown {
-                return Some((
-                    "failed".into(),
-                    "电脑输入超时，未能核实这一步，已停止重发".into(),
+                return Some(ComputerReply::failed(
+                    "电脑输入超时，未能核实这一步，已停止重发",
                 ));
             }
             if j.partial {
@@ -765,7 +797,7 @@ impl Computer {
             } else {
                 t.failures += 1;
                 if t.failures > 2 {
-                    return Some(("failed".into(), reason));
+                    return Some(ComputerReply::failed(reason));
                 }
                 t.schedule(t.failures * RETRY);
             }
@@ -788,7 +820,7 @@ impl Computer {
                 if op == "wait" {
                     t.schedule(RETRY)
                 } else {
-                    return Some((op.into(), j.status["text"].as_str().unwrap_or("").into()));
+                    return Some(ComputerReply::from_job(op, &j));
                 }
             }
         }
@@ -812,9 +844,9 @@ impl Computer {
             .flatten()
             .min()
     }
-    fn drive(&mut self, t: &mut Turn) -> Option<(String, String)> {
+    fn drive(&mut self, t: &mut Turn) -> Option<ComputerReply> {
         if t.is_final && t.progress.elapsed() >= Duration::from_secs(35) {
-            return Some(("failed".into(), "持续没有观察到进展，请检查当前画面".into()));
+            return Some(ComputerReply::failed("持续没有观察到进展，请检查当前画面"));
         }
         if self.posting.is_none() {
             if let Some((i, due)) = Self::next_input(t)
@@ -843,7 +875,7 @@ impl Computer {
     }
     /// Cancellation safe: there are no awaits between receiving and processing
     /// a signal, even when speech and the model finish in the same tick.
-    pub async fn step(&mut self) -> Option<String> {
+    pub async fn step(&mut self) -> Option<ComputerReply> {
         let due = self.deadline();
         let signal = tokio::select! {
             s=self.rx.recv()=>s,
@@ -858,23 +890,25 @@ impl Computer {
         if let Some(s) = signal {
             self.signal(&mut t, s);
         }
-        if let Some((kind, text)) = self.drive(&mut t) {
+        if let Some(mut reply) = self.drive(&mut t) {
+            let (kind, text) = (&reply.kind, &reply.text);
             self.revoke(&mut t, "finished");
             if !t.is_final {
                 self.abandon(t, "unknown_result");
-                return Some(format!("已停下 · {text}"));
+                return Some(ComputerReply::failed(format!("已停下 · {text}")));
             }
-            self.dialog.finish(&kind, &text);
+            self.dialog.finish(kind, text);
             if kind == "failed" {
                 t.log(json!({"event":"command_failed","reason":text}));
             } else {
-                t.log(json!({"event":"end","state":kind,"result":text}));
+                t.log(json!({"event":"end","state":kind,"result":text,"layout":reply.layout}));
             }
-            return Some(match kind.as_str() {
-                "ask" => format!("请补充 · {text}"),
-                "failed" => format!("已停下 · {text}"),
-                _ => text,
-            });
+            match kind.as_str() {
+                "ask" => reply.text.insert_str(0, "请补充 · "),
+                "failed" => reply.text.insert_str(0, "已停下 · "),
+                _ => {}
+            }
+            return Some(reply);
         }
         self.current = Some(t);
         None

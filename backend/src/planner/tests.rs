@@ -92,6 +92,72 @@ fn requests_keep_the_schema_and_filter_auxiliary_audio_metadata() {
 }
 
 #[test]
+fn only_reply_variants_request_a_nullable_focus_after_the_text() {
+    let body = protocol::request(&args(), shape());
+    let format = &body["text"]["format"];
+    assert_eq!(format["strict"], true);
+    let variants = &format["schema"]["properties"]["actions"]["items"]["anyOf"];
+    for variant in variants.as_array().unwrap() {
+        let fields = &variant["properties"];
+        match fields["op"]["enum"][0].as_str().unwrap() {
+            "done" | "ask" | "blocked" => {
+                assert_eq!(variant["required"], json!(["op", "text", "focus"]));
+                assert_eq!(
+                    fields["focus"]["anyOf"],
+                    json!([
+                        {"type":"array","minItems":4,"maxItems":4,"items":{"type":"integer"}},
+                        {"type":"null"}
+                    ])
+                );
+            }
+            _ => assert!(fields.get("focus").is_none()),
+        }
+    }
+}
+
+#[test]
+fn replies_wait_for_completion_and_survive_unusable_focus() {
+    let check = |action: Value, expected: &Value| {
+        let wire = json!({"actions":[action]}).to_string();
+        let seen = StdMutex::new(Vec::new());
+        let emit = |v| seen.lock().unwrap().push(v);
+        let mut stream = Stream::new(shape(), &emit);
+        for ch in wire.chars() {
+            stream.push(&ch.to_string(), None).unwrap();
+        }
+        assert!(seen.lock().unwrap().is_empty());
+        stream.finish(&wire).unwrap();
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            std::slice::from_ref(expected)
+        );
+    };
+    for op in ["done", "ask", "blocked"] {
+        let mut action = json!({"op":op,"text":"第二段\n\n包含 ] 和 } 的回复"});
+        check(action.clone(), &action);
+        action["focus"] = json!([1300, 780, 140, 120]);
+        check(action.clone(), &action);
+        action["focus"] = Value::Null;
+        check(action.clone(), &action);
+    }
+    let plain = json!({"op":"done","text":"内容完整","focus":null});
+    for focus in [
+        json!([-1, 0, 6, 7]),
+        json!([0, 1, 1, 0]),
+        json!([2, 2, u64::MAX, 6]),
+        json!([1340, 10, 101, 8]),
+        json!([40, 899, 1, 2]),
+        json!([4, 3.5, 10, 14]),
+        json!([2, 3]),
+        json!({"nested":click()}),
+    ] {
+        let mut action = plain.clone();
+        action["focus"] = focus;
+        check(action, &plain);
+    }
+}
+
+#[test]
 fn large_context_preserves_task_origin_and_indices() {
     let mut a = args();
     a["context"] = json!(
@@ -193,6 +259,9 @@ fn malformed_actions_and_invalid_order_cannot_commit() {
     ];
     for value in [
         json!({"op":"click","x":1440,"y":0}),
+        json!({"op":"click","x":3,"y":4,"focus":null}),
+        json!({"op":"done","text":"ok","unexpected":true}),
+        json!({"op":"ask","focus":[1,2,3,4]}),
         json!({"op":"drag","points":[[1,2]]}),
         json!({"op":"drag","points":[[1,2],[2,3,4]]}),
         json!({"op":"drag","points":[[1,2],[3,900]]}),

@@ -119,6 +119,19 @@ mic.onFailure = { message in emit(["event": "micError", "message": message]) }
     switch r["op"] as? String {
     case "status":
       panel.update(r)
+      if panel.isVisible, r["phase"] as? String == "result",
+        let text = r["text"] as? String
+      {
+        panel.reply.present(
+          text, layout: r["layout"] as? Obj, avoiding: panel.frame,
+          snapshot: { await recorder.replySnapshot() },
+          placed: { frame, display, anchored, analyzed in
+            emit([
+              "event": "reply_placed", "displayID": display, "anchored": anchored,
+              "analyzed": analyzed, "bounds": [frame.minX, frame.minY, frame.width, frame.height],
+            ])
+          })
+      }
       return
     case "permissions":
       reply([
@@ -143,6 +156,7 @@ mic.onFailure = { message in emit(["event": "micError", "message": message]) }
       cancelComputerInput()
       reply([:])
     case "computer":
+      panel.reply.dismiss()
       let epoch = computerInputEpoch
       Task { @MainActor in
         do { reply(try await computerInput(r, epoch: epoch)) } catch {
