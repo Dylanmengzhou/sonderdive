@@ -30,6 +30,28 @@ class SegmentTest(unittest.TestCase):
         self.assertLess(end['voiceEndSample'], end['endSample'])
         self.assertLess(abs(end['voiceEndSample'] - len(clip) // 2), RATE // 3)
 
+    def test_one_shot_mode_selection_keeps_pcm_clock_at_zero(self):
+        clip = synthesize('请把这个图标移到中间') + bytes(RATE * 2)
+        for mode, step in ((b'L', 4096), (b'C', 1024)):
+            source = io.BytesIO(mode + clip)
+            events = []
+
+            def collect(event, **data):
+                if event == 'warm':
+                    self.assertEqual(source.tell(), 0)
+                if event == 'ready':
+                    self.assertEqual(source.tell(), 1)
+                if 'endSample' in data:
+                    self.assertEqual(data['endSample'] * 2, source.tell() - 1)
+                events.append((event, data))
+
+            listen(source, collect, clock=True, defer_mode=True)
+            self.assertEqual([event for event, _ in events[:3]], ['warm', 'ready', 'onset'])
+            ticks = [data['endSample'] for event, data in events
+                     if event == 'position' and not data.get('flushing')]
+            self.assertEqual(ticks[1] - ticks[0], step)
+            self.assertEqual(events[-1][0], 'final')
+
     def test_continuous_audio(self):
         phrases = ['打开计算器', '确认执行']
         first, second = (synthesize(text) for text in phrases)

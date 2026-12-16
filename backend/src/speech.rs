@@ -30,7 +30,11 @@ pub struct Speech {
 
 impl Speech {
     pub fn audio(&self, pcm: &[u8]) {
-        if !pcm.is_empty() && self.audio.try_send((Instant::now(), pcm.to_vec())).is_err() {
+        self.audio_at(pcm, Instant::now());
+    }
+
+    pub fn audio_at(&self, pcm: &[u8], stamp: Instant) {
+        if !pcm.is_empty() && self.audio.try_send((stamp, pcm.to_vec())).is_err() {
             // Never drop an isolated block and silently corrupt the sample clock.
             self.overflow.notify_one();
         }
@@ -52,12 +56,21 @@ impl Drop for Speech {
 }
 
 pub fn start(key: Option<String>, events: Events, trace: Trace) -> Speech {
+    start_warm(key, events, trace, None)
+}
+
+pub fn start_warm(
+    key: Option<String>,
+    events: Events,
+    trace: Trace,
+    warm: Option<WarmDecoder>,
+) -> Speech {
     let (audio, input) = mpsc::channel(128);
     let (context, updates) = watch::channel(Arc::new((vec![], None)));
     let engine = Engine::new(key, events.clone(), trace, updates);
     let cancel = Arc::new(Notify::new());
     let overflow = Arc::new(Notify::new());
-    let runner = run(engine, input, cancel.clone(), overflow.clone());
+    let runner = run(engine, input, cancel.clone(), overflow.clone(), warm);
     let task = tokio::spawn(async move {
         if runner.await.is_err() {
             let _ = events.send(json!({"event":"error","message":"语音中断 · 点击开始语音重试"}));
@@ -72,12 +85,23 @@ pub fn start(key: Option<String>, events: Events, trace: Trace) -> Speech {
     }
 }
 
-async fn run(
-    mut engine: Engine,
-    mut input: mpsc::Receiver<(Instant, Vec<u8>)>,
-    cancel: Arc<Notify>,
-    overflow: Arc<Notify>,
-) -> anyhow::Result<()> {
+// One fresh local decoder per session. Prewarming loads only the weights
+// and VAD. No PCM, cloud socket, context or key reaches a dormant worker.
+pub struct WarmDecoder(JoinHandle<anyhow::Result<Decoder>>);
+
+impl Drop for WarmDecoder {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct Decoder {
+    _child: tokio::process::Child,
+    writer: tokio::process::ChildStdin,
+    lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+}
+
+fn launch(cloud: Option<bool>) -> anyhow::Result<Decoder> {
     let mut cmd = if let Some(bundle) = crate::bundle_contents() {
         Command::new(bundle.join("Helpers/terra-speech"))
     } else {
@@ -91,17 +115,83 @@ async fn run(
         cmd
     };
     cmd.arg("--clock");
-    if engine.key.is_some() {
-        cmd.args(["--fast-clock", "--no-preview"]);
+    match cloud {
+        None => {
+            cmd.arg("--defer-mode");
+        }
+        Some(true) => {
+            cmd.args(["--fast-clock", "--no-preview"]);
+        }
+        Some(false) => {}
     }
     let mut child = cmd
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LANG", "en_US.UTF-8")
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
-    let mut writer = child.stdin.take().unwrap();
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    Ok(Decoder {
+        writer: child.stdin.take().unwrap(),
+        lines: BufReader::new(child.stdout.take().unwrap()).lines(),
+        _child: child,
+    })
+}
+
+impl Decoder {
+    async fn expect(&mut self, expected: &str) -> anyhow::Result<()> {
+        let line = self
+            .lines
+            .next_line()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("local decoder closed"))?;
+        let value: Value = serde_json::from_str(&line)?;
+        anyhow::ensure!(value["event"] == expected, "local decoder not ready");
+        Ok(())
+    }
+}
+
+pub fn prewarm() -> WarmDecoder {
+    WarmDecoder(tokio::spawn(async {
+        let mut decoder = launch(None)?;
+        tokio::time::timeout(Duration::from_secs(30), decoder.expect("warm")).await??;
+        Ok(decoder)
+    }))
+}
+
+impl WarmDecoder {
+    async fn activate(mut self, cloud: bool) -> anyhow::Result<Decoder> {
+        let mut decoder = (&mut self.0).await??;
+        decoder
+            .writer
+            .write_all(if cloud { b"C" } else { b"L" })
+            .await?;
+        tokio::time::timeout(Duration::from_secs(2), decoder.expect("ready")).await??;
+        Ok(decoder)
+    }
+}
+
+async fn run(
+    mut engine: Engine,
+    mut input: mpsc::Receiver<(Instant, Vec<u8>)>,
+    cancel: Arc<Notify>,
+    overflow: Arc<Notify>,
+    warm: Option<WarmDecoder>,
+) -> anyhow::Result<()> {
+    let cloud = engine.key.is_some();
+    let mut decoder = if let Some(warm) = warm
+        && let Ok(decoder) = warm.activate(cloud).await
+    {
+        engine.local(json!({"event":"ready","prewarmed":true}));
+        decoder
+    } else {
+        // Never retry after any input has been accepted.
+        launch(Some(cloud))?
+    };
+    let writer = &mut decoder.writer;
+    let lines = &mut decoder.lines;
     let mut pending = vec![];
     let mut pos = 0;
     let mut eof = false;
@@ -431,12 +521,9 @@ impl Engine {
                 .map_err(|_| "handshake")
                 .and_then(|_| s.pump(&self.audio))
         } else {
-            let reason = if self.key.is_some() {
-                "cooldown"
-            } else {
-                "no_key"
-            };
-            s.report(&self.trace, "asr_fallback", json!({"reason":reason}));
+            if self.key.is_some() {
+                s.report(&self.trace, "asr_fallback", json!({"reason":"cooldown"}));
+            }
             Ok(())
         };
         self.turn = Some(s);

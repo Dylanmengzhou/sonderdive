@@ -31,8 +31,9 @@ enum Update {
     Permissions(Value),
     Configured(Result<Profile>),
     Recording(Value),
+    MicOpen,
     Ready(Value, tokio::sync::oneshot::Receiver<bool>),
-    Listening(Value, bool),
+    Video(bool),
     Context(u64, Option<String>),
     Speech(Value),
     Notice(String),
@@ -49,6 +50,39 @@ fn permissions_ready(state: &Value) -> bool {
         && (state["enforceAll"] != true || state["mic"] == 3)
 }
 
+// Microphone buffers may arrive before the local recognizer has loaded. Group
+// short tap buffers so even a slow cold launch fits in the speech queue. Keep
+// original arrival times for speech-end measurements and never truncate words.
+#[derive(Default)]
+struct StartupAudio(Vec<(Instant, Vec<u8>)>);
+
+impl StartupAudio {
+    fn push(&mut self, mut data: &[u8], stamp: Instant) -> bool {
+        const BLOCK: usize = 8192;
+        while !data.is_empty() {
+            if self.0.last().is_none_or(|(_, pcm)| pcm.len() == BLOCK) {
+                if self.0.len() >= 100 {
+                    return false;
+                }
+                self.0.push((stamp, Vec::with_capacity(BLOCK)));
+            }
+            let (time, pcm) = self.0.last_mut().unwrap();
+            let count = data.len().min(BLOCK - pcm.len());
+            *time = stamp;
+            pcm.extend_from_slice(&data[..count]);
+            data = &data[count..];
+        }
+        true
+    }
+    fn silence(&mut self) {
+        // Manual takeover before ASR is ready invalidates earlier instructions.
+        // Retain sample offsets so the screen, VAD, and recordings stay aligned.
+        for (_, pcm) in &mut self.0 {
+            pcm.fill(0);
+        }
+    }
+}
+
 struct Desktop {
     volc: Option<String>,
     log: Log,
@@ -59,6 +93,8 @@ struct Desktop {
     phase: Phase,
     archive: Option<PathBuf>,
     speech: Option<Speech>,
+    decoder: Option<speech::WarmDecoder>,
+    startup_audio: StartupAudio,
     tx: Sender,
     ignored: bool,
     models_pending: bool,
@@ -124,7 +160,6 @@ impl Desktop {
         }
         self.generation += 1;
         self.phase = Phase::Checking;
-        self.release = None;
         self.ignored = false;
         self.show("starting", "正在检查麦克风、录屏和辅助功能…", "");
         self.log.event(json!({"event":"start_requested"}));
@@ -167,6 +202,7 @@ impl Desktop {
         }
         let selection = profile.public();
         self.phase = Phase::Starting;
+        self.release = None;
         self.computer.configure(profile);
         self.computer.warm();
         self.warm();
@@ -195,15 +231,25 @@ impl Desktop {
         let screen = self
             .bridge
             .request("computerFrame", json!({"preview":true}));
-        let speech = speech::start(self.volc.clone(), events, trace);
-        self.speech = Some(speech);
-        // Only the main session owner can issue listen, so an old recognizer
-        // becoming ready after a pause cannot turn the microphone back on.
+        self.speech = Some(speech::start_warm(
+            self.volc.clone(),
+            events,
+            trace,
+            self.decoder.take(),
+        ));
+        // Queue listen synchronously after all checks and recordStart. A stop
+        // always queues mute after listen, even when the decoder is still cold.
+        let listen = self.bridge.request("listen", json!({}));
         tokio::spawn(async move {
             let (frame_tx, frame_rx) = tokio::sync::oneshot::channel();
             tokio::spawn(async move {
                 let _ = frame_tx.send(screen.await.is_ok_and(|f| f["jpeg"].is_string()));
             });
+            if let Err(error) = listen.await {
+                let _ = tx.send((generation, Update::Error(error.to_string())));
+                return;
+            }
+            let _ = tx.send((generation, Update::MicOpen));
             let mut first_frame = Some(frame_rx);
             while let Some(e) = rx.recv().await {
                 if e["event"] == "ready" {
@@ -222,6 +268,23 @@ impl Desktop {
             ));
         });
     }
+    fn audio(&mut self, data: Vec<u8>) {
+        let Some(speech) = &self.speech else { return };
+        let now = Instant::now();
+        self.av.audio(&data);
+        let queued = if self.phase == Phase::Starting {
+            self.startup_audio.push(&data, now)
+        } else {
+            speech.audio_at(&data, now);
+            true
+        };
+        if self.archive.is_some() {
+            self.log.audio(data);
+        }
+        if !queued {
+            self.pause(Some("语音识别启动超时 · 已暂停，请重试".into()));
+        }
+    }
     fn pause(&mut self, message: Option<String>) {
         if self.phase == Phase::Saving {
             return;
@@ -230,6 +293,7 @@ impl Desktop {
         self.phase = Phase::Saving;
         self.release = None;
         self.speech = None;
+        self.startup_audio.0.clear();
         self.volc = None;
         self.av.close();
         let idle = Computer::idle(self.bridge.clone(), self.log.clone());
@@ -356,24 +420,29 @@ impl Desktop {
                     .send(json!({"op":"openModels","message":error.to_string()}));
             }
             Update::Recording(stats) => self.start_speech(stats),
-            Update::Ready(e, video) => {
-                let listen = self.bridge.request("listen", json!({}));
-                self.post(async move {
-                    listen.await?;
-                    Ok(Update::Listening(e, video.await.unwrap_or(false)))
-                });
+            Update::MicOpen => {
+                self.log.event(json!({"event":"mic_open"}));
+                self.show("notice", "已开麦 · 正在准备识别", "");
             }
-            Update::Listening(e, video) => {
+            Update::Ready(mut e, video) => {
                 self.phase = Phase::Listening;
+                let mut buffered = 0;
+                if let Some(speech) = &self.speech {
+                    for (stamp, pcm) in self.startup_audio.0.drain(..) {
+                        buffered += pcm.len();
+                        speech.audio_at(&pcm, stamp);
+                    }
+                }
+                e["bufferedMs"] = json!(buffered / 32);
+                self.log.event(e);
+                self.show("listening", "正在听 · Esc 暂停", "");
+                self.post(async move { Ok(Update::Video(video.await.unwrap_or(false))) });
+            }
+            Update::Video(video) => {
                 self.log
                     .event(json!({"event":"av_ready","videoReady":video}));
-                self.log.event(e);
-                if !self.computer.active() {
-                    if video {
-                        self.show("listening", "正在听 · Esc 暂停", "");
-                    } else {
-                        self.show("notice", "正在听 · 等待屏幕画面，Esc 暂停", "");
-                    }
+                if !video && !self.computer.active() {
+                    self.show("notice", "正在听 · 等待屏幕画面，Esc 暂停", "");
                 }
             }
             Update::Context(id, app) if self.log.request() == id && !self.ignored => {
@@ -401,6 +470,9 @@ impl Desktop {
         Ok(())
     }
     fn control(&mut self, event: Value) {
+        if event["event"] == "takeover" && self.phase == Phase::Starting {
+            self.startup_audio.silence();
+        }
         match event["event"].as_str().unwrap_or_default() {
             "reply_placed" | "mic_processing" => self.log.event(event),
             "permission_change" => {
@@ -490,6 +562,8 @@ pub async fn run(bridge: Bridge, mut native: mpsc::Receiver<Native>, root: PathB
         phase: Phase::Idle,
         archive: None,
         speech: None,
+        decoder: None,
+        startup_audio: StartupAudio::default(),
         tx,
         ignored: false,
         models_pending: false,
@@ -504,6 +578,8 @@ pub async fn run(bridge: Bridge, mut native: mpsc::Receiver<Native>, root: PathB
             let _ = preflight.await;
         });
     }
+    app.decoder = Some(speech::prewarm());
+    app.release = Some(Instant::now() + Duration::from_secs(300));
     app.warm();
     let mut check = tokio::time::interval(Duration::from_secs(5));
     println!("Terra Voice ready · Rust · ⌃⌥Space / Esc");
@@ -517,15 +593,16 @@ pub async fn run(bridge: Bridge, mut native: mpsc::Receiver<Native>, root: PathB
                 None|Some(Native::Closed)=>{closed=true;exiting=true;}
                 Some(Native::Event(e)) if e["event"]=="quit"=>exiting=true,
                 Some(Native::Event(e)) if !exiting=>app.control(e),
-                Some(Native::Audio(data)) if app.listening() =>{
-                    app.av.audio(&data);
-                    if let Some(s)=&app.speech{s.audio(&data);}
-                    if app.archive.is_some(){app.log.audio(data);}
-                }
+                Some(Native::Audio(data)) if app.listening() => app.audio(data),
                 _=>{}
             },
             Some((generation,event))=updates.recv()=>{
+                let saved = matches!(event, Update::Saved(_)) && generation == app.generation;
                 if let Err(err)=app.update(generation,event){app.pause(Some(err.to_string()));}
+                if saved && !exiting && app.phase == Phase::Idle {
+                    app.decoder = Some(speech::prewarm());
+                    app.release = Some(Instant::now() + Duration::from_secs(300));
+                }
             }
             result=app.computer.step()=>if let Some(reply)=result{
                 let mut status=app.status("result",&reply.text,"");
@@ -536,7 +613,11 @@ pub async fn run(bridge: Bridge, mut native: mpsc::Receiver<Native>, root: PathB
                 if app.listening(){app.pause(Some(msg));}else{eprintln!("{msg}");}
             },
             _=check.tick()=>{
-                if app.release.is_some_and(|d|d<=Instant::now()){app.release=None;app.av.close();}
+                if app.phase == Phase::Idle && app.release.is_some_and(|d|d<=Instant::now()){
+                    app.release=None;
+                    app.av.close();
+                    app.decoder=None;
+                }
                 if app.listening()&&let Some(dir)=&app.archive && let Err(e)=ensure_space(dir){app.pause(Some(e.to_string()));}
             }
         }
@@ -599,12 +680,103 @@ mod tests {
             phase: Phase::Idle,
             archive: None,
             speech: None,
+            decoder: None,
+            startup_audio: StartupAudio::default(),
             tx,
             ignored: false,
             models_pending: false,
             release: None,
         };
         (app, rx, ops)
+    }
+
+    #[tokio::test]
+    async fn startup_audio_is_contiguous_and_can_be_cancelled_before_ready() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _, _) = setup(&tmp, json!({}));
+        app.phase = Phase::Starting;
+        let t = Instant::now();
+        for _ in 0..1000 {
+            assert!(app.startup_audio.push(&[13; 640], t));
+        }
+        assert!(app.startup_audio.0.len() < 100);
+        let bytes = |audio: &StartupAudio| {
+            audio
+                .0
+                .iter()
+                .flat_map(|(_, b)| b.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bytes(&app.startup_audio), vec![13; 640000]);
+        app.control(json!({"event":"takeover"}));
+        assert!(
+            app.startup_audio
+                .push(&[21; 1280], t + Duration::from_millis(40))
+        );
+        let data = bytes(&app.startup_audio);
+        assert_eq!(data[..640000], vec![0; 640000]);
+        assert_eq!(data[640000..], vec![21; 1280]);
+        assert_eq!(
+            app.startup_audio.0.last().unwrap().0,
+            t + Duration::from_millis(40)
+        );
+        assert!(!app.startup_audio.push(&vec![0; 200000], t));
+        app.control(json!({"event":"stop"}));
+        assert!(app.startup_audio.0.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "needs local Python models and a synthetic TERRA_TEST_PCM"]
+    async fn early_speech_reaches_cold_decoder_with_no_user_devices() {
+        let pcm = std::fs::read(std::env::var_os("TERRA_TEST_PCM").unwrap()).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, mut rx, calls) = setup(&tmp, json!({}));
+        app.phase = Phase::Starting;
+        app.start_speech(json!({}));
+        // Feed the entire synthetic utterance before processing any ready event.
+        app.audio(vec![0; 8192]);
+        for block in pcm.chunks(640) {
+            app.audio(block.to_vec());
+        }
+        app.audio(vec![0; 32000]);
+        assert!(!app.startup_audio.0.is_empty());
+        let mut opened = false;
+        let mut partial = false;
+        timeout(Duration::from_secs(30), async {
+            loop {
+                let (id, event) = rx.recv().await.unwrap();
+                match event {
+                    Update::MicOpen => opened = true,
+                    Update::Ready(..) => assert!(opened),
+                    Update::Speech(ref e) if e["event"] == "final" => {
+                        assert!(partial && app.phase == Phase::Listening);
+                        assert_eq!(e["provider"], "local");
+                        assert!(!e["text"].as_str().unwrap().is_empty());
+                        break;
+                    }
+                    Update::Speech(ref e) => {
+                        assert_ne!(e["event"], "error");
+                        partial |= e["event"] == "partial";
+                        continue; // Don't forward synthetic text to the planner.
+                    }
+                    Update::Error(e) => panic!("{e}"),
+                    _ => {}
+                }
+                app.update(id, event).unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert!(app.startup_audio.0.is_empty());
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| call["op"] == "listen")
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -739,8 +911,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             app.update(id, e).unwrap();
-            app.update(stale, Update::Listening(json!({}), true))
-                .unwrap();
+            app.update(stale, Update::Video(true)).unwrap();
             app.control(ready.clone());
             assert_eq!(app.phase, Phase::Idle);
             assert!(app.archive.is_none() && app.speech.is_none());

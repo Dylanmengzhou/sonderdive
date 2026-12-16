@@ -203,3 +203,97 @@ async fn local_decoder_fixture() {
     assert!(phases.iter().any(|s| s == "partial"));
     assert_eq!(phases.last().unwrap(), "final");
 }
+
+#[tokio::test]
+async fn local_is_a_first_class_choice_and_cooldown_is_reported() {
+    for cloud in [false, true] {
+        let (events, mut output) = mpsc::unbounded_channel();
+        let (_, hints) = watch::channel(Arc::new((vec![], None)));
+        let (trace, mut logs) = mpsc::unbounded_channel();
+        let mut engine = Engine::new(
+            cloud.then(|| "offline-fixture".into()),
+            events,
+            Arc::new(move |v| trace.send(v).unwrap()),
+            hints,
+        );
+        engine.cooldown = Instant::now() + Duration::from_secs(30);
+        engine.audio.write(&[0; 8192], Instant::now());
+        engine.local(json!({"event":"onset","startSample":0,"endSample":1024}));
+        assert_eq!(output.try_recv().unwrap()["event"], "onset");
+        if cloud {
+            let event = logs.try_recv().unwrap();
+            assert_eq!(event["event"], "asr_fallback");
+            assert_eq!(event["reason"], "cooldown");
+        }
+        assert!(logs.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn dropping_an_unclaimed_worker_cancels_its_task() {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let warm = WarmDecoder(tokio::spawn(async move {
+        let _guard = tx;
+        std::future::pending().await
+    }));
+    drop(warm);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), rx)
+            .await
+            .unwrap()
+            .is_err()
+    );
+}
+
+#[tokio::test]
+#[ignore = "needs local model files and synthetic TERRA_TEST_PCM"]
+async fn warm_handoff_and_failed_warmup_use_fresh_decoders() {
+    let pcm = std::fs::read(std::env::var_os("TERRA_TEST_PCM").unwrap()).unwrap();
+    let start_load = Instant::now();
+    let warm = prewarm();
+    let failed = WarmDecoder(tokio::spawn(async { anyhow::bail!("fixture") }));
+    for (worker, reused) in [(warm, true), (failed, false)] {
+        tokio::time::timeout(Duration::from_secs(32), async {
+            while !worker.0.is_finished() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let start = Instant::now();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let speech = start_warm(None, tx, Arc::new(|_| {}), Some(worker));
+        let ready = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready["event"], "ready");
+        assert_eq!(ready["provider"], "local");
+        assert_eq!(ready["prewarmed"] == true, reused);
+        println!(
+            "load {:?}, reused {reused}, handoff to ready {:?}",
+            start - start_load,
+            start.elapsed()
+        );
+        assert!(rx.try_recv().is_err());
+        let stamp = Instant::now() - Duration::from_secs(1);
+        for chunk in pcm.chunks(8192) {
+            speech.audio_at(chunk, stamp);
+        }
+        speech.audio_at(&[0; 32000], stamp);
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = rx.recv().await {
+                assert_ne!(event["event"], "error");
+                if event["event"] == "final" {
+                    return event;
+                }
+            }
+            panic!("decoder closed");
+        })
+        .await
+        .unwrap();
+        assert!(result["voiceEndLagMs"].as_u64().unwrap() >= 1000);
+        assert_eq!(result["provider"], "local");
+        assert!(!result["text"].as_str().unwrap().is_empty());
+    }
+}

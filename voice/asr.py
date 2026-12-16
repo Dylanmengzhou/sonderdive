@@ -48,7 +48,7 @@ class PrefixPreview:
         return asr.get_result(self.stream).strip()
 
 
-def listen(source, publish=emit, *, preview=True, clock=False, step_samples=4096):
+def listen(source, publish=emit, *, preview=True, clock=False, step_samples=4096, defer_mode=False):
     asr = sherpa_onnx.OnlineRecognizer.from_transducer(
         tokens=str(MODEL / 'tokens.txt'),
         encoder=str(MODEL / 'encoder.int8.onnx'),
@@ -62,6 +62,16 @@ def listen(source, publish=emit, *, preview=True, clock=False, step_samples=4096
     config.silero_vad.min_silence_duration = 0.360
     config.silero_vad.max_speech_duration = 30
     vad = sherpa_onnx.VoiceActivityDetector(config, buffer_size_in_seconds=35)
+
+    # Terra may preload weights while the user is still choosing an ASR mode.
+    # This one control byte is consumed before PCM sample zero, never as audio.
+    if defer_mode:
+        publish('warm')
+        mode = source.read(1)
+        if mode not in (b'L', b'C'):
+            return
+        preview = mode == b'L'
+        step_samples = 4096 if preview else 1024
 
     # Keep up to 384 ms including the trigger frame. Coordinates always refer
     # to real PCM samples, never the VAD padding or the ASR flush silence.
@@ -156,4 +166,5 @@ def listen(source, publish=emit, *, preview=True, clock=False, step_samples=4096
 
 if __name__ == '__main__':
     listen(sys.stdin.buffer, preview='--no-preview' not in sys.argv, clock='--clock' in sys.argv,
-           step_samples=1024 if '--fast-clock' in sys.argv else 4096)
+           step_samples=1024 if '--fast-clock' in sys.argv else 4096,
+           defer_mode='--defer-mode' in sys.argv)
