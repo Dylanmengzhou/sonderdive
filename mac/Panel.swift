@@ -83,6 +83,7 @@ private final class CapsuleGlass: NSView {
 private final class CapsuleButton: NSButton {
   enum Symbol { case mic, stop, collapse }
   let symbol: Symbol
+  var locked = false { didSet { needsDisplay = true } }
   var hot = false { didSet { if oldValue != hot { needsDisplay = true } } }
   var large = false { didSet { needsDisplay = true } }
   var active = false { didSet { needsDisplay = true } }
@@ -131,7 +132,7 @@ private final class CapsuleButton: NSButton {
       fill.withAlphaComponent(close ? (hot ? 1 : 0.91) : isHighlighted ? 0.22 : 0.1).setFill()
       NSBezierPath(ovalIn: square(close ? 17 : 24)).fill()
     }
-    let name = close ? "xmark" : active ? "mic.fill" : "mic"
+    let name = close ? "xmark" : locked ? "lock.fill" : active ? "mic.fill" : "mic"
     let conf = NSImage.SymbolConfiguration(
       pointSize: (close ? 8 : 13) * scale, weight: close ? .bold : .medium
     )
@@ -184,6 +185,7 @@ private final class PanelSurface: NSView {
   private let closeControl = CapsuleButton(.collapse, label: "收起面板")
   private let sink: (String) -> Void
   private var phase: PanelPhase = .boot
+  private(set) var permissionBlocked = false
   private var listening = false, recording = false, expanded = false, hot = false
   private var turns = 0
   private var statusText = "正在准备…", caption = "", notice = ""
@@ -294,7 +296,25 @@ private final class PanelSurface: NSView {
     orderFrontRegardless()
     render(animate: false)
   }
+  func setPermissionBlocked(_ blocked: Bool) {
+    guard permissionBlocked != blocked else { return }
+    permissionBlocked = blocked
+    reply.dismiss()
+    listening = false
+    recording = false
+    expanded = false
+    caption = ""
+    statusText = ""
+    phase = .ready
+    mic.locked = blocked
+    mic.alphaValue = blocked ? 0.68 : 1
+    bubble.alphaValue = blocked ? 0.8 : 1
+    if blocked && item != nil { showPanel() }
+    render(animate: false)
+  }
+
   func update(_ state: [String: Any]) {
+    guard !permissionBlocked else { return }
     let wasLive = listening || recording
     listening = state["listening"] as? Bool == true
     recording = state["recording"] as? Bool == true
@@ -336,13 +356,13 @@ private final class PanelSurface: NSView {
     } else if active && !caption.isEmpty {
       primary = caption
     } else {
-      primary = "Terra"
+      primary = permissionBlocked ? "Terra  ·  待授权" : "Terra"
     }
     label.stringValue = primary
     label.font = .systemFont(ofSize: small ? 11.5 : 14, weight: placeholder ? .semibold : .medium)
     label.alignment = small ? .center : .left
     label.lineBreakMode = speaking ? .byTruncatingHead : .byTruncatingTail
-    label.alphaValue = placeholder ? 0.8 : 1
+    label.alphaValue = permissionBlocked ? 0.68 : placeholder ? 0.8 : 1
     detail.stringValue =
       recording && listening && phase != .notice && phase != .result
       ? state + " · 录音录屏中" : state
@@ -360,11 +380,14 @@ private final class PanelSurface: NSView {
     let switching = animate && oldSmall != small
     if switching { hover(nil) }
     let speed: Double = !animate || reduced ? 0 : switching ? 0.27 : 0.15
-    let info = [
-      phase == .result ? state : statusText, "已记住 \(turns) 轮 · " + captureStatus,
-      phase == .boot || phase == .ready ? "" : notice,
-    ]
-    .filter { !$0.isEmpty }
+    let info =
+      permissionBlocked
+      ? ["点击打开权限设置"]
+      : [
+        phase == .result ? state : statusText, "已记住 \(turns) 轮 · " + captureStatus,
+        phase == .boot || phase == .ready ? "" : notice,
+      ]
+      .filter { !$0.isEmpty }
     surface.toolTip = info.joined(separator: "\n")
     label.setAccessibilityLabel(primary)
     label.setAccessibilityHelp(info.joined(separator: "。"))
@@ -380,10 +403,10 @@ private final class PanelSurface: NSView {
     stop.isHidden = !active
     stop.large = !small
     stop.isEnabled = listening
-    let toggleTitle = listening ? "暂停语音" : historyTitle
+    let toggleTitle = permissionBlocked ? "打开权限设置" : listening ? "暂停语音" : historyTitle
     mic.setAccessibilityLabel(toggleTitle)
-    mic.toolTip = toggleTitle + " · ⌃⌥空格\n" + notice
-    closeControl.isHidden = !hot
+    mic.toolTip = permissionBlocked ? toggleTitle : toggleTitle + " · ⌃⌥空格\n" + notice
+    closeControl.isHidden = permissionBlocked || !hot
     bubble.focused(!small && hot)
     let left = pad
     let right = w - (small ? 23 : active ? 67 : 40)
@@ -450,7 +473,7 @@ private final class PanelSurface: NSView {
       p.map { inside($0) || (hot && primaryFrame.insetBy(dx: -17, dy: -12).contains($0)) } ?? false
     if on == hot { return }
     hot = on
-    closeControl.isHidden = !hot
+    closeControl.isHidden = permissionBlocked || !hot
     bubble.focused(hot && !compact)
     orb.setState(
       listening: compact && listening, speaking: phase == .speaking, working: phase == .working,
@@ -483,6 +506,8 @@ private final class PanelSurface: NSView {
       hover(nil)
       place(on: display, animated: true)
       render(animate: true)
+    } else if permissionBlocked {
+      sink("permissions")
     } else if listening {
       expanded.toggle()
       render(animate: true)
@@ -496,7 +521,7 @@ private final class PanelSurface: NSView {
     } else if sender === stop {
       sink("stop")
     } else if sender === mic {
-      sink("toggle")
+      sink(permissionBlocked ? "permissions" : "toggle")
     }
   }
   private func collapse() {
@@ -543,6 +568,12 @@ private final class PanelSurface: NSView {
       entry.isEnabled = action != nil && enabled
       if let action { entry.identifier = NSUserInterfaceItemIdentifier(action) }
       menu.addItem(entry)
+    }
+    if permissionBlocked {
+      add("打开权限设置", "permissions")
+      menu.addItem(.separator())
+      add("退出 Terra", "quit")
+      return menu
     }
     add("Terra · 已记住 \(turns) 轮")
     add(captureStatus)

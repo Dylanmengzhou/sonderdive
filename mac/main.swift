@@ -2,6 +2,9 @@ import AVFoundation
 import AppKit
 
 func emit(_ value: Obj) {
+  #if TERRA_APP
+    guard link.started else { return }
+  #endif
   guard var bytes = try? JSONSerialization.data(withJSONObject: value) else { return }
   bytes.append(10)
   try? commandOutput.write(contentsOf: bytes)
@@ -48,15 +51,50 @@ if !quiet {
   let commandOutput = FileHandle.standardOutput
   let mic = Mic()
 #endif
-let panel = MainActor.assumeIsolated { () -> VoicePanel in
-  let panel = VoicePanel { event in
-    cancelComputerInput()
-    emit(["event": event])
+@MainActor func panelAction(_ event: String) {
+  #if TERRA_APP
+    if event == "quit" {
+      app.terminate(nil)
+      return
+    }
+  #endif
+  if event == "permissions" {
+    permissions.refresh(requested: true)
+    return
   }
+  if event == "toggle", !permissions.refresh(requested: true).ready { return }
+  cancelComputerInput()
+  emit(["event": event])
+}
+
+let panel: VoicePanel = MainActor.assumeIsolated {
+  let panel = VoicePanel { event in panelAction(event) }
   #if !TERRA_APP
     if !quiet { panel.showPanel() }
   #endif
   return panel
+}
+
+let permissions: PermissionController = MainActor.assumeIsolated {
+  PermissionController { state, wasReady in
+    panel.setPermissionBlocked(!state.ready)
+    if wasReady && !state.ready {
+      cancelComputerInput()
+      mic.stop()
+      recorder.stop { _ in }
+    }
+    #if TERRA_APP
+      if state.ready && !link.started {
+        do { try link.start() } catch {
+          lifecycle.end("无法启动 Terra 后端，请检查应用是否完整。")
+          return
+        }
+      }
+    #endif
+    var message = state.fields
+    message["event"] = "permission_change"
+    emit(message)
+  }
 }
 
 #if TERRA_APP
@@ -64,6 +102,8 @@ let panel = MainActor.assumeIsolated { () -> VoicePanel in
     TerraAppDelegate(panel, previous: previousApplication)
   }
   app.delegate = lifecycle
+#else
+  if !quiet { MainActor.assumeIsolated { permissions.start() } }
 #endif
 
 // The independent window capture does not include our HUD. Keep the stop button
@@ -97,8 +137,10 @@ if !quiet {
     } else if e.type == .keyDown && e.keyCode == 49
       && e.modifierFlags.contains([.control, .option]) && !e.isARepeat
     {
-      MainActor.assumeIsolated { if !panel.isVisible { panel.showPanel() } }
-      emit(["event": "toggle"])
+      MainActor.assumeIsolated {
+        if !panel.isVisible { panel.showPanel() }
+        panelAction("toggle")
+      }
     } else {
       emit(["event": "takeover"])
     }
@@ -119,7 +161,7 @@ mic.onFailure = { message in emit(["event": "micError", "message": message]) }
     switch r["op"] as? String {
     case "status":
       panel.update(r)
-      if panel.isVisible, r["phase"] as? String == "result",
+      if !panel.permissionBlocked, panel.isVisible, r["phase"] as? String == "result",
         let text = r["text"] as? String
       {
         panel.reply.present(
@@ -134,10 +176,16 @@ mic.onFailure = { message in emit(["event": "micError", "message": message]) }
       }
       return
     case "permissions":
-      reply([
-        "ax": AXIsProcessTrusted(), "screen": CGPreflightScreenCaptureAccess(),
-        "mic": AVCaptureDevice.authorizationStatus(for: .audio).rawValue,
-      ])
+      if quiet {
+        var fields = TerraAccess.current().fields
+        fields.removeValue(forKey: "enforceAll")
+        reply(fields)
+      } else {
+        reply(permissions.refresh().fields)
+      }
+    case "request" where !quiet:
+      permissions.refresh(requested: true)
+      reply([:])
     case "request":
       if !AXIsProcessTrusted() {
         _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
@@ -151,11 +199,14 @@ mic.onFailure = { message in emit(["event": "micError", "message": message]) }
         "pid": Int(f.processIdentifier), "app": f.localizedName ?? "",
         "bundle": f.bundleIdentifier ?? "",
       ])
-    case "computerFrame": recorder.computerFrame(r, completion: reply)
+    case "computerFrame":
+      guard quiet || permissions.ready else { throw Issue("Terra 权限不足") }
+      recorder.computerFrame(r, completion: reply)
     case "cancelComputer":
       cancelComputerInput()
       reply([:])
     case "computer":
+      guard quiet || permissions.ready else { throw Issue("Terra 权限不足") }
       panel.reply.dismiss()
       let epoch = computerInputEpoch
       Task { @MainActor in
@@ -173,11 +224,13 @@ mic.onFailure = { message in emit(["event": "micError", "message": message]) }
       }
     case "open" where quiet: try launch(r["appID"] as? String ?? "", answer: reply)
     case "recordStart":
+      guard quiet || permissions.refresh().ready else { throw Issue("Terra 权限不足") }
       guard let directory = r["directory"] as? String else { throw Issue("录屏路径缺失") }
       recorder.start(directory: directory, completion: reply)
     case "recordStop":
       recorder.stop(completion: reply)
     case "listen":
+      guard quiet || permissions.refresh().ready else { throw Issue("Terra 权限不足") }
       mic.start { error in if let err = error { reply(["error": err]) } else { reply(["ok": true]) }
       }
     case "forget":

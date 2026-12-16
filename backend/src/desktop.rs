@@ -39,6 +39,15 @@ enum Update {
     Saved(Option<String>),
 }
 type Sender = mpsc::UnboundedSender<(u64, Update)>;
+
+// The visible Swift app reports AVAuthorizationStatus.authorized as 3.
+// Older clients ask for microphone access during listen instead.
+fn permissions_ready(state: &Value) -> bool {
+    state["ax"] == true
+        && state["screen"] == true
+        && (state["enforceAll"] != true || state["mic"] == 3)
+}
+
 struct Desktop {
     key: String,
     volc: Option<String>,
@@ -98,7 +107,7 @@ impl Desktop {
                 json!({"event":"native_check","stage":stage,"ms":start.elapsed().as_millis()});
             match &result {
                 Ok(state) => {
-                    for field in ["ax", "screen", "mic"] {
+                    for field in ["ax", "screen", "mic", "enforceAll"] {
                         event[field] = state[field].clone();
                     }
                 }
@@ -122,6 +131,16 @@ impl Desktop {
         self.post(async move { Ok(Update::Permissions(permissions.await?)) });
     }
     fn start_recording(&mut self, p: Value) -> Result<()> {
+        if p["enforceAll"] == true && !permissions_ready(&p) {
+            // Nothing has started yet. Leave the panel idle and invalidate
+            // this attempt without sending any audio or recording commands.
+            self.generation += 1;
+            self.phase = Phase::Idle;
+            self.av.close();
+            self.show("ready", "Terra", "");
+            self.bridge.send(json!({"op":"request"}));
+            return Ok(());
+        }
         let missing = match (p["ax"] == true, p["screen"] == true) {
             (false, false) => Some("辅助功能和屏幕录制"),
             (false, true) => Some("辅助功能"),
@@ -363,6 +382,15 @@ impl Desktop {
     fn control(&mut self, event: Value) {
         match event["event"].as_str().unwrap_or_default() {
             "reply_placed" => self.log.event(event),
+            "permission_change" => {
+                let revoked = !permissions_ready(&event);
+                self.log.event(event);
+                if revoked && self.listening() {
+                    // Retire pending permission/recorder/ASR replies before
+                    // closing the archive. Restoring access never starts it.
+                    self.pause(None);
+                }
+            }
             "toggle" if !self.listening() => self.start(),
             "stop" | "toggle" if self.listening() => self.pause(None),
             "micError" | "recordError" if self.listening() => {
@@ -519,9 +547,11 @@ pub async fn run(
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
-    #[tokio::test]
-    async fn pause_retires_permissions_and_pending_mic_start_then_shutdown_flushes() {
-        let tmp = tempfile::tempdir().unwrap();
+    type Calls = Arc<Mutex<Vec<Value>>>;
+    fn setup(
+        tmp: &tempfile::TempDir,
+        permissions: Value,
+    ) -> (Desktop, mpsc::UnboundedReceiver<(u64, Update)>, Calls) {
         let (errors, _) = mpsc::unbounded_channel();
         let log = Log::new(tmp.path().to_path_buf(), vec![], errors).unwrap();
         let ops = Arc::new(Mutex::new(vec![]));
@@ -529,12 +559,12 @@ mod tests {
         let bridge = Bridge::mock(move |msg| {
             requests.lock().unwrap().push(msg.clone());
             if msg["op"] == "permissions" {
-                json!({"ax":true,"screen":true})
+                permissions.clone()
             } else {
                 json!({})
             }
         });
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::unbounded_channel();
         let av = Av::new(bridge.clone(), log.trace());
         let computer = Computer::new(
             Dialog::default(),
@@ -542,7 +572,7 @@ mod tests {
             log.clone(),
             std::array::from_fn(|_| Planner::mock(|_| vec![])),
         );
-        let mut app = Desktop {
+        let app = Desktop {
             bridge,
             key: String::new(),
             volc: None,
@@ -557,6 +587,109 @@ mod tests {
             ignored: false,
             release: None,
         };
+        (app, rx, ops)
+    }
+
+    #[test]
+    fn microphone_approval_is_required_only_for_visible_clients() {
+        let mut p = json!({"ax":true,"screen":true});
+        assert!(permissions_ready(&p));
+        p["enforceAll"] = json!(true);
+        assert!(!permissions_ready(&p));
+        for mic in [0, 1, 2, 3] {
+            p["mic"] = json!(mic);
+            assert_eq!(permissions_ready(&p), mic == 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_permissions_open_the_panel_without_capture() {
+        for granted in 0..7 {
+            let tmp = tempfile::tempdir().unwrap();
+            let p = json!({"enforceAll":true,"ax":granted & 1 != 0,"screen":granted & 2 != 0,
+                "mic":if granted & 4 != 0 {3} else {2}});
+            let (mut app, mut rx, ops) = setup(&tmp, p);
+            app.control(json!({"event":"toggle"}));
+            let (id, e) = timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            app.update(id, e).unwrap();
+            assert_eq!(app.phase, Phase::Idle);
+            assert!(app.speech.is_none() && app.archive.is_none());
+            // A bridge round trip also drains the earlier one-way messages.
+            app.bridge.ask("barrier", json!({})).await.unwrap();
+            let calls = ops.lock().unwrap();
+            let controls: Vec<_> = calls
+                .iter()
+                .filter_map(|e| e["op"].as_str())
+                .filter(|op| *op != "status")
+                .collect();
+            assert_eq!(controls, ["permissions", "request", "barrier"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn revocation_retires_pending_replies_and_recovery_stays_idle() {
+        let ready =
+            json!({"event":"permission_change","enforceAll":true,"ax":true,"screen":true,"mic":3});
+        for (phase, field) in [
+            (Phase::Checking, "mic"),
+            (Phase::Starting, "screen"),
+            (Phase::Listening, "ax"),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mut app, mut rx, ops) = setup(&tmp, ready.clone());
+            app.phase = phase;
+            if phase != Phase::Checking {
+                app.archive = Some(app.log.start().unwrap());
+                app.log.audio(vec![0; 640]);
+            }
+            let stale = app.generation;
+            let mut missing = ready.clone();
+            missing[field] = if field == "mic" {
+                json!(2)
+            } else {
+                json!(false)
+            };
+            app.control(missing.clone());
+            app.control(missing);
+            app.control(ready.clone());
+            assert_eq!(app.phase, Phase::Saving);
+            app.update(stale, Update::Permissions(ready.clone()))
+                .unwrap();
+            app.update(stale, Update::Recording(json!({}))).unwrap();
+            let (_, video) = tokio::sync::oneshot::channel();
+            app.update(stale, Update::Ready(json!({}), video)).unwrap();
+            let (id, e) = timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            app.update(id, e).unwrap();
+            app.update(stale, Update::Listening(json!({}), true))
+                .unwrap();
+            app.control(ready.clone());
+            assert_eq!(app.phase, Phase::Idle);
+            assert!(app.archive.is_none() && app.speech.is_none());
+            assert_eq!(app.log.latest().is_some(), phase != Phase::Checking);
+            app.bridge.ask("barrier", json!({})).await.unwrap();
+            let calls = ops.lock().unwrap();
+            assert_eq!(calls.iter().filter(|e| e["op"] == "mute").count(), 1);
+            assert_eq!(
+                calls.iter().filter(|e| e["op"] == "recordStop").count(),
+                usize::from(phase != Phase::Checking)
+            );
+            assert!(!calls.iter().any(|e| matches!(
+                e["op"].as_str(),
+                Some("listen" | "recordStart" | "permissions")
+            )));
+        }
+    }
+
+    #[tokio::test]
+    async fn pause_retires_permissions_and_pending_mic_start_then_shutdown_flushes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, mut rx, ops) = setup(&tmp, json!({"ax":true,"screen":true}));
         app.control(json!({"event":"toggle"}));
         let stale = app.generation;
         app.control(json!({"event":"stop"}));

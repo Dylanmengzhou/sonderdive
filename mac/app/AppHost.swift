@@ -6,6 +6,8 @@ import Darwin
 final class WorkerLink {
   let control: FileHandle
   let audio: FileHandle
+  private var endpoints: (FileHandle, FileHandle)?
+  var started: Bool { endpoints == nil }
 
   private static func pair() throws -> (FileHandle, FileHandle) {
     var pair = [Int32](repeating: -1, count: 2)
@@ -19,11 +21,18 @@ final class WorkerLink {
   }
 
   init() throws {
-    let executable = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/terra-backend")
     let (commands, worker) = try Self.pair()
     let (pcm, sink) = try Self.pair()
     control = commands
     audio = pcm
+    endpoints = (worker, sink)
+  }
+
+  // Let the permissions UI work even before an API key is configured.
+  // Do not load model workers while first-run setup is incomplete.
+  func start() throws {
+    guard let (worker, sink) = endpoints else { return }
+    let executable = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/terra-backend")
     // Move both sources above 4 before mapping to 3/4. This also works when
     // Finder supplies no open file descriptors except the standard streams.
     let ctl = fcntl(worker.fileDescriptor, F_DUPFD_CLOEXEC, 5)
@@ -57,6 +66,7 @@ final class WorkerLink {
     let env = variables.map { strdup($0) }
     defer { for value in env { free(value) } }
     try check(posix_spawn(&pid, executable.path, &actions, &attrs, [path, nil], env + [nil]))
+    endpoints = nil
     let child = pid
     DispatchQueue.global(qos: .utility).async {
       while waitpid(child, nil, 0) < 0 && errno == EINTR {}
@@ -74,9 +84,17 @@ final class TerraAppDelegate: NSObject, NSApplicationDelegate {
     self.hud = hud
     self.previous = previous
     super.init()
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(permissionWindowResigned(_:)),
+      name: NSWindow.didResignKeyNotification,
+      object: nil)
     NSWorkspace.shared.notificationCenter.addObserver(
       self, selector: #selector(rememberApp(_:)),
       name: NSWorkspace.didActivateApplicationNotification, object: nil)
+  }
+  @objc private func permissionWindowResigned(_ note: Notification) {
+    guard note.object is PermissionWindow else { return }
+    DispatchQueue.main.async { self.restoreTarget() }
   }
   @objc private func rememberApp(_ note: Notification) {
     if let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
@@ -112,7 +130,9 @@ final class TerraAppDelegate: NSObject, NSApplicationDelegate {
     application.submenu = menu
     bar.addItem(application)
     NSApp.mainMenu = bar
-    reveal()
+    hud.showPanel()
+    permissions.start()
+    if permissions.ready { restoreTarget() }
   }
   func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
     let menu = NSMenu()
@@ -130,6 +150,7 @@ final class TerraAppDelegate: NSObject, NSApplicationDelegate {
   @objc private func reveal() {
     guard !closing && !finished else { return }
     hud.showPanel()
+    guard permissions.refresh(requested: true).ready else { return }
     // Keep the user's previous app as the keyboard and computer-control target.
     DispatchQueue.main.async { self.restoreTarget() }
   }
@@ -139,7 +160,8 @@ final class TerraAppDelegate: NSObject, NSApplicationDelegate {
     return false
   }
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-    if finished { return .terminateNow }
+    permissions.stop()
+    if finished || !link.started { return .terminateNow }
     if !closing {
       closing = true
       cancelComputerInput()
