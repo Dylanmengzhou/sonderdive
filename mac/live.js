@@ -11,6 +11,9 @@ import { Archive, archiveRoot, ensureSpace } from './archive.js'
 import { runTurn } from './turn.js'
 import { ReviewGate } from './review.js'
 import { SpeechStream } from './stream.js'
+import { FrameRing } from './frames.js'
+import { LivePlanner } from './parallel.js'
+import { RiskPool } from './dispatch.js'
 import { AVInput } from './av.js'
 import { connectWindow } from '../kleki/host.js'
 import { Studio, prepareSketch } from '../kleki/studio.js'
@@ -56,6 +59,10 @@ let studio,
 const show = (text, reviewId) =>
   bridge.send({ op: 'status', text, reviewId, listening, recording, drawing, opening, turns: dialog.turns })
 const av = new AVInput({ bridge, trace, scope: (frame) => !drawing || frame.pid === studio?.surface.pid })
+const frames = new FrameRing({ bridge, trace, scope: (frame) => !drawing && !playback && frame.pid > 0 })
+const speechBrain = new Brain(secret)
+const previewBrain = new Brain(secret)
+const risk = new RiskPool(() => new Brain(secret))
 const penBrain = new Brain(secret)
 const workspaceBrain = new Brain(secret)
 function windowClosed(closed) {
@@ -124,6 +131,7 @@ const picker = new WorkspacePicker({
   available: () =>
     listening &&
     !reviews.current &&
+    !live.state?.dispatched &&
     !stream.current?.attempts &&
     !stream.current?.pending &&
     !ignoredSpeech,
@@ -167,12 +175,12 @@ async function toggleStudio() {
 }
 let preheatRelease
 const reviews = new ReviewGate({ dialog, trace, show })
-function cancel(reason) {
+function cancel(reason, keepAnchor = false) {
   if (active) {
     trace({ event: 'interrupted', reason })
     active.abort()
     if (!drawing) dialog.finish('interrupted', reason)
-    bridge.send({ op: 'forget' })
+    if (!keepAnchor) bridge.send({ op: 'forget' })
   }
   active = undefined
 }
@@ -202,6 +210,11 @@ async function pause(message = '已暂停 · 继续语音可接着说') {
   workspaceBrain.close()
   playback?.controller.abort()
   playback = undefined
+  live.cancel('pause')
+  frames.stop()
+  risk.close()
+  speechBrain.close()
+  previewBrain.close()
   stream.cancel('pause')
   av.close()
   cancel('pause')
@@ -258,11 +271,37 @@ const stream = new SpeechStream({
   trace,
   show,
   beforeDispatch: () => {
-    if (playback || picker.state?.prepared || !av.paired) return false
+    if (playback || live.state?.dispatched || picker.state?.prepared || !av.paired) return false
     cancel('early_navigation')
   },
 })
-const control = new Control({ bridge, brain, apps, show, review, log: trace })
+const live = new LivePlanner({
+  bridge,
+  frames,
+  planner: speechBrain,
+  desktop: new Control({ bridge, brain: previewBrain, apps, frames, risk, log: trace, show: () => {} }),
+  apps,
+  trace,
+  show,
+  context: () => dialog.lines.slice(),
+  available: () =>
+    listening &&
+    !drawing &&
+    !playback &&
+    !ignoredSpeech &&
+    !reviews.current &&
+    !dialog.question &&
+    !picker.state?.prepared &&
+    !stream.current?.pending &&
+    !stream.current?.candidate &&
+    !stream.current?.attempts &&
+    av.paired,
+  beforeDispatch: () => {
+    cancel('live_navigation', true)
+    return true
+  },
+})
+const control = new Control({ bridge, brain, apps, show, review, log: trace, frames, risk })
 async function command(goal, endpoint) {
   refresh()
   if (ignoredSpeech) {
@@ -273,6 +312,7 @@ async function command(goal, endpoint) {
   }
   if (!drawing && reviews.final(goal)) {
     picker.cancel()
+    live.cancel('review')
     stream.cancel('review')
     av.cancel('review')
     return
@@ -302,7 +342,7 @@ async function command(goal, endpoint) {
       }
       return
     }
-    const early = stream.finish(goal)
+    const early = Promise.all([stream.finish(goal), live.finish(goal)]).then((groups) => groups.flat())
     trace({ event: 'speech_final', text: goal }, id)
     show('Terra · ' + goal)
     if (localAction(goal, apps) || (await early).length) picker.cancel()
@@ -416,6 +456,7 @@ async function start() {
   if (id !== generation) return
   const videoReady = !!firstVideo?.jpeg
   if (drawing && firstVideo?.pid !== studio?.surface.pid) return pause('请切回 Terra 打开的 Kleki 窗口再试')
+  if (!sample && !drawing) frames.start()
   trace({ event: 'av_ready', videoReady })
   const recognizer = (asr = speech((e) => {
     if (id !== generation) return
@@ -462,7 +503,10 @@ async function start() {
       if (drawing) studio.begin(speechRequest)
       else if (!reviews.current) {
         picker.begin(speechRequest)
-        if (!dialog.question) stream.begin(speechRequest)
+        if (!dialog.question) {
+          stream.begin(speechRequest)
+          if (!sample) live.begin(speechRequest)
+        }
       }
       refresh()
       if (!drawing) brain.warm()
@@ -478,6 +522,7 @@ async function start() {
           show('画笔 · ' + e.text)
         } else {
           stream.partial(e)
+          if (e.flushing) live.partial(e)
           if (!dialog.question && !e.speculative && !e.flushing) {
             let local
             try {
@@ -485,7 +530,10 @@ async function start() {
             } catch {
               local = true
             }
-            if (!local) picker.partial(e)
+            if (!local) {
+              picker.partial(e)
+              live.partial(e)
+            } else if (!live.state?.dispatched) live.cancel('local')
           }
           show(stream.caption(e.text))
         }
@@ -495,6 +543,7 @@ async function start() {
     } else if (e.event === 'empty' || e.event === 'final') {
       studio?.cancel('empty')
       picker.cancel()
+      live.cancel('empty')
       stream.cancel('empty')
       av.cancel('empty')
       reviews.empty()
@@ -549,6 +598,7 @@ bridge.on('event', ({ event, message, reviewId }) => {
   else if (event === 'replay') replay()
   else if (event === 'reset') {
     picker.cancel()
+    live.cancel('reset')
     stream.cancel('reset')
     cancel('reset')
     dialog.clear()
@@ -565,6 +615,7 @@ bridge.on('event', ({ event, message, reviewId }) => {
     const changed = Boolean(active || stream.current) || dialog.lines.at(-1)?.boundary !== 'manual'
     studio?.cancel('manual')
     picker.cancel()
+    live.cancel('manual')
     stream.cancel('manual')
     av.cancel('manual')
     cancel('manual')
@@ -582,6 +633,11 @@ bridge.on('closed', async () => {
     penBrain.close()
     picker.cancel()
     workspaceBrain.close()
+    live.cancel('closed')
+    frames.stop()
+    risk.close()
+    speechBrain.close()
+    previewBrain.close()
     stream.cancel('closed')
     av.close()
     cancel('closed')

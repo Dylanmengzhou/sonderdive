@@ -12,9 +12,7 @@ test('exact installed app names, no partial match for multi-step goals', () => {
   assert.equal(localAction('打开文本编辑器', apps).appID, 'com.apple.TextEdit')
   assert.equal(localAction('帮我打开浏览器并查找图片', apps), undefined)
   assert.equal(localAction('打开预览', apps), undefined)
-  assert.throws(() =>
-    lookup([{ id: 'com.apple.Terminal', name: 'Terminal', localized: '终端' }], '终端'),
-  )
+  assert.throws(() => lookup([{ id: 'com.apple.Terminal', name: 'Terminal', localized: '终端' }], '终端'))
   assert.equal(localAction('输入Hello World', apps).text, 'Hello World')
 })
 test('strict action validation', () => {
@@ -162,4 +160,19 @@ test('an unsupported addition cannot be typed, even if a model would later corre
     message: '输入文字与口述不符，请重新口述要键入的原文',
   })
   assert.ok(!calls.includes('type'))
+})
+
+test('a truncated plan retries with a single decision and retains the prior native receipt', async () => {
+  const { control, brain, calls } = rig()
+  const batchModes = []
+  brain.plan = async ({ batch, history }) => {
+    batchModes.push(batch)
+    if (batchModes.length === 1) return { action: { op: 'key', key: 'left', review: false } }
+    assert.equal(history[0].key, 'left')
+    if (batchModes.length === 2) throw Object.assign(Error('truncated'), { retryDecision: true })
+    return { action: { op: 'done', review: false, text: 'ok' } }
+  }
+  await control.run('向前移动光标', new AbortController().signal)
+  assert.deepEqual(batchModes, [true, true, false])
+  assert.equal(calls.filter((c) => c === 'key').length, 1)
 })

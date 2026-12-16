@@ -9,6 +9,8 @@ import { createInterface } from 'node:readline'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { readKey } from '../terra.js'
 import { AVInput } from './av.js'
+import { FrameRing } from './frames.js'
+import { RiskPool } from './dispatch.js'
 import { Brain } from './brain.js'
 import { Bridge, root, speech } from './bridge.js'
 import { Control, localAction } from './control.js'
@@ -16,6 +18,8 @@ import { Dialog } from './dialog.js'
 import { runTurn } from './turn.js'
 
 process.umask(0o077)
+const live = process.argv.includes('--live')
+let fullEvidence, firstPlanMs, summaryMs
 const changing = process.argv.includes('--changing')
 const phrase = changing ? '请帮我点击最右边的按钮' : '帮我把阳台的灯打开'
 let expected = changing ? null : '阳台'
@@ -29,7 +33,10 @@ const pcm = execFileSync(
   ],
   { cwd: root, timeout: 15000 },
 )
-const brain = new Brain(await readKey())
+const key = await readKey()
+const risk = new RiskPool(() => new Brain(key))
+const brain = new Brain(key)
+let frames
 const directory = await mkdtemp(join(tmpdir(), 'terra-av-'))
 const cancel = new AbortController()
 const signal = AbortSignal.any([cancel.signal, AbortSignal.timeout(120000)])
@@ -86,14 +93,14 @@ const sensorBridge = {
 const controlBridge = {
   async ask(op, args = {}) {
     if (op === 'front' || op === 'scene') return check(await bridge.ask(op))
-    assert.ok(['snapshot', 'click', 'double'].includes(op), 'Disallowed fixture operation')
+    assert.ok(['pinFrame', 'snapshot', 'click', 'double'].includes(op), 'Disallowed fixture operation')
     assert.equal(args.pid, fixture.pid)
     const current = await front()
-    if (op !== 'snapshot') {
+    if (op === 'click' || op === 'double') {
       assert.ok(current.token && current.token === args.token)
       return bridge.ask(op, { pid: fixture.pid, token: current.token, x: args.x, y: args.y })
     }
-    const frame = check(await bridge.ask('snapshot', { ...args, pid: fixture.pid }))
+    const frame = check(await bridge.ask(op, { ...args, pid: fixture.pid }))
     assert.ok(frame.token === current.token && frame.image, 'Unverified fixture snapshot')
     verifiedImage = frame.image
     return frame
@@ -108,9 +115,10 @@ const checkedBrain = {
       const input = params.audiovisual
       assert.ok(frameCount > 0 && input?.frames > 0, 'No verified live video in the first Terra plan')
       assert.ok(input.samples > 0, 'No audio samples in the first Terra plan')
-      assert.ok(typeof input.summary === 'string' && input.summary.trim(), 'Missing MiniCPM summary')
-      evidence = { frames: input.frames, samples: input.samples, summaryChars: input.summary.length }
-      log({ event: 'first_plan', ...evidence, ms: ms() })
+      assert.ok((live && input.pending) || input.summary?.trim(), 'Missing MiniCPM submission')
+      firstPlanMs = ms()
+      evidence = { frames: input.frames, samples: input.samples, summaryChars: input.summary?.length ?? 0 }
+      log({ event: 'first_plan', ...evidence, ms: firstPlanMs })
     }
     return brain.plan(params)
   },
@@ -121,22 +129,6 @@ async function run() {
   bridge.on('event', (e) => {
     if (e.event === 'recordError') abort(Error('Screen recording failed'))
   })
-  fixture = spawn('mac/bin/fixture', changing ? ['--changing'] : [], { cwd: root })
-  fixture.once('error', abort)
-  fixture.once('exit', () => abort(Error('Fixture exited')))
-  const visible = Promise.withResolvers()
-  createInterface({ input: fixture.stdout }).on('line', (line) => {
-    if (line === 'ready') visible.resolve()
-    if (line.startsWith('rightmost:')) expected = line.slice(10)
-    if (line.startsWith('hit:')) hits.push({ title: line.slice(4), ms: ms() })
-  })
-  await visible.promise
-  for (let i = 0; i < 60; i++) {
-    if (scope(await bridge.ask('scene').catch(() => null))) break
-    await sleep(50, undefined, { signal })
-  }
-  await front()
-  log({ event: 'fixture_ready' })
   const ready = Promise.withResolvers(),
     final = Promise.withResolvers()
   av = new AVInput({ bridge: sensorBridge, trace, scope })
@@ -164,7 +156,26 @@ async function run() {
   asr.once('exit', () => abort(Error('Local ASR exited')))
   await Promise.all([av.warm(), brain.warm(), ready.promise])
   log({ event: 'models_ready' })
+  fixture = spawn('mac/bin/fixture', changing ? ['--changing'] : [], { cwd: root })
+  fixture.once('error', abort)
+  fixture.once('exit', () => abort(Error('Fixture exited')))
+  const visible = Promise.withResolvers()
+  createInterface({ input: fixture.stdout }).on('line', (line) => {
+    if (line === 'ready') visible.resolve()
+    if (line.startsWith('rightmost:')) expected = line.slice(10)
+    if (line.startsWith('hit:')) hits.push({ title: line.slice(4), ms: ms() })
+  })
+  await visible.promise
+  for (let i = 0; i < 60; i++) {
+    if (scope(await bridge.ask('scene').catch(() => null))) break
+    await sleep(50, undefined, { signal })
+  }
+  await front()
+  log({ event: 'fixture_ready' })
+  frames = new FrameRing({ bridge: sensorBridge, scope, trace })
   const control = new Control({
+    frames,
+    risk,
     brain: checkedBrain,
     bridge: controlBridge,
     apps: [],
@@ -183,6 +194,7 @@ async function run() {
   // Allow the native capture pipeline to supply its initial frame before
   // playing speech, as when someone waits for the listening indicator.
   await sensorBridge.ask('videoFrame')
+  frames.start()
   const audio = Buffer.concat([pcm, Buffer.alloc(32000)])
   began = performance.now()
   const playback = async () => {
@@ -199,16 +211,31 @@ async function run() {
     signal.throwIfAborted()
     assert.equal(e.text, phrase)
     assert.ok(!localAction(e.text, []), 'Test requires a model-planned action')
+    if (live) {
+      const liveAV = av.finishLive(e, signal)
+      return Promise.all([
+        runTurn({ control, dialog: new Dialog(), goal: e.text, signal, trace, liveAV }),
+        liveAV.result.then((value) => {
+          fullEvidence = value
+          summaryMs = ms()
+        }),
+      ])
+    }
     const audiovisual = av.finish(e, signal)
     return runTurn({ control, dialog: new Dialog(), goal: e.text, signal, trace, audiovisual })
   })
   await Promise.all([playback(), turn])
   assert.ok(planCount > 0 && evidence)
-  if (changing) assert.ok(evidence.frames >= 2 && expected)
+  if (live) {
+    assert.ok(fullEvidence?.summary?.trim() && fullEvidence.samples > 0)
+    assert.ok(firstPlanMs < summaryMs, 'Planner waited for the full audiovisual summary')
+  }
+  if (changing) assert.ok((fullEvidence ?? evidence).frames >= 2 && expected)
   assert.deepEqual(
     hits.map((h) => h.title),
     [expected],
   )
+  frames.stop()
   const end = await bridge.ask('recordStop')
   recording = false
   assert.ok(
@@ -223,6 +250,9 @@ async function run() {
     videoFramesRead: frameCount,
     planCount,
     firstPlan: evidence,
+    firstPlanMs,
+    summaryMs,
+    finalFrames: fullEvidence?.frames,
     hit: hits[0].title,
     hitMs: hits[0].ms,
     afterAudioMs: Math.round(hits[0].ms - pcm.length / 32),
@@ -234,6 +264,8 @@ try {
 } finally {
   cancel.abort()
   try {
+    frames?.stop()
+    risk.close()
     brain.close()
     asr?.kill()
     if (recording) await bridge.ask('recordStop').catch(() => {})

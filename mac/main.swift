@@ -184,7 +184,7 @@ mic.onFailure = { message in emit(["event": "micError", "message": message]) }
         "bundle": f.bundleIdentifier ?? "",
       ])
     case "scene": reply(try Scene().summary)
-    case "videoFrame": recorder.videoFrame(r, completion: reply)
+    case "videoFrame", "pinFrame": recorder.videoFrame(r, completion: reply)
     case "snapshot":
       Task { @MainActor in
         do { reply(try await snapshot(r)) } catch {

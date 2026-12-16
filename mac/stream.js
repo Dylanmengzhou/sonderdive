@@ -4,8 +4,8 @@ import { navigation, permitted, norm, destination } from './navigation.js'
 const identity = (step) => step && JSON.stringify([step.op, step.appID, step.dy])
 const elapsed = (s) => Math.round(performance.now() - s.start)
 
-// One stream per physical utterance. The normal controller stays paused until
-// final. This path has no primitives for typing, pressing a key or clicking.
+// The local navigation path and the visual planner share a dispatch guard.
+// This path has no primitives for typing, pressing a key or clicking.
 export class SpeechStream {
   constructor({
     bridge,

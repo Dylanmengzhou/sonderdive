@@ -99,6 +99,7 @@ final class Chat: NSObject, NSApplicationDelegate, NSSearchFieldDelegate {
   @objc func focusSearch() {
     window.makeFirstResponder(search)
     search.selectText(nil)
+    if CommandLine.arguments.contains("--events") { emit("focused") }
   }
 
   @objc func filter() {
@@ -129,6 +130,7 @@ final class Chat: NSObject, NSApplicationDelegate, NSSearchFieldDelegate {
 
   func controlTextDidChange(_ note: Notification) {
     if note.object as? NSTextField === search {
+      if CommandLine.arguments.contains("--events") { emit("query:" + search.stringValue) }
       filter()
       return
     }

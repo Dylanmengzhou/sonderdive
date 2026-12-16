@@ -107,8 +107,8 @@ export class AVInput {
     }
   }
   capture(t) {
-    // The Swift video feed has exactly one pending read. Share a slow first
-    // frame within a turn, and never reuse that promise across two utterances.
+    // Coalesce reads within a turn, independently of the desktop observer.
+    // Never reuse a promise across two utterances.
     if (t.reading) return t.reading
     const read = (this.pending ?? Promise.resolve())
       .then(() => {

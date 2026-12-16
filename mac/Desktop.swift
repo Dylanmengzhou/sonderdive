@@ -226,6 +226,88 @@ struct Scene {
     throw Issue("当前应用没有可操作窗口")
   }
 }
+
+// Inspect the isolated window before JPEG encoding or compositing over black.
+// Both RGBA and BGRA work here: each channel is compared only with itself.
+struct FrameQuality: Equatable {
+  let uniform: Bool
+  let opaque: Bool
+  var summary: [String: Bool] { ["uniform": uniform, "opaque": opaque] }
+
+  static func measure(_ image: CGImage) throws -> FrameQuality {
+    let w = image.width, h = image.height
+    // Most captures are already 8-bit premultiplied BGRA.
+    if image.bitsPerComponent == 8, image.bitsPerPixel == 32,
+      image.bitmapInfo.contains(.byteOrder32Little), image.alphaInfo == .premultipliedFirst,
+      let data = image.dataProvider?.data, CFDataGetLength(data) >= image.bytesPerRow * h,
+      let bytes = CFDataGetBytePtr(data)
+    {
+      return withExtendedLifetime(data) {
+        measure(bytes, width: w, height: h, stride: image.bytesPerRow)
+      }
+    }
+    guard let context = CGContext(
+      data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+      space: CGColorSpaceCreateDeviceRGB(),
+      bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue),
+      let bytes = context.data
+    else { throw Issue("无法检查窗口图像") }
+    context.setBlendMode(.copy)
+    context.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+    return withExtendedLifetime(context) {
+      measure(bytes.assumingMemoryBound(to: UInt8.self), width: w, height: h, stride: w * 4)
+    }
+  }
+
+  static func measure(_ bytes: UnsafePointer<UInt8>, width: Int, height: Int, stride: Int)
+    -> FrameQuality
+  {
+    // A median background keeps a few bright or dark specks from skewing the
+    // reference. Ignore RGB hidden by zero alpha and normalize translucent edges.
+    var channels = [[Int]](repeating: [], count: 3)
+    for row in 0..<7 {
+      for col in 0..<7 {
+        let p = bytes + ((2 * row + 1) * height / 14) * stride + ((2 * col + 1) * width / 14) * 4
+        let alpha = Int(p[3])
+        for c in 0..<3 {
+          channels[c].append(alpha < 16 ? 0 : Int(p[c]) * 255 / alpha)
+        }
+      }
+    }
+    let background = channels.map { $0.sorted()[24] }
+    let r = background[0], g = background[1], b = background[2]
+    var opaque = false
+    // Count adjacent contrasting pixels in small tiles, not the percentage of
+    // the full window. Even a tiny label on an otherwise blank page matters.
+    let columns = (width + 23) / 24
+    var counts = [Int](repeating: 0, count: columns * ((height + 23) / 24))
+    var above = [Bool](repeating: false, count: width)
+    let inset = min(width, height) >= 100 ? 2 : 0
+    for y in 0..<height {
+      var left = false
+      let row = bytes + y * stride
+      for x in 0..<width {
+        let p = row + x * 4
+        let alpha = Int(p[3])
+        if alpha > 0 { opaque = true }
+        let different =
+          alpha >= 16 && x >= inset && x < width - inset && y >= inset && y < height - inset
+          && (abs(Int(p[0]) * 255 - r * alpha) >= 14 * 255
+            || abs(Int(p[1]) * 255 - g * alpha) >= 14 * 255
+            || abs(Int(p[2]) * 255 - b * alpha) >= 14 * 255)
+        if different && (left || above[x]) {
+          let tile = (y / 24) * columns + x / 24
+          counts[tile] += 1
+          if counts[tile] >= 8 { return FrameQuality(uniform: false, opaque: true) }
+        }
+        left = different
+        above[x] = different
+      }
+    }
+    return FrameQuality(uniform: true, opaque: opaque)
+  }
+}
+
 // Check both the target patch and coarse layout. Ignore unrelated blinking carets.
 func raster(_ image: CGImage, _ rect: CGRect, _ w: Int, _ h: Int) -> [UInt8] {
   guard
@@ -390,6 +472,7 @@ func stableForKey(
   return false
 }
 private var snapshotID = 0
+private var lastFromStream = false
 private var lastFocus: FocusState?
 var lastImage: CGImage? {
   didSet {
@@ -399,6 +482,64 @@ var lastImage: CGImage? {
 }
 var observed: (Scene, Int, Int)?
 var cachedWindow: SCWindow?
+
+func windowImageSize(_ bounds: CGRect, maxWidth: CGFloat = 1200, maxHeight: CGFloat = 900)
+  -> (width: Int, height: Int)
+{
+  let scale = min(1, maxWidth / bounds.width, maxHeight / bounds.height)
+  return (max(1, Int(bounds.width * scale)), max(1, Int(bounds.height * scale)))
+}
+
+// A live stream and a one-shot screenshot can otherwise choose different
+// capture resolution and color conversions for the same desktop-independent
+// window. Compare fresh samples using precisely the same pixel pipeline.
+func windowCaptureConfiguration(_ bounds: CGRect) -> SCStreamConfiguration {
+  let size = windowImageSize(bounds)
+  let config = SCStreamConfiguration()
+  config.width = size.width
+  config.height = size.height
+  config.captureResolution = .best
+  config.scalesToFit = true
+  config.preservesAspectRatio = true
+  config.pixelFormat = kCVPixelFormatType_32BGRA
+  config.colorSpaceName = CGColorSpace.sRGB
+  config.showsCursor = false
+  config.ignoreShadowsSingleWindow = true
+  config.capturesAudio = false
+  if #available(macOS 15, *) {
+    config.captureMicrophone = false
+    config.captureDynamicRange = .SDR
+  }
+  return config
+}
+
+@MainActor func snapshotJPEG(_ image: CGImage) throws -> String {
+  guard let bytes = NSBitmapImageRep(cgImage: image).representation(
+    using: .jpeg, properties: [.compressionFactor: 0.74])
+  else { throw Issue("画面编码失败") }
+  return bytes.base64EncodedString()
+}
+
+// Both entry points publish a single atomic observation. This increments
+// snapshotID even for a repeated sample, invalidating any earlier approval.
+@MainActor func commitObservation(
+  _ image: CGImage, scene: Scene, focus: FocusState?, quality: FrameQuality,
+  jpeg: String, attempts: Int, metadata: Obj
+) -> Obj {
+  observed = (scene, image.width, image.height)
+  lastFocus = focus
+  lastImage = image
+  lastFromStream = metadata["seq"] != nil
+  var data = metadata
+  data["snapshotID"] = snapshotID
+  data["attempts"] = attempts
+  data["width"] = image.width
+  data["height"] = image.height
+  data["frameQuality"] = quality.summary
+  data["image"] = jpeg
+  return data
+}
+
 @MainActor func snapshot(_ request: Obj) async throws -> Obj {
   guard CGPreflightScreenCaptureAccess() else { throw Issue("需要屏幕录制权限") }
   let s = try Scene()
@@ -415,6 +556,10 @@ var cachedWindow: SCWindow?
     result["attempts"] = attempts
     return result
   }
+  let anchored = request["originalID"] != nil
+  if !review && anchored && request["originalID"] as? Int != originalID {
+    return rejected("reference_replaced")
+  }
   if review {
     guard let expectedToken = request["token"] as? String, s.token == expectedToken else {
       return rejected("scene_changed")
@@ -425,7 +570,9 @@ var cachedWindow: SCWindow?
     guard original != nil else { return rejected("reference_unavailable") }
     guard originalFocus != nil else { return rejected("focus_unavailable") }
   }
-  if cachedWindow?.windowID != s.id || cachedWindow?.frame != s.bounds {
+  if cachedWindow?.windowID != s.id || cachedWindow?.frame != s.bounds
+    || cachedWindow?.owningApplication?.processID != s.pid
+  {
     let content = try await SCShareableContent.excludingDesktopWindows(
       true, onScreenWindowsOnly: true)
     cachedWindow = content.windows.first {
@@ -433,14 +580,7 @@ var cachedWindow: SCWindow?
     }
   }
   guard let window = cachedWindow else { throw Issue("无法捕获前台窗口") }
-  let config = SCStreamConfiguration()
-  let scale = min(1, min(1200 / s.bounds.width, 900 / s.bounds.height))
-  let width = Int(s.bounds.width * scale)
-  let height = Int(s.bounds.height * scale)
-  config.width = width
-  config.height = height
-  config.showsCursor = false
-  config.ignoreShadowsSingleWindow = true
+  let config = windowCaptureConfiguration(s.bounds)
   let filter = SCContentFilter(desktopIndependentWindow: window)
   // An approval belongs to the exact pre-review observation. Never compare two
   // consecutive retries: a changed draft would appear stable on the second try.
@@ -451,7 +591,7 @@ var cachedWindow: SCWindow?
     let wait = Double(deadline) / 1000 - (ProcessInfo.processInfo.systemUptime - start)
     if wait > 0 { try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
     if snapshotID != originalID {
-      if review { return rejected("reference_replaced") }
+      if review || anchored { return rejected("reference_replaced") }
       throw Issue("画面已被替换")
     }
     if review {
@@ -460,10 +600,19 @@ var cachedWindow: SCWindow?
       guard originalFocus?.matches(focus) == true else { return rejected("focus_changed") }
     }
     attempts += 1
-    let image = try await SCScreenshotManager.captureImage(
-      contentFilter: filter, configuration: config)
+    let image: CGImage
+    if lastFromStream && original != nil && (review || anchored) {
+      image = try await FreshWindowSample.capture(filter,config)
+    } else {
+      let sample = try await SCScreenshotManager.captureSampleBuffer(
+        contentFilter: filter, configuration: config)
+      guard let fresh = copyWindowSample(sample, width: config.width, height: config.height) else {
+        throw Issue("无法读取指定尺寸的窗口截图")
+      }
+      image = fresh
+    }
     if snapshotID != originalID {
-      if review { return rejected("reference_replaced") }
+      if review || anchored { return rejected("reference_replaced") }
       throw Issue("画面已被替换")
     }
     guard (try? Scene().token) == s.token else {
@@ -502,19 +651,9 @@ var cachedWindow: SCWindow?
       data["stable"] = matches
       data["reason"] = matches ? "match" : (targetOK ? "frame_changed" : "target_changed")
     }
-    guard
-      let bytes = NSBitmapImageRep(cgImage: image).representation(
-        using: .jpeg, properties: [.compressionFactor: 0.74])
-    else { throw Issue("画面编码失败") }
-    observed = (s, image.width, image.height)
-    lastFocus = focus
-    lastImage = image
-    data["snapshotID"] = snapshotID
-    data["attempts"] = attempts
-    data["width"] = image.width
-    data["height"] = image.height
-    data["image"] = bytes.base64EncodedString()
-    return data
+    return try commitObservation(
+      image, scene: s, focus: focus, quality: FrameQuality.measure(image),
+      jpeg: snapshotJPEG(image), attempts: attempts, metadata: data)
   }
   return rejected("sampling_exhausted")
 }
@@ -522,7 +661,8 @@ func post(_ event: CGEvent?) {
   event?.setIntegerValueField(.eventSourceUserData, value: marker)
   event?.post(tap: .cghidEventTap)
 }
-@MainActor func checkHit(_ point: CGPoint, in scene: Scene) throws {
+@discardableResult
+@MainActor func checkHit(_ point: CGPoint, in scene: Scene) throws -> AXUIElement? {
   try clearPanel(at: point)
   // A custom-rendered view may not expose AX hit testing. WindowServer can
   // still identify the frontmost window at that exact point, including overlays.
@@ -544,7 +684,7 @@ func post(_ event: CGEvent?) {
   case .cannotComplete: throw Issue("目标应用未响应辅助功能查询")
   case .notImplemented, .noValue:
     try verifyWindow()
-    return
+    return nil
   default: throw Issue("无法查询目标位置，辅助功能错误 \(result.rawValue)")
   }
   guard let element = item else { throw Issue("目标位置的辅助功能元素为空") }
@@ -554,17 +694,105 @@ func post(_ event: CGEvent?) {
   guard owner != getpid() else { throw Issue("请移开语音面板后重试") }
   guard owner == scene.pid else { throw Issue("目标位置属于其他进程，已暂停") }
   guard try Scene().token == scene.token else { throw Issue("窗口已变化，已暂停") }
+  return element
+}
+
+// Only a direct, plain text field can receive a speculative single click.
+// A selectable row or tab may also open a link or activate an app-specific
+// command. Never try to promote a nested hit to an apparently safe parent.
+private func plainSpeechField(role: String, subrole: String?, actions: [String]) -> Bool {
+  role == kAXTextFieldRole && (subrole == nil || subrole == "")
+    && actions.allSatisfy { $0 == kAXShowMenuAction }
+}
+
+@MainActor private func checkSpeechField(
+  _ hit: AXUIElement?, at point: CGPoint, in scene: Scene
+) throws {
+  let deferred = Issue("speech_target_deferred")
+  guard let hit, AXIsProcessTrusted(), CGPreflightScreenCaptureAccess(),
+    let primary = NSScreen.screens.first, scene.bounds.contains(point)
+  else { throw deferred }
+  let deadline = ProcessInfo.processInfo.systemUptime + 0.16
+  let app = AXUIElementCreateApplication(scene.pid)
+  func budget(_ element: AXUIElement) throws {
+    let remaining = deadline - ProcessInfo.processInfo.systemUptime
+    guard remaining > 0.001,
+      AXUIElementSetMessagingTimeout(element, Float(min(remaining, 0.04))) == .success
+    else { throw deferred }
+  }
+  func metadata(_ element: AXUIElement, _ key: String) throws -> CFTypeRef? {
+    try budget(element)
+    var value: CFTypeRef?
+    switch AXUIElementCopyAttributeValue(element, key as CFString, &value) {
+    case .success: return value
+    case .noValue, .attributeUnsupported: return nil
+    default: throw deferred
+    }
+  }
+  func flag(_ key: String) throws -> Bool? {
+    guard let value = try metadata(hit, key) else { return nil }
+    guard CFGetTypeID(value) == CFBooleanGetTypeID(), let flag = value as? Bool else {
+      throw deferred
+    }
+    return flag
+  }
+  guard let role = try metadata(hit, kAXRoleAttribute) as? String, role == kAXTextFieldRole else {
+    throw deferred
+  }
+  let subrole = try metadata(hit, kAXSubroleAttribute)
+  var names: CFArray?
+  try budget(hit)
+  guard subrole == nil || subrole is String,
+    AXUIElementCopyActionNames(hit, &names) == .success, let actions = names as? [String],
+    plainSpeechField(role: role, subrole: subrole as? String, actions: actions),
+    try flag(kAXEnabledAttribute) == true, try flag("AXEditable") != false,
+    try flag("AXProtectedContent") != true, try flag("AXHidden") != true,
+    try flag("AXReadOnly") != true, try flag("AXMultiline") != true
+  else { throw deferred }
+  // Inspect writability only. Do not read the value, selection or any text.
+  for key in [kAXValueAttribute, kAXFocusedAttribute] {
+    var writable: DarwinBoolean = false
+    try budget(hit)
+    guard AXUIElementIsAttributeSettable(hit, key as CFString, &writable) == .success,
+      writable.boolValue
+    else { throw deferred }
+  }
+  guard let window = try metadata(hit, kAXWindowAttribute),
+    CFGetTypeID(window) == AXUIElementGetTypeID(),
+    let focused = try metadata(app, kAXFocusedWindowAttribute), CFEqual(window, focused)
+  else { throw deferred }
+  let owner = window as! AXUIElement
+  var origin = CGPoint.zero, size = CGSize.zero
+  var pid: pid_t = 0
+  guard AXUIElementGetPid(owner, &pid) == .success, pid == scene.pid,
+    let position = try metadata(owner, kAXPositionAttribute),
+    let dimensions = try metadata(owner, kAXSizeAttribute),
+    CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(dimensions) == AXValueGetTypeID(),
+    AXValueGetValue(position as! AXValue, .cgPoint, &origin),
+    AXValueGetValue(dimensions as! AXValue, .cgSize, &size),
+    abs(origin.x - scene.bounds.minX) <= 1, abs(origin.y - scene.bounds.minY) <= 1,
+    abs(size.width - scene.bounds.width) <= 1, abs(size.height - scene.bounds.height) <= 1
+  else { throw deferred }
+  var again: AXUIElement?
+  try budget(app)
+  let cocoa = CGPoint(x: point.x, y: primary.frame.maxY - point.y)
+  guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &again) == .success,
+    let again, CFEqual(hit, again),
+    NSWindow.windowNumber(at: cocoa, belowWindowWithWindowNumber: 0) == Int(scene.id),
+    try Scene().token == scene.token, ProcessInfo.processInfo.systemUptime <= deadline
+  else { throw deferred }
 }
 // Speculative navigation has one permitted mutation: AXFocused = true.
 // Never inspect a field's value, its selected text, or its label.
 @MainActor private func focusSearch(in scene: Scene) throws -> Obj {
-  let deadline = ProcessInfo.processInfo.systemUptime + 0.15
+  let deadline = ProcessInfo.processInfo.systemUptime + 0.320
+  var stepLimit = 0.025
   let limit = 320
   let app = AXUIElementCreateApplication(scene.pid)
   func budget(_ element: AXUIElement) throws {
     let remaining = deadline - ProcessInfo.processInfo.systemUptime
     guard remaining > 0.001 else { throw Issue("scan_timeout") }
-    guard AXUIElementSetMessagingTimeout(element, Float(min(remaining, 0.025))) == .success
+    guard AXUIElementSetMessagingTimeout(element, Float(min(remaining, stepLimit))) == .success
     else { throw Issue("ax_unavailable") }
   }
   func metadata(_ e: AXUIElement, _ key: String) throws -> CFTypeRef? {
@@ -702,6 +930,7 @@ func post(_ event: CGEvent?) {
       else { throw Issue("another_editor") }
     }
   }
+  stepLimit = 0.120
   let current = try metadata(app, kAXFocusedUIElementAttribute)
   let already = try searchFocused(current)
   if !already {
@@ -720,13 +949,16 @@ func post(_ event: CGEvent?) {
     }
     guard try Scene().token == scene.token else { throw Issue("window_changed") }
     try budget(field)
-    guard
-      AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
-        == .success
-    else { throw Issue("focus_failed") }
+    // A timed-out AX write may already have reached the app. Do not repeat
+    // the mutation. A bounded readback must prove the resulting focus.
+    let result = AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    guard result == .success || result == .cannotComplete || result == .failure else {
+      throw Issue("focus_failed")
+    }
   }
-  guard let focused = ax(app, kAXFocusedUIElementAttribute), try searchFocused(focused),
+  guard let focused = try metadata(app, kAXFocusedUIElementAttribute), try searchFocused(focused),
     try metadata(focused as! AXUIElement, kAXFocusedAttribute) as? Bool == true,
+    let focusedWindow = try metadata(app, kAXFocusedWindowAttribute), CFEqual(focusedWindow, window),
     try Scene().token == scene.token
   else { throw Issue("focus_unverified") }
   return ["focused": true, "alreadyFocused": already]
@@ -734,6 +966,7 @@ func post(_ event: CGEvent?) {
 
 @MainActor func execute(_ req: Obj) throws -> Obj {
   let op = req["op"] as? String
+  let speechClick = (op == "click" || op == "double") && req["duringSpeech"] as? Bool == true
   let pid: pid_t
   do {
     guard AXIsProcessTrusted() else { throw Issue("需要辅助功能权限") }
@@ -746,7 +979,9 @@ func post(_ event: CGEvent?) {
     } else if op == "focusSearch" {
       throw Issue("missing_token")
     }
-  } catch  where op == "focusSearch" {
+  } catch where speechClick {
+    throw Issue("speech_target_deferred")
+  } catch where op == "focusSearch" {
     return ["focused": false, "reason": (error as? Issue)?.reason ?? "ax_unavailable"]
   }
   switch op {
@@ -756,11 +991,17 @@ func post(_ event: CGEvent?) {
   case "click", "double":
     guard let (s, w, h) = observed, req["token"] as? String == s.token, let x = req["x"] as? Int,
       let y = req["y"] as? Int, (0..<w).contains(x), (0..<h).contains(y)
-    else { throw Issue("坐标失效") }
+    else { throw Issue(speechClick ? "speech_target_deferred" : "坐标失效") }
     let pt = CGPoint(
       x: s.bounds.minX + CGFloat(x) * s.bounds.width / CGFloat(w),
       y: s.bounds.minY + CGFloat(y) * s.bounds.height / CGFloat(h))
-    try checkHit(pt, in: s)
+    do {
+      if speechClick && op != "click" { throw Issue("speech_target_deferred") }
+      let hit = try checkHit(pt, in: s)
+      if speechClick { try checkSpeechField(hit, at: pt, in: s) }
+    } catch where speechClick {
+      throw Issue("speech_target_deferred")
+    }
     post(
       CGEvent(
         mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left))
