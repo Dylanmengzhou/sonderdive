@@ -4,21 +4,20 @@ use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    io,
-    os::fd::AsRawFd,
-    path::Path,
-    process::Stdio,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
+#[cfg(unix)]
+use std::{io, os::fd::AsRawFd, path::Path, process::Stdio};
+use tokio::sync::{mpsc, oneshot};
+#[cfg(unix)]
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
     process::Command,
-    sync::{mpsc, oneshot},
     task::JoinHandle,
 };
 
@@ -54,6 +53,22 @@ impl Bridge {
             rx,
         )
     }
+    // The Windows host runs the planner in-process. Only the trusted
+    // native worker may submit replies to this channel.
+    #[cfg(windows)]
+    pub fn local() -> (Self, mpsc::UnboundedReceiver<Value>) {
+        Self::channel()
+    }
+
+    #[cfg(windows)]
+    pub fn reply(&self, value: Value) {
+        if let Some(id) = value["id"].as_u64()
+            && let Some(sender) = self.replies.lock().unwrap().remove(&id)
+        {
+            let _ = sender.send(value);
+        }
+    }
+    #[cfg(unix)]
     pub fn spawn(
         path: &Path,
         quiet: bool,
@@ -103,6 +118,7 @@ impl Bridge {
 
     /// Finder launches the Swift UI. The Rust helper uses private, inherited
     /// sockets, so no listening port or shared socket file is needed.
+    #[cfg(unix)]
     pub fn attach(
         control: UnixStream,
         mic: UnixStream,
@@ -113,6 +129,7 @@ impl Bridge {
         (bridge, rx, drained)
     }
 
+    #[cfg(unix)]
     fn connect(
         mut input: impl tokio::io::AsyncWrite + Unpin + Send + 'static,
         output: impl tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -207,7 +224,7 @@ impl Bridge {
             }
             let result = tokio::time::timeout(Duration::from_millis(ms), rx)
                 .await
-                .map_err(|_| anyhow!("Mac 操作超时"))?
+                .map_err(|_| anyhow!("本机操作超时"))?
                 .map_err(|_| anyhow!("原生窗口已关闭"))?;
             if let Some(err) = result["error"].as_str() {
                 bail!("{}", err)

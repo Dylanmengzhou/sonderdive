@@ -6,13 +6,17 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::Utc;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::{
-    fs::{self, File, OpenOptions, Permissions},
-    io::{BufRead, BufReader, Write},
+    fs::Permissions,
     os::unix::{
         ffi::OsStrExt,
-        fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     },
+};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -73,6 +77,34 @@ fn scrub(v: &mut Value, secrets: &[String]) {
         _ => {}
     }
 }
+#[cfg(windows)]
+pub fn available_space(path: &Path) -> std::io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut bytes = 0;
+    // SAFETY: NUL-terminated directory, one live writable output, others optional.
+    if unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut bytes,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(bytes)
+}
+#[cfg(windows)]
+pub fn ensure_space(path: &Path) -> Result<()> {
+    ensure!(
+        available_space(path)? >= 1 << 30,
+        "磁盘可用空间不足 1 GiB，已停止录制"
+    );
+    Ok(())
+}
+#[cfg(unix)]
 pub fn ensure_space(path: &Path) -> Result<()> {
     let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
     // SAFETY: statvfs writes a complete structure on success, path is NUL terminated.
@@ -92,19 +124,35 @@ pub fn ensure_space(path: &Path) -> Result<()> {
 fn private_dir(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir)?;
     let m = fs::symlink_metadata(dir)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            m.is_dir() && m.file_attributes() & 0x400 == 0,
+            "本地录制目录不安全"
+        );
+    }
+    #[cfg(unix)]
     ensure!(
         m.is_dir() && m.uid() == unsafe { libc::getuid() },
         "本地录制目录不安全"
     );
+    #[cfg(unix)]
     fs::set_permissions(dir, Permissions::from_mode(0o700))?;
     Ok(())
 }
 fn create(path: PathBuf) -> std::io::Result<File> {
-    OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(path)
+    let mut opts = OpenOptions::new();
+    #[cfg(unix)]
+    opts.mode(0o600);
+    opts.create_new(true).write(true).open(path)
+}
+fn update_header(mut file: &File, bytes: u32) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&wav(bytes))?;
+    file.seek(SeekFrom::End(0))?;
+    Ok(())
 }
 pub(crate) fn wav(n: u32) -> [u8; 44] {
     let mut h =
@@ -164,14 +212,14 @@ impl Archive {
         let file = self.mic.as_mut().unwrap();
         file.write_all(data)?;
         if self.bytes / 32000 != bytes as u32 / 32000 {
-            file.write_all_at(&wav(bytes as u32), 0)?;
+            update_header(file, bytes as u32)?;
         }
         self.bytes = bytes as u32;
         Ok(())
     }
     fn finish(mut self) -> Result<PathBuf> {
         if let Some(mic) = self.mic.take() {
-            mic.write_all_at(&wav(self.bytes), 0)?;
+            update_header(&mic, self.bytes)?;
         }
         drop(self.events);
         let mut events = vec![];
@@ -205,17 +253,26 @@ impl Writer {
         {
             fs::rename(&path, self.root.join("voice.1.jsonl"))?;
         }
-        let mut file = OpenOptions::new()
-            .append(true)
-            .create(true)
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        options
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .mode(0o600)
-            .open(path)?;
+            .mode(0o600);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+        }
+        let mut file = options.append(true).create(true).open(path)?;
         let m = file.metadata()?;
+        #[cfg(windows)]
+        ensure!(m.is_file(), "语音日志文件不安全");
+        #[cfg(unix)]
         ensure!(
             m.is_file() && m.uid() == unsafe { libc::getuid() } && m.nlink() == 1,
             "语音日志文件不安全"
         );
+        #[cfg(unix)]
         if m.mode() & 0o777 != 0o600 {
             file.set_permissions(Permissions::from_mode(0o600))?
         }

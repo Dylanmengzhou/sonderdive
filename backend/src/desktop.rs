@@ -514,6 +514,12 @@ impl Desktop {
                     && (self.computer.active() || self.computer.dialog.turns > 0) =>
             {
                 let active = self.computer.active();
+                // Changes outside a running turn invalidate the old screen context.
+                // On Windows they must not cancel idle speech or report a takeover.
+                if cfg!(windows) && !active {
+                    self.computer.dialog.manual();
+                    return;
+                }
                 self.ignored = true;
                 self.computer.cancel("manual");
                 self.av.cancel("manual");
@@ -521,14 +527,29 @@ impl Desktop {
                     s.cancel_turn();
                 }
                 if self.computer.dialog.manual() || active {
-                    self.log.event(json!({"event":"manual"}));
+                    let mut record = json!({"event":"manual"});
+                    if let Some(source @ ("keyboard" | "button" | "wheel")) =
+                        event["source"].as_str()
+                    {
+                        record["source"] = json!(source);
+                    }
+                    self.log.event(record);
                     self.show("notice", "已接管 · 保留上下文，可以接着说", "");
                 }
             }
             "replay" if self.phase == Phase::Idle => {
                 if let Some(path) = self.log.latest() {
                     tokio::spawn(async move {
-                        let _ = Command::new("/usr/bin/open").arg(path).status().await;
+                        #[cfg(unix)]
+                        let mut open = Command::new("/usr/bin/open");
+                        #[cfg(windows)]
+                        let mut open = Command::new(
+                            std::path::PathBuf::from(
+                                std::env::var_os("WINDIR").unwrap_or_default(),
+                            )
+                            .join("explorer.exe"),
+                        );
+                        let _ = open.arg(path).status().await;
                     });
                 } else {
                     self.show("notice", "还没有回放 · 暂停语音后自动生成", "");
@@ -540,12 +561,21 @@ impl Desktop {
 }
 
 pub async fn run(bridge: Bridge, mut native: mpsc::Receiver<Native>, root: PathBuf) -> Result<()> {
+    #[cfg(unix)]
     use tokio::signal::unix::{SignalKind, signal};
+    #[cfg(unix)]
     let (mut term, mut hup, mut interrupt) = (
         signal(SignalKind::terminate())?,
         signal(SignalKind::hangup())?,
         signal(SignalKind::interrupt())?,
     );
+    let shutdown = async move {
+        #[cfg(unix)]
+        tokio::select! { _=term.recv()=>{}, _=hup.recv()=>{}, _=interrupt.recv()=>{} }
+        #[cfg(windows)]
+        std::future::pending::<()>().await;
+    };
+    tokio::pin!(shutdown);
     let (mut exiting, mut closed) = (false, false);
     let (errors, mut failures) = mpsc::unbounded_channel();
     let log = Log::new(root, vec![], errors)?;
@@ -586,9 +616,7 @@ pub async fn run(bridge: Bridge, mut native: mpsc::Receiver<Native>, root: PathB
     loop {
         tokio::select! {
             biased;
-            _=term.recv()=>exiting=true,
-            _=hup.recv()=>exiting=true,
-            _=interrupt.recv()=>exiting=true,
+            _=&mut shutdown, if !exiting=>exiting=true,
             n=native.recv(),if !closed=>match n{
                 None|Some(Native::Closed)=>{closed=true;exiting=true;}
                 Some(Native::Event(e)) if e["event"]=="quit"=>exiting=true,
@@ -688,6 +716,34 @@ mod tests {
             release: None,
         };
         (app, rx, ops)
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_manual_input_only_interrupts_active_turns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _, calls) = setup(&tmp, json!({}));
+        app.phase = Phase::Listening;
+        app.computer.dialog.turns = 1;
+        let click = json!({"event":"takeover", "source":"button"});
+        app.control(click.clone());
+        assert!(!app.ignored);
+        app.computer.begin(2);
+        assert!(app.computer.active());
+        app.control(click.clone());
+        assert!(app.ignored);
+        assert!(!app.computer.active());
+        app.control(click);
+        tokio::task::yield_now().await;
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|v| v["phase"] == "notice")
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]

@@ -159,6 +159,26 @@ enum ModelSettingsTest {
     _ = try store.save(local, replacement: "", activate: true, forget: true)
     try check(try wire()["apiKey"] as? String == "" && keys.isEmpty)
     try check(try store.remove(local.id) == ModelLibrary())
+
+    // Exercise the webview DTO separately from the private worker profile.
+    func command(_ payload: [String: Any]) throws -> ModelLibrary {
+      let message = try JSONSerialization.data(withJSONObject: payload)
+      let reply = try SettingsCommand.perform(message, in: store)
+      try check(!String(decoding: reply, as: UTF8.self).contains("secret-"))
+      return try JSONDecoder().decode(ModelLibrary.self, from: reply)
+    }
+    reads.removeAll()
+    let entry = try JSONSerialization.jsonObject(with: JSONEncoder().encode(first))
+    let created = try command([
+      "op": "save", "entry": entry, "replacement": "secret-fixture", "activate": true,
+    ])
+    try check(created.current?.hasKey == true)
+    try check(try command(["op": "load"]) == created)
+    try check(try command(["op": "save", "entry": entry, "activate": true]) == created)
+    try check(keys[first.account] == "secret-fixture")
+    try check((try? command(["op": "modelProfile"])) == nil && reads.isEmpty)
+    try check(try command(["op": "remove", "id": first.id.uuidString]) == ModelLibrary())
+    try check(keys.isEmpty)
     print("ModelSettingsTest passed")
   }
 }

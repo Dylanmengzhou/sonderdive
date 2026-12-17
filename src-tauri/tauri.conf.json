@@ -1,0 +1,26 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Terra",
+  "identifier": "local.terra.desktop",
+  "version": "2.0.3",
+  "build": { "frontendDist": "../desktop" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self'; style-src 'self'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'",
+      "capabilities": [
+        {
+          "identifier": "terra-windows",
+          "windows": ["models", "permissions", "downloads", "panel", "updates"],
+          "permissions": ["core:event:allow-listen","core:event:allow-unlisten","core:window:allow-start-dragging"]
+        }
+      ]
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": ["icons/icon.png", "icons/icon.ico"],
+    "macOS": { "minimumSystemVersion": "26.0" }
+  }
+}

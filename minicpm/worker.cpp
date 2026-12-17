@@ -101,13 +101,21 @@ int main(int argc,char **argv) {
     params.apm_model=root+"/audio/MiniCPM-o-4_5-audio-F16.gguf";
     params.n_parallel=1;
     params.n_ctx=4096;
+#ifdef _WIN32
+    params.n_gpu_layers=0;
+#else
     params.n_gpu_layers=99;
+#endif
     params.n_predict=desktop?40:128;
     params.cpuparams.n_threads=4;
     params.cpuparams_batch.n_threads=4;
     params.sampling.temp=0.0f;
     params.sampling.seed=17;
+#ifdef _WIN32
+    auto *c=omni_init(&params,2,false,"",0,"cpu",false,nullptr,nullptr,"./out");
+#else
     auto *c=omni_init(&params,2,false,"",-1,"gpu:0",false,nullptr,nullptr,"./out");
+#endif
     if (!c || !c->ctx_audio || !c->ctx_vision || !c->ctx_llama) return 4;
     if (desktop) {
         // Trigger Metal pipeline compilation before the user starts talking.

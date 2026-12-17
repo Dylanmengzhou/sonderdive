@@ -1,8 +1,8 @@
 import AppKit
 import Darwin
 
-/// Swift is the macOS application's principal process. The worker has private
-/// control and audio sockets and is never handed a listening network port.
+/// The Tauri process and its worker use private control and audio sockets.
+/// Neither endpoint listens on a network port.
 final class WorkerLink {
   let control: FileHandle
   let audio: FileHandle
@@ -32,7 +32,8 @@ final class WorkerLink {
   // Do not load model workers while first-run setup is incomplete.
   func start() throws {
     guard let (worker, sink) = endpoints else { return }
-    let executable = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/terra-backend")
+    let executable = devRoot?.appendingPathComponent("backend/target/release/terra-backend")
+      ?? Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/terra-backend")
     // Move both sources above 4 before mapping to 3/4. This also works when
     // Finder supplies no open file descriptors except the standard streams.
     let ctl = fcntl(worker.fileDescriptor, F_DUPFD_CLOEXEC, 5)
@@ -65,7 +66,10 @@ final class WorkerLink {
     ]
     let env = variables.map { strdup($0) }
     defer { for value in env { free(value) } }
-    try check(posix_spawn(&pid, executable.path, &actions, &attrs, [path, nil], env + [nil]))
+    let mode = strdup("--attached-dev")
+    defer { free(mode) }
+    let arguments = devRoot == nil ? [path, nil] : [path, mode, nil]
+    try check(posix_spawn(&pid, executable.path, &actions, &attrs, arguments, env + [nil]))
     endpoints = nil
     let child = pid
     DispatchQueue.global(qos: .utility).async {
@@ -75,7 +79,7 @@ final class WorkerLink {
 }
 
 @MainActor
-final class TerraAppDelegate: NSObject, NSApplicationDelegate {
+final class MacSession: NSObject {
   private let hud: VoicePanel
   private var closing = false
   private var finished = false
@@ -93,7 +97,7 @@ final class TerraAppDelegate: NSObject, NSApplicationDelegate {
       name: NSWorkspace.didActivateApplicationNotification, object: nil)
   }
   @objc private func permissionWindowResigned(_ note: Notification) {
-    guard note.object is PermissionWindow || note.object is ModelWindow else { return }
+    guard let window = note.object as? NSWindow, window.canBecomeKey else { return }
     DispatchQueue.main.async { self.restoreTarget() }
   }
   @objc private func rememberApp(_ note: Notification) {
@@ -103,41 +107,31 @@ final class TerraAppDelegate: NSObject, NSApplicationDelegate {
       previous = app
     }
   }
-  private func restoreTarget() {
+  func restoreTarget() {
     guard !closing && !finished, NSApp.isActive, NSApp.keyWindow == nil,
       let previous, !previous.isTerminated, previous.processIdentifier != getpid()
     else { return }
     NSApp.yieldActivation(to: previous)
     previous.activate()
   }
-  func applicationDidBecomeActive(_ notification: Notification) {
-    DispatchQueue.main.async { self.restoreTarget() }
-  }
-  func applicationDidFinishLaunching(_ notification: Notification) {
-    let bar = NSMenu()
-    let application = NSMenuItem()
-    let menu = NSMenu(title: "Terra")
-    menu.addItem(
-      withTitle: "关于 Terra", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
-      keyEquivalent: "")
-    menu.addItem(.separator())
-    menu.addItem(withTitle: "显示控制面板", action: #selector(reveal), keyEquivalent: "0").target = self
-    menu.addItem(withTitle: "模型设置…", action: #selector(modelSettings), keyEquivalent: ",").target =
-      self
-    menu.addItem(withTitle: "打开日志文件夹", action: #selector(logs), keyEquivalent: "").target = self
-    menu.addItem(withTitle: "打开回放文件夹", action: #selector(recordings), keyEquivalent: "").target =
-      self
-    menu.addItem(.separator())
-    menu.addItem(
-      withTitle: "退出 Terra", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-    application.submenu = menu
-    bar.addItem(application)
-    NSApp.mainMenu = bar
+  func start() {
+    // Tao owns the app delegate. Supply the optional Dock menu only when
+    // it has no implementation, without replacing Tao's lifecycle methods.
+    if let delegate = NSApp.delegate {
+      let selector = NSSelectorFromString("applicationDockMenu:")
+      if !delegate.responds(to: selector) {
+        let menu: @convention(block) (AnyObject, NSApplication) -> NSMenu = { [weak self] _, _ in
+          self?.dockMenu() ?? NSMenu()
+        }
+        class_addMethod(type(of: delegate), selector, imp_implementationWithBlock(menu), "@@:@")
+      }
+    }
     hud.showPanel()
     permissions.start()
-    if permissions.ready { restoreTarget() }
+    DispatchQueue.main.async { self.restoreTarget() }
   }
-  func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+
+  private func dockMenu() -> NSMenu {
     let menu = NSMenu()
     menu.addItem(withTitle: "显示控制面板", action: #selector(reveal), keyEquivalent: "").target = self
     menu.addItem(withTitle: "模型设置…", action: #selector(modelSettings), keyEquivalent: ",").target =
@@ -149,40 +143,30 @@ final class TerraAppDelegate: NSObject, NSApplicationDelegate {
   }
   @objc private func modelSettings() { panelAction("models") }
   @objc private func logs() { panelAction("logs") }
-  @objc private func recordings() {
-    let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
-      "Library/Application Support/Terra")
-    let folder = root.appendingPathComponent("recordings")
-    NSWorkspace.shared.open(FileManager.default.fileExists(atPath: folder.path) ? folder : root)
+  @objc func recordings() {
+    let folder = logRoot.appendingPathComponent("recordings")
+    NSWorkspace.shared.open(FileManager.default.fileExists(atPath: folder.path) ? folder : logRoot)
   }
-  @objc private func reveal() {
+  @objc func reveal() {
     guard !closing && !finished else { return }
     hud.showPanel()
     guard permissions.refresh(requested: true).ready else { return }
     // Keep the user's previous app as the keyboard and computer-control target.
     DispatchQueue.main.async { self.restoreTarget() }
   }
-  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
-  {
-    reveal()
-    return false
-  }
-  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+  func quit() {
+    guard !closing && !finished else { return }
+    closing = true
     permissions.stop()
-    if finished || !link.started { return .terminateNow }
-    if !closing {
-      closing = true
-      cancelComputerInput()
-      emit(["event": "quit"])
-    }
-    // Allow the recorder and the Rust archive writer to finish the replay.
-    return .terminateLater
+    if !link.started { end(); return }
+    cancelComputerInput()
+    emit(["event": "quit"])
   }
   func end(_ failure: String? = nil) {
     guard !finished else { return }
     finished = true
     if let failure, !closing { Self.alert(failure) }
-    if closing { NSApp.reply(toApplicationShouldTerminate: true) } else { NSApp.terminate(nil) }
+    postToDesktop("quit")
   }
   static func alert(_ message: String) {
     NSApp.activate(ignoringOtherApps: true)

@@ -1,0 +1,15 @@
+Terra Windows x64 test build
+
+Runtime components and sources
+- Python 3.12.10, https://www.python.org/ (runtime/LICENSE.txt)
+- Tauri, https://github.com/tauri-apps/tauri
+- WebView2, https://developer.microsoft.com/microsoft-edge/webview2/
+- sherpa-onnx and ONNX Runtime, https://github.com/k2-fsa/sherpa-onnx and https://github.com/microsoft/onnxruntime
+- MiniCPM worker built against https://github.com/OpenBMB/llama.cpp-omni/tree/a64932ec615e1463158129feaf2f0752d0c07a2e
+- NumPy, Pillow and Python/WinRT, with licenses in runtime/*.dist-info
+- FFmpeg is a separate executable from https://pypi.org/project/imageio-ffmpeg/0.8.2/
+  See https://ffmpeg.org/ and https://github.com/imageio/imageio-ffmpeg for sources and build information.
+
+Terra downloads model data from GitHub (k2-fsa/sherpa-onnx) and Hugging Face
+(openbmb/MiniCPM-o-4_5-gguf) on first use. Model files and credentials are
+not part of the setup executable.

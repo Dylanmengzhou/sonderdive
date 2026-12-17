@@ -1,0 +1,365 @@
+import AVFoundation
+import AppKit
+
+func emit(_ value: Obj) {
+  #if TERRA_APP
+    guard link.started else { return }
+  #endif
+  guard var bytes = try? JSONSerialization.data(withJSONObject: value) else { return }
+  bytes.append(10)
+  try? commandOutput.write(contentsOf: bytes)
+}
+#if TERRA_APP
+  var previousApplication: NSRunningApplication?
+#endif
+let app = NSApplication.shared
+let recorder = MainActor.assumeIsolated { Recorder() }
+#if TERRA_APP
+  let quiet = false
+#else
+  let quiet = CommandLine.arguments.contains("--quiet")
+#endif
+// Avoid two live listeners posting duplicate events. The test bridge is headless.
+var instance: Int32 = -1
+#if TERRA_APP
+  var link: WorkerLink!
+  var commandOutput: FileHandle { link.control }
+  let mic = Mic(output: link.audio)
+  private var modelWindow: TauriModelWindow?
+#else
+  let commandOutput = FileHandle.standardOutput
+  let mic = Mic()
+  private var modelWindow: ModelWindow?
+#endif
+private var openingModels = false
+private let screenTextQueue = DispatchQueue(label: "local.terra.screen-text", qos: .userInitiated)
+
+@MainActor private func showModels(_ message: String? = nil) {
+  openingModels = false
+  if modelWindow?.isVisible != true {
+    #if TERRA_APP
+      modelWindow = TauriModelWindow(message: message)
+    #else
+      modelWindow = ModelWindow(settings: ModelSettings(), message: message)
+    #endif
+  }
+  modelWindow?.reveal()
+}
+
+@MainActor func panelAction(_ event: String) {
+  #if TERRA_APP
+    if event == "updates" {
+      postToDesktop("updates", ["show": true])
+      return
+    }
+    if event == "quit" {
+      lifecycle.quit()
+      return
+    }
+  #endif
+  if event == "logs" {
+    #if TERRA_APP
+      let root = logRoot
+    #else
+      let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        .appendingPathComponent(".debug")
+    #endif
+    try? FileManager.default.createDirectory(
+      at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    NSWorkspace.shared.open(root)
+    return
+  }
+  if event == "models" {
+    if modelWindow?.isVisible == true {
+      showModels()
+      return
+    }
+    #if TERRA_APP
+      if !link.started {
+        showModels()
+        return
+      }
+    #endif
+    // Wait for the recorder to flush before displaying a key entry field.
+    openingModels = true
+    cancelComputerInput()
+    emit(["event": "models"])
+    return
+  }
+  if event == "toggle", openingModels || modelWindow?.isVisible == true {
+    modelWindow?.reveal()
+    return
+  }
+  if event == "permissions" {
+    permissions.refresh(requested: true)
+    return
+  }
+  if event == "toggle", !permissions.refresh(requested: true).ready { return }
+  cancelComputerInput()
+  emit(["event": event])
+}
+
+let panel: VoicePanel = MainActor.assumeIsolated {
+  let panel = VoicePanel { event in panelAction(event) }
+  #if !TERRA_APP
+    if !quiet { panel.showPanel() }
+  #endif
+  return panel
+}
+
+let permissions: PermissionController = MainActor.assumeIsolated {
+  PermissionController { state, wasReady in
+    panel.setPermissionBlocked(!state.ready)
+    if wasReady && !state.ready {
+      cancelComputerInput()
+      mic.stop()
+      recorder.stop { _ in }
+    }
+    #if TERRA_APP
+      if state.ready && !link.started {
+        do { try link.start() } catch {
+          lifecycle.end("无法启动 Terra 后端，请检查应用是否完整。")
+          return
+        }
+      }
+    #endif
+    var message = state.fields
+    message["event"] = "permission_change"
+    emit(message)
+  }
+}
+
+#if TERRA_APP
+  let lifecycle = MainActor.assumeIsolated {
+    MacSession(panel, previous: previousApplication)
+  }
+  @MainActor func modelsClosed() {
+    modelWindow = nil
+    lifecycle.restoreTarget()
+  }
+  @MainActor func reopen() {
+    if modelWindow?.isVisible == true { modelWindow?.reveal() }
+    else { lifecycle.reveal() }
+  }
+#endif
+
+// The independent window capture does not include our HUD. Keep the stop button
+// available by moving it to the opposite edge before hit testing the actual point.
+@MainActor func clearPanel(at point: CGPoint) throws {
+  guard panel.isVisible, let primary = NSScreen.screens.first else { return }
+  let p = CGPoint(x: point.x, y: primary.frame.maxY - point.y)
+  let frame = panel.frame
+  guard frame.insetBy(dx: -2, dy: -2).contains(p) else { return }
+  guard let visible = panel.screen?.visibleFrame else { throw Issue("无法定位语音面板所在屏幕") }
+  let x = min(max(frame.minX, visible.minX), visible.maxX - frame.width)
+  let edges = [visible.minY + 12, visible.maxY - frame.height - 12]
+  let choices = edges.map { NSRect(origin: CGPoint(x: x, y: $0), size: frame.size) }
+  guard
+    let next = choices.first(where: {
+      visible.contains($0) && !$0.insetBy(dx: -2, dy: -2).contains(p)
+    })
+  else { throw Issue("请将语音面板移出目标区域") }
+  panel.setFrame(next, display: true, animate: false)
+}
+
+var monitor: Any?
+@MainActor func route(_ r: Obj) {
+  let id = r["id"] as? Int ?? 0
+  func reply(_ obj: Obj) {
+    var msg = obj
+    msg["id"] = id
+    emit(msg)
+  }
+  do {
+    switch r["op"] as? String {
+    case "status":
+      panel.update(r)
+      if !panel.permissionBlocked, panel.isVisible, r["phase"] as? String == "result",
+        let text = r["text"] as? String
+      {
+        panel.reply.present(
+          text, layout: r["layout"] as? Obj, avoiding: panel.frame,
+          snapshot: { await recorder.replySnapshot() },
+          placed: { frame, display, anchored, analyzed in
+            emit([
+              "event": "reply_placed", "displayID": display, "anchored": anchored,
+              "analyzed": analyzed, "bounds": [frame.minX, frame.minY, frame.width, frame.height],
+            ])
+          })
+      }
+      return
+    case "openModels" where !quiet:
+      showModels(r["message"] as? String)
+    case "modelProfile" where !quiet:
+      guard permissions.ready, !openingModels, modelWindow?.isVisible != true else {
+        reply(["error": "请先完成设置"])
+        return
+      }
+      Task { @MainActor in
+        do {
+          let profile = try await Task.detached(priority: .userInitiated) {
+            try ModelSettings().profile()
+          }.value
+          reply(profile)
+        } catch {
+          reply(["error": error.localizedDescription])
+        }
+      }
+    case "screenText" where !quiet:
+      guard permissions.ready, let jpeg = r["jpeg"] as? String else { throw Issue("无法读取屏幕文字") }
+      screenTextQueue.async {
+        let items = try? ScreenText.recognize(jpeg)
+        DispatchQueue.main.async {
+          if let items { reply(["items": items]) } else { reply(["error": "本机屏幕文字识别失败"]) }
+        }
+      }
+    case "permissions":
+      if quiet {
+        var fields = TerraAccess.current().fields
+        fields.removeValue(forKey: "enforceAll")
+        reply(fields)
+      } else {
+        reply(permissions.refresh().fields)
+      }
+    case "request" where !quiet:
+      permissions.refresh(requested: true)
+      reply([:])
+    case "request":
+      if !AXIsProcessTrusted() {
+        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+      }
+      if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
+      reply([:])
+    case "catalog" where quiet: reply(["apps": catalog()])
+    case "front":
+      let f = try foreground()
+      reply([
+        "pid": Int(f.processIdentifier), "app": f.localizedName ?? "",
+        "bundle": f.bundleIdentifier ?? "",
+      ])
+    case "computerFrame":
+      guard quiet || permissions.ready else { throw Issue("Terra 权限不足") }
+      recorder.computerFrame(r, completion: reply)
+    case "cancelComputer":
+      cancelComputerInput()
+      reply([:])
+    case "computer":
+      guard quiet || permissions.ready else { throw Issue("Terra 权限不足") }
+      let epoch = computerInputEpoch
+      Task { @MainActor in
+        panel.reply.beginInput()
+        defer { panel.reply.endInput() }
+        do { reply(try await computerInput(r, epoch: epoch)) } catch {
+          reply(["error": (error as? Issue)?.reason ?? "电脑输入失败"])
+        }
+      }
+    case "scene" where quiet: reply(try Scene().summary)
+    case "videoFrame" where quiet, "pinFrame" where quiet: recorder.videoFrame(r, completion: reply)
+    case "snapshot" where quiet:
+      Task { @MainActor in
+        do { reply(try await snapshot(r)) } catch {
+          reply(["error": (error as? Issue)?.reason ?? "无法捕获前台窗口"])
+        }
+      }
+    case "open" where quiet: try launch(r["appID"] as? String ?? "", answer: reply)
+    case "recordStart":
+      guard quiet || permissions.refresh().ready else { throw Issue("Terra 权限不足") }
+      guard let directory = r["directory"] as? String else { throw Issue("录屏路径缺失") }
+      recorder.start(directory: directory, completion: reply)
+    case "recordStop":
+      recorder.stop(completion: reply)
+    case "listen":
+      guard quiet || permissions.refresh().ready else { throw Issue("Terra 权限不足") }
+      mic.start { error in if let err = error { reply(["error": err]) } else { reply(["ok": true]) }
+      }
+    case "forget":
+      lastImage = nil
+      observed = nil
+      reply([:])
+    case "mute":
+      cancelComputerInput()
+      lastImage = nil
+      observed = nil
+      mic.stop()
+      reply([:])
+    case "exit":
+      cancelComputerInput()
+      mic.stop()
+      #if TERRA_APP
+        lifecycle.end()
+      #else
+        app.terminate(nil)
+      #endif
+    #if TERRA_APP
+      case "launchError":
+        lifecycle.end(r["message"] as? String ?? "无法启动内置服务")
+    #endif
+    default:
+      // Older regression fixtures talk to the headless bridge only.
+      guard quiet else { throw Issue("未知的电脑接口") }
+      reply(try execute(r))
+    }
+  } catch { reply(["error": (error as? Issue)?.reason ?? "操作失败"]) }
+}
+@MainActor func startRuntime() throws {
+  umask(0o077)
+  if !quiet {
+    let lock = NSTemporaryDirectory() + "local.terra.voice.lock"
+    instance = open(lock, O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
+    guard instance >= 0, flock(instance, LOCK_EX | LOCK_NB) == 0 else {
+      throw Issue("已有一个 Terra 语音面板在运行。请先退出原有实例。")
+    }
+  }
+  #if TERRA_APP
+    link = try WorkerLink()
+    lifecycle.start()
+  #else
+    app.setActivationPolicy(.accessory)
+    if !quiet { permissions.start() }
+  #endif
+  if !quiet {
+    monitor = NSEvent.addGlobalMonitorForEvents(matching: [
+      .keyDown, .leftMouseDown, .rightMouseDown, .scrollWheel,
+    ]) { e in
+      if e.cgEvent?.getIntegerValueField(.eventSourceUserData) == marker { return }
+      MainActor.assumeIsolated { cancelComputerInput() }
+      if e.type == .keyDown && e.keyCode == 53 {
+        emit(["event": "stop"])
+      } else if e.type == .keyDown && e.keyCode == 49
+        && e.modifierFlags.contains([.control, .option]) && !e.isARepeat
+      {
+        MainActor.assumeIsolated {
+          if !panel.isVisible { panel.showPanel() }
+          panelAction("toggle")
+        }
+      } else {
+        emit(["event": "takeover"])
+      }
+    }
+  }
+  MainActor.assumeIsolated {
+    recorder.onFailure = { message in emit(["event": "recordError", "message": message]) }
+  }
+  mic.onFailure = { message in emit(["event": "micError", "message": message]) }
+  DispatchQueue.global(qos: .userInitiated).async {
+    func receive(_ data: Data) {
+      if let obj = try? JSONSerialization.jsonObject(with: data) as? Obj {
+        DispatchQueue.main.async { route(obj) }
+      }
+    }
+    #if TERRA_APP
+      receiveControlMessages(from: link.control, onMessage: receive)
+    #else
+      while let line = readLine() { receive(Data(line.utf8)) }
+    #endif
+    DispatchQueue.main.async {
+      cancelComputerInput()
+      mic.stop()
+      #if TERRA_APP
+        lifecycle.end("内置服务已意外停止，请重新打开 Terra。")
+      #else
+        app.terminate(nil)
+      #endif
+    }
+  }
+}

@@ -1,0 +1,31 @@
+[package]
+name = "terra-desktop"
+version = "2.0.3"
+edition = "2021"
+publish = false
+
+[build-dependencies]
+tauri-build = "2.8"
+
+[dependencies]
+anyhow = "1"
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["native-tls"] }
+sha2 = "0.10"
+semver = "1"
+tokio = { version = "1", features = ["macros", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2.13", features = [] }
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
+[target.'cfg(windows)'.dependencies]
+terra-backend = { path = "../backend" }
+base64 = "0.22"
+tar = "0.4"
+bzip2 = "0.6"
+tauri = { version = "2.13", features = ["tray-icon"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell"] }

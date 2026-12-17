@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build a self-contained native bundle using already provisioned model files.
+# Stage an offline or online native bundle. Both use the same worker binaries.
 set -euo pipefail
 parent="$(cd "${1:-/Applications}" && pwd -P)"
 cd "$(dirname "$0")/.."
@@ -24,6 +24,11 @@ trap 'rm -rf "$work"' EXIT
 app="$work/Terra.app"
 contents="$app/Contents"
 mkdir -p "$contents"/{MacOS,Resources,Helpers,Frameworks}
+case "${2:-offline}" in
+  online) touch "$contents/Resources/TerraOnline" ;;
+  offline) ;;
+  *) echo '请选择 online 或 offline' >&2; exit 2 ;;
+esac
 swiftc -swift-version 5 -parse-as-library mac/app/ControlStream.swift \
   mac/app/tests/ControlStreamTest.swift -o "$work/test-control-stream"
 "$work/test-control-stream"
@@ -33,7 +38,7 @@ swiftc -swift-version 5 -parse-as-library mac/ReplyPlacement.swift \
 swiftc -swift-version 5 -parse-as-library mac/{Permissions,PermissionWindow}.swift \
   mac/app/tests/PermissionGateTest.swift -o "$work/test-permissions"
 "$work/test-permissions"
-swiftc -swift-version 5 -parse-as-library mac/ModelSettings.swift \
+swiftc -swift-version 5 -parse-as-library mac/ModelSettings.swift mac/app/SettingsCommand.swift \
   mac/app/tests/ModelSettingsTest.swift -o "$work/test-model-settings"
 "$work/test-model-settings"
 swiftc -swift-version 5 -parse-as-library mac/ScreenText.swift \
@@ -43,7 +48,6 @@ swiftc -swift-version 5 -parse-as-library mac/Mic.swift \
   mac/app/tests/MicStreamTest.swift -o "$work/test-mic-stream"
 "$work/test-mic-stream"
 plutil -lint mac/app/Info.plist
-cp mac/app/PermissionArt.png "$contents/Resources/PermissionArt.png"
 cp mac/app/Info.plist "$contents/Info.plist"
 swift mac/app/Icon.swift mac/app/Terra.png "$work/Terra.iconset"
 iconutil -c icns "$work/Terra.iconset" -o "$contents/Resources/Terra.icns"
@@ -51,9 +55,10 @@ iconutil -c icns "$work/Terra.iconset" -o "$contents/Resources/Terra.icns"
 cargo build --locked --release --manifest-path backend/Cargo.toml --target-dir backend/target
 install -m 755 backend/target/release/terra-backend "$contents/Helpers/terra-backend"
 codesign --force --sign - --timestamp=none "$contents/Helpers/terra-backend"
-swiftc -swift-version 5 -O -D TERRA_APP \
-  mac/{Desktop,Computer,Mic,Recorder,ScreenFeed,Video,PanelOrb,ReplyPlacement,ReplyCard,Permissions,PermissionWindow,ModelSettings,ModelWindow,ScreenText,Panel,app/ControlStream,app/AppHost,main}.swift \
-  -o "$contents/MacOS/Terra"
+cargo build --locked --release --manifest-path src-tauri/Cargo.toml --target-dir src-tauri/target
+install -m 755 src-tauri/target/release/terra-desktop "$contents/MacOS/Terra"
+install -m 755 src-tauri/target/release/libTerraPlatform.dylib "$contents/Frameworks/"
+codesign --force --sign - --timestamp=none "$contents/Frameworks/libTerraPlatform.dylib"
 bash mac/package-speech.sh "$contents"
 bash mac/package-omni.sh "$contents"
 codesign --force --sign - --timestamp=none "$app"

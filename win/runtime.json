@@ -1,0 +1,16 @@
+{
+  "python.zip": "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3",
+  "imageio_ffmpeg-0.8.2-py3-none-win_amd64.whl": "c5d528e1daa9c17c71d7a600c31e1a0983ca739a20dd014159b2b7431b0b1ea7",
+  "numpy-2.5.5-cp312-cp312-win_amd64.whl": "919eb420662b0b4ba34889df503f3d5329775b0c1d5f7e5f5af4fba8315b1e30",
+  "pillow-13.0.0-cp312-cp312-win_amd64.whl": "ff3fe9eb621fbb9db4c4be33ab946f6bac5f98ab50ca8d3260503653656c961b",
+  "sherpa_onnx-2.0.4-cp312-cp312-win_amd64.whl": "ede4c032ce527c953138c226e91228ed987c790987b7ac8c11b37da37ef66779",
+  "sherpa_onnx_core-2.0.4-py3-none-win_amd64.whl": "c4ae7a06bedc35b52f1278c2dbddd5d33758ae0573a11357bcf87577c8502574",
+  "typing_extensions-4.16.0-py3-none-any.whl": "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8",
+  "winrt_runtime-4.2.1-cp312-cp312-win_amd64.whl": "c4c82b8aace86435f833059d583679e5dfb55260328609ddb8a8ba26bd79036c",
+  "winrt_windows_foundation-4!10.0.28000.3231-py3-none-any.whl": "6ea26d3eba0a2ca7652f7aabb86d4d6887506a5ea2daad9c5784ee0359d4097d",
+  "winrt_windows_foundation_collections-4!10.0.28000.3231-py3-none-any.whl": "a4bf6ec4f714c7feb00edb2bb3bd04231828eb81ae7a21ae50c19e3ad703f5a7",
+  "winrt_windows_globalization-4!10.0.28000.3231-py3-none-any.whl": "7d88ababfc80f19bb12010b4713bbe828f23962601d45f7b7d5fea88894b10bc",
+  "winrt_windows_graphics_imaging-4!10.0.28000.3231-py3-none-any.whl": "302b8568c3b0a390754a5bc2c9d98f41173014833330d858da354181cf6ec0dd",
+  "winrt_windows_media_ocr-4!10.0.28000.3231-py3-none-any.whl": "a67c8587f9537f81a6f32e96bf2d16c4fe4905a975f3ebe49f18ac72e60f1766",
+  "winrt_windows_storage_streams-4!10.0.28000.3231-py3-none-any.whl": "b6ac387a83520ee3c4f27ee728612c108751fcbeaa1af7cddc75e786ec8fe7c3"
+}

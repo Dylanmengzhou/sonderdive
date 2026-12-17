@@ -6,11 +6,11 @@ cd "$(dirname "$0")/.."
 contents=$1
 python=voice/.venv/bin/python
 if [[ ! -x $python ]]; then echo '请先运行 bash voice/setup.sh' >&2; exit 1; fi
-(cd voice/model && shasum -a 256 -c SHA256SUMS)
+if [[ ! -f "$contents/Resources/TerraOnline" ]]; then (cd voice/model && shasum -a 256 -c SHA256SUMS); fi
 "$python" -I -B - "$contents" <<'PY'
 from pathlib import Path
 from shutil import copyfile, copytree
-from subprocess import check_output, run
+from subprocess import check_output, run, DEVNULL
 import json, sys, sysconfig, zipfile
 
 contents = Path(sys.argv[1]).resolve()
@@ -27,10 +27,12 @@ helper.parent.mkdir(parents=True, exist_ok=True)
 framework.parent.mkdir(parents=True, exist_ok=True)
 extensions.mkdir(parents=True)
 copyfile("voice/asr.py", voice / "asr.py")
-(voice / "model").mkdir()
-for name in ("decoder.onnx", "encoder.int8.onnx", "joiner.int8.onnx", "silero_vad.onnx",
-             "tokens.txt", "SHA256SUMS", "README.md"):
-    copyfile(Path("voice/model") / name, voice / "model" / name)
+online = (contents / "Resources/TerraOnline").is_file()
+if not online:
+    (voice / "model").mkdir()
+    for name in ("decoder.onnx", "encoder.int8.onnx", "joiner.int8.onnx", "silero_vad.onnx",
+                 "tokens.txt", "SHA256SUMS", "README.md"):
+        copyfile(Path("voice/model") / name, voice / "model" / name)
 copyfile(stdlib / "LICENSE.txt", voice / "PYTHON-LICENSE.txt")
 
 def checked(command):
@@ -103,9 +105,10 @@ run(["xcrun", "clang", "-O2", "-I", sysconfig.get_path("include"),
      "mac/SpeechHost.c", framework, "-o", helper], check=True)
 sign(helper)
 
-# Requires all model files, native libraries and imports to work from a foreign cwd.
-p = run([helper, "--clock", "--fast-clock", "--no-preview"], env={"PATH": "/usr/bin:/bin"},
-        cwd="/", input=b"", stdout=-1, timeout=25, check=True)
-if json.loads(p.stdout)["event"] != "ready":
-    raise SystemExit("语音识别进程未就绪")
+# Check imports from an unrelated working directory with no external Python.
+args = ["--check-runtime"] if online else ["--clock", "--fast-clock", "--no-preview"]
+p = run([helper, *args], env={"PATH": "/usr/bin:/bin"}, cwd="/",
+        stdin=DEVNULL, stdout=-1, timeout=90, check=True)
+if json.loads(p.stdout)["event"] != ("runtime_ready" if online else "ready"):
+    raise SystemExit("语音识别运行环境未就绪")
 PY

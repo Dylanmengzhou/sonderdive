@@ -1,10 +1,12 @@
 # Terra Voice
 
-在「应用程序」双击 **Terra**，或者按 `⌘空格` 搜索 Terra。启动后屏幕上方只显示花朵和状态条。点击蓝色花朵或状态条开始聆听，看到「正在聆听」即可说话。再点一次会暂停。`⌃⌥空格` 切换监听，`Esc` 停止当前动作并暂停录音录屏。点 × 收到菜单栏，点程序坞图标可再次展开。右键花朵可切换模型、打开日志文件夹、查看回放、清空记忆或退出。
+Windows 用户请看 [Windows 11 x64 测试版](#windows-11-x64-测试版)。以下快捷键和系统授权步骤适用于 macOS。
 
-`/Applications/Terra.app` 内置 Swift 面板、Rust + Tokio 后端、本地 Python 语音识别和 C++ MiniCPM。Swift 管理应用生命周期、录音录屏、屏幕帧和系统输入，启动内置 Rust 后端，通过两条独立的 Unix 套接字交换控制消息和音频。Rust 负责语音流、会话、云端通信、视觉比对、调度与回放。日常启动无需终端、源码或 Node.js。
+在「应用程序」双击 **Terra**，或者按 `⌘空格` 搜索 Terra。在线版首次启动请先选择「开始下载」。模型就绪后，屏幕上方显示花朵和状态条。点击蓝色花朵或状态条开始聆听，看到「正在聆听」即可说话。再点一次会暂停。`⌃⌥空格` 切换监听，`Esc` 停止当前动作并暂停录音录屏。点 × 收到菜单栏，点程序坞图标可再次展开。右键花朵可切换模型、打开日志文件夹、查看回放、清空记忆或退出。
 
-旧的两个「启动 Terra」快捷脚本优先打开已安装的应用。开发时请先退出应用，运行 `./mac/run.sh` 从源码启动。开发版由 Rust 启动 Swift，通过标准输入输出传递命令和事件，文件描述符 3 传递音频。`npm start` 和 `npm run draw` 也是开发入口。
+桌面入口已迁移到 **Tauri 2**。`/Applications/Terra.app` 包含本地设置页、macOS 原生浮窗、Rust 后端、本地 Python 语音识别和 C++ MiniCPM。日常启动无需终端、源码或 Node.js。两个「启动 Terra」快捷脚本优先打开已安装的应用。
+
+在应用里按 `⌘,` 可打开模型设置。输入框支持系统「编辑」菜单、`⌘A` 全选、`⌘V` 粘贴和 `⌘Z` 撤销。`⌘S` 执行当前的主保存操作。右键花朵或状态条时，菜单会在当前显示器的可用区域内展开。
 
 **开启语音后，Terra 会直接操作当前 Mac，不再逐步请求确认。** 包括键入、按回车和点击界面上的按钮。语音识别、模型和落点都可能出错，已经完成的操作不一定能撤回。手动按键、点击或滚动可以接管，监听会保留。需要彻底暂停请按 Esc。macOS 仍需开放麦克风、辅助功能、屏幕录制权限。
 
@@ -20,11 +22,11 @@
 
 Terra 独立管理自己的模型与语音识别设置。首次安装模型列表为空，旧版借用其他应用的配置不会自动导入。没有启用模型时，点击开始聆听会在录音录屏前提示配置。右键花朵或程序坞图标，打开「模型设置…」。缺少系统权限时也能添加模型。聆听中打开设置会先暂停并保存当前回放。
 
-1. 点左栏的「＋」，填写显示名称（可选）和准确的模型 ID。允许相同模型 ID 连接不同的服务。
-2. 选择接口协议，填写 API 根地址或完整路径。远程服务使用 HTTPS。本机回环地址可用 HTTP，例如 `http://127.0.0.1:11434/v1`。接口地址不要带用户名、密码或查询参数。
-3. 填写 API 密钥，本机免密服务可留空。密钥分开保存在 macOS 钥匙串。换地址或协议需要重新填写，删除配置会删除该配置的密钥。普通偏好设置只存模型参数与密钥是否存在。
+1. 点左栏「添加模型」，填写显示名称（选填）和准确的模型 ID。保存后点标题旁的铅笔可修改显示名称。允许相同模型 ID 连接不同的服务。
+2. 选择接口协议，填写 API 根地址或完整路径。新建时选择 OpenAI Responses 会自动填入 `https://api.openai.com/v1`。远程服务使用 HTTPS。本机回环地址可用 HTTP，例如 `http://127.0.0.1:11434/v1`。接口地址不要带用户名、密码或查询参数。
+3. 填写 API 密钥，本机免密服务可留空。密钥分开保存在 macOS 钥匙串。输入框中的圆点表示已保存，留空保留原密钥。换地址或协议需要重新填写，删除配置会删除该配置的密钥。普通偏好设置只存模型参数与密钥是否存在。
 4. 视觉模型选「直接发图」。纯文字模型选「本机识字」，Terra 会用 Vision 提取当前帧的文字和位置。此模式不能可靠判断图形或颜色。本地回放仍会录制屏幕。
-5. 可用「添加档位」创建任意多个推理档位。每行左侧选择，右侧可修改名称和服务端接受的值。删除已选档位、清空列表或选「不传推理参数」都会省略推理字段。档位名仅用于显示，接口值可以与名称不同。
+5. 在「推理强度」下拉框中选择已有档位或「添加档位…」。点「管理档位」可修改档位名称和服务端接受的接口值。删除已选档位或选「不指定」都会省略推理字段。
 6. 点「保存并启用」。已有活动模型时可以只保存新条目，之后从左栏选中并点「启用模型」。勾号表示当前启用的条目。下次聆听时两条规划通道同时使用该配置，无需重启。
 
 | 接口协议 | 自动补全的路径 | 推理参数 |
@@ -56,7 +58,9 @@ Terra 独立管理自己的模型与语音识别设置。首次安装模型列�
 
 ## 屏幕上的回复
 
-- 花朵下方的状态条显示转写和操作状态。正式回答、追问、执行结果显示在独立浮卡里，长文可以滚动。左上角的 × 只关闭回复。下一次开口、开始执行、暂停或收起面板时，旧回复会让开。
+- 花朵下方的状态条显示转写和操作状态，按钮单独占位。继续说话、开始操作和暂停都保留回复。长文按完整行分页，用下方左右箭头翻页，顶部箭头切换回复。
+- 点右上方的折叠箭头可收成一行，展开后回到原页。点 × 隐藏，再右键小花选择「查看回复」即可找回。正在回看旧回复或已翻到第 2 页及以后时，新回复不会夺走阅读位置。浮卡最多回看本次运行的最近 20 条回复，退出或清空记忆后清除。此操作不删除已有日志和回放。
+- 两个平台共用上述交互。以下浮卡选位功能适用于 macOS。
 - 如果问题指向屏幕里的具体对象，模型可在同一次回答里附上当前画面的目标矩形 `focus`。本机优先在它旁边找空地。泛问、坐标越界或活动窗口已经改变时，忽略这个矩形。
 - 浮卡复用屏幕视频流里的最新画面，按局部对比度估算整张卡片覆盖的文字和图像密度，避让问题目标、控制面板和鼠标。画面过满时尽量减少覆盖。没有可用画面时按可见屏幕和已知障碍物选位。定位不会增加采集请求或云端调用。
 - `reply_placed` 记录显示器、卡片在 AppKit 全局坐标里的位置和大小，以及是否分析了画面、是否使用目标区域。回放仍保留用户实际看到的画面。送进模型的桌面视频流按进程排除 Terra 的窗口。
@@ -78,13 +82,99 @@ Terra 独立管理自己的模型与语音识别设置。首次安装模型列�
 - `events.jsonl` 的 `starting.planner`、`live_plan` 和 `model_input` 记录所选服务商、模型、推理档位和屏幕输入方式。文件还保存中间转写、最终转写、规划与动作回执。`frame-*.jpg` 保存本地取样的画面。`live_plan` 是说话中开始规划，`dispatch` 是发出输入，`native_return` 代表系统已接收，实际效果需核对随后的画面。`visual_assessment` 记录每次比较和保留的版本，`observation` 包含区域变化和轨迹覆盖，`reconcile` 标明需要核对的旧识别结果。`speech_final.leadMs` 相对最终转写，`speechLeadMs` 相对本机语音检测估计的尾音，正数代表提前，负数代表滞后。尾音时间会受设备缓冲和语音检测误差影响。判断是否真的早于话音结束，请对照录音。
 - `tail -f .debug/voice.jsonl` 实时查看原始事件。可选 Node.js 工具 `npm run logs -- --follow` 提供格式化显示，`npm run logs -- --request 3 --json` 查最新进程的第 3 条请求。快捷索引 `.debug/voice.jsonl` 达 4 MiB 轮换并保留上一份。各段录制不自动清理，磁盘可用空间低于 1 GiB 时停止。清理请先退出，再按需处理整个 `.debug` 目录。
 
+## 桌面结构与 Windows 适配
+
+- `src-tauri/` 负责应用生命周期、菜单、快捷键和窗口。`desktop/` 是直接嵌入程序的本地 HTML、CSS 和 JavaScript。网页只处理公开配置和权限状态，输入新密钥后通过设置命令提交，无法读取已保存的密钥、原始屏幕帧或音频。
+- `src-tauri/src/platform/mod.rs` 定义 `DesktopPlatform`。macOS 通过 `mac/app/TauriHost.swift` 接入进程内的 `libTerraPlatform.dylib`，原生浮窗保持非激活行为。录音录屏、屏幕识字、系统输入和钥匙串由原生层负责。`mac/Runtime.swift` 在显示设置前等待后端暂停和停止录制。应用和 Rust 后端分别通过控制和音频两个私有套接字通信。
+- `src-tauri/src/platform/windows.rs` 负责 Windows 系统托盘、浮窗和进程管理。Windows 与 macOS 复用设置页、下载页、模型清单及 Rust 会话与规划逻辑。Windows 的 `win/native.py` 通过子进程管道接入麦克风、录屏、系统 OCR、键鼠和本机配置。MiniCPM 使用 CPU，自动选择通用或 AVX2/FMA 版本。
+
+## 软件更新
+
+右键小花或 Windows 托盘图标，选择「软件更新…」。默认启动时检查一次，之后每 6 小时检查一次。可以关闭自动检查，也可以随时手动检查。检查只访问 [GitHub Releases](https://github.com/Dylanmengzhou/sonderdive/releases) 的公开版本列表。发现新版时菜单会提示，点「下载新版」用默认浏览器下载对应的安装包。先退出旧版，再用原账户覆盖安装，已有完整的在线版模型可继续使用。
+
+发布时在公开仓库创建正式 Release，标签用 `v主版本.次版本.修订号`（也接受不带 v 的数字版本）。上传对应平台的安装包，保留构建脚本生成的文件名，并建议附上同名 `.sha256`。例如发布 2.0.3 时使用 `v2.0.3` 和以下文件。
+
+- `Terra-2.0.3-online-macOS-arm64.pkg`
+- `Terra-2.0.3-online-Windows-x64-Setup.exe`
+
+客户端从最近 30 条发布中选出包含本平台完整安装包的最高稳定版本。草稿、预发布、仅有源代码的发布和版本号不匹配的文件都会跳过。没有公开版本或检查失败时会显示原因。仓库公开本身不会发布安装包。
+
+## 安装包
+
+### Windows 11 x64 测试版
+
+1. 只需分发 `dist/Terra-2.0.3-online-Windows-x64-Setup.exe`。适用于 Intel / AMD x64，建议 16 GB 以上内存，首次安装前至少预留 8 GB 磁盘空间，并为录制留出额外空间。此测试包未做 Windows 代码签名。可用 PowerShell 的 `Get-FileHash` 与同目录的 SHA-256 文件核对。
+2. 退出正在运行的旧版，双击 EXE，按向导为当前账户安装。缺少 WebView2 时安装器会调用[微软安装程序](https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution)联网补齐。完成后可从桌面或开始菜单打开 Terra。
+3. 从 2.0.1 或 2.0.2 升级时，请在同一 Windows 账户下直接覆盖安装。已有完整模型会自动复用，保留接口、密钥、权限选择和回放。首次使用时点击「开始下载」。约 6.92 GB 的语音和 MiniCPM 模型来自 GitHub 和 Hugging Face，可暂停、续传和重试。程序会校验大小和 SHA-256。
+4. 在 Terra 内分别允许麦克风、屏幕录制和键鼠控制，按提示配置自己的模型接口与密钥。麦克风无法打开时检查 Windows 的麦克风隐私设置与默认输入设备。选择「本机识别」时需要相应的 Windows OCR 语言包。
+5. 在空白记事本中试用。点击小花或按 `Ctrl+Alt+空格` 开始和暂停，按 `Esc` 停止操作和录制。右键小花或托盘图标可打开模型、权限、日志和回放。浮窗可拖动，单击托盘图标可将它找回。
+
+**聆听时会录音、录屏并直接操作前台窗口。** 截图或识别出的屏幕文字及对话上下文会发给选定的接口。请先关闭敏感页面，使用普通权限的测试窗口。Windows 版使用系统托盘和 WebView 浮窗，系统菜单、权限处理和回复展示与 Mac 原生面板有差异。测试时应在 Windows 真机上确认麦克风、多屏和缩放、OCR、手动接管及暂停，检查重启后无需再次下载。
+
+程序安装在 `%LOCALAPPDATA%\Programs\Terra`。通过 Windows「已安装的应用」卸载会保留 `%LOCALAPPDATA%\Terra` 中的模型缓存（`models\v1`）、当前账户加密的配置（`library.dpapi`）、授权选择、日志及录制文件。日志与录制可能含有敏感内容，请勿直接转发。
+
+从 2.0.2 起使用 Windows Graphics Capture 录制各显示器，单屏初始化失败时可尝试 DXGI 桌面复制。聆听时，Terra 会区分自动输入与手动接管，接管事件只记录按键、点击或滚动类别。使用辅助输入设备时请先确认能接管，必要时按 Esc 或点击小花暂停。
+
+### macOS
+
+直接双击 `Terra-2.0.3-online-macOS-arm64.pkg`，按系统安装器提示安装到「应用程序」。如果拿到的是 DMG，打开镜像再双击「安装 Terra.pkg」。两种版本都要在首次使用时授予麦克风、录屏与系统录音、辅助功能权限，并自行添加模型服务和密钥。覆盖安装保留用户配置和授权。调用在线接口仍需网络。
+
+- **在线版** `Terra-2.0.1-online-macOS-arm64.dmg` 约 26 MB，含运行环境。第一次打开 Terra 时，点击「开始下载」从 GitHub 和 Hugging Face 下载约 6.92 GB 的语音与 MiniCPM 模型。建议预留 8 GB。可以暂停或退出，重新打开后点「继续下载」。连接失败时会自动重试，仍失败可检查网络后再点「重试」。
+- **离线版** `Terra-2.0.1-macOS-arm64.dmg` 直接包含模型，首次启动无需下载模型。
+
+在线版把每个用户的模型保存在 `~/Library/Application Support/Terra/models/v1/`。程序按 `src-tauri/src/models.json` 校验文件的大小和 SHA-256，全部通过后启动本机服务。正常重启会复用缓存，模型缺失或变动时重新检查。离线版使用应用包内的模型。离线版换成在线版且没有独立缓存时需要重新下载。
+
+这个版本要求 Apple 芯片和 macOS 26 或更高版本。当前构建用于本机测试，应用为本机临时签名，安装包和镜像没有 Developer ID 签名或 Apple 公证。向其他设备分发前需为应用及其嵌套代码、安装包和磁盘镜像完成发布签名和公证，并在目标机器上验证。
+
 ## 构建与验证
 
-当前桌面版支持 Mac。使用 Apple Silicon Mac、macOS 15+、Xcode 命令行工具、近期稳定版 Rust 和 uv。在项目目录运行 `bash voice/setup.sh`、`bash mac/build.sh` 和 `cargo build --release --locked --manifest-path backend/Cargo.toml`。`./mac/run.sh` 在缺少编译产物或源码有更新时自动构建。本机音视频模型约 6.3 GiB，按 [MiniCPM 说明](minicpm/README.md) 在其目录下载与编译。桌面入口无需打开 MiniCPM 网页。
+### 从 macOS 构建 Windows 在线安装包
 
-安装应用前，准备好上面的语音和 MiniCPM 环境，退出 Terra，再运行 `bash mac/package-app.sh`。也可以指定已存在的父目录，例如 `bash mac/package-app.sh "$HOME/Applications"`。脚本会在目标磁盘构建、进行本机签名并验证，再整体替换旧版应用。当前内置的 Python 运行库要求 macOS 26.0 及以上。应用包含约 6.6 GiB 的运行文件和模型，不包含个人数据或密钥。此构建用于本机，未作 Developer ID 签名和公证。
+准备 Node.js 22+、近期稳定版 Rust、Xcode 命令行工具及 Homebrew，在项目根目录运行以下命令。
 
-- 打包时自动检查权限状态变化、模型选择和凭据隔离、中英文屏幕文字识别、长连接通信和浮卡位置。用模拟权限检查真实窗口和浮窗可运行 `swiftc -swift-version 5 -parse-as-library mac/{PanelOrb,ReplyPlacement,ReplyCard,Permissions,PermissionWindow,Panel,app/tests/PermissionWindowTest}.swift -o mac/bin/test-permissions && mac/bin/test-permissions`。要在 Mac 上验证实际窗口的显示、滚动和关闭，在项目目录运行 `swiftc -swift-version 5 -parse-as-library mac/ReplyPlacement.swift mac/ReplyCard.swift mac/app/tests/ReplyCardTest.swift -o mac/bin/test-reply && mac/bin/test-reply`，需先用 `bash mac/build.sh` 创建目录。
+```sh
+brew install python@3.12 mingw-w64 makensis sevenzip
+rustup target add x86_64-pc-windows-gnu
+npm run package:win
+cd dist && shasum -a 256 -c *Windows-x64-Setup.exe.sha256
+```
+
+`win/package.sh` 在 `src-tauri/target/windows-build` 下单独准备 CMake、Ninja、嵌入式 Python 和 Windows 运行库。可用 `TERRA_WINDOWS_BUILD` 指定其他构建缓存目录。打包会校验 `win/runtime.json` 中的依赖和 WebView2 引导程序，编译两种 CPU 工作进程，最后生成 NSIS 安装程序并检查压缩数据。微软更新引导程序时，需要核对新版来源和摘要后更新 `win/stage.py` 中的校验值。
+
+安装后可从 Windows 项目根目录的 PowerShell 验证随包运行库。以下测试使用临时配置和合成画面，不读取个人密钥、不采集桌面或麦克风。
+
+```powershell
+& "$env:LOCALAPPDATA\Programs\Terra\runtime\python.exe" -I -X utf8 -B win\verify.py
+```
+
+### macOS 构建与通用测试
+
+构建桌面应用需要 Apple Silicon Mac、macOS 26+、Xcode 命令行工具、近期稳定版 Rust 和 uv。在项目目录运行 `bash voice/setup.sh` 准备语音环境，并按 [MiniCPM 说明](minicpm/README.md) 编译本机音视频服务。在线打包只需运行环境和已编译的服务，离线打包还需要完整的语音和音视频模型。桌面入口无需打开 MiniCPM 网页。
+
+- 退出已运行的 Terra 后，执行 `./mac/run.sh`、`npm start` 或 `npm run draw` 从源码启动。三者均构建并启动 Tauri 主进程，使用项目内的 Rust 后端和模型。开发版的日志和回放在项目的 `.debug/` 下。
+- `npm run build:desktop` 单独编译 Tauri 主程序及当前平台适配层。`npm run build:mac` 同时编译后端和旧版测试工具。`mac/build.sh` 保留的独立 Swift 桥供回归测试使用，不参与桌面应用打包。
+- `npm ci` 和 `npx playwright install chromium` 后运行 `npm run test:desktop`，检查下载窗口、断点续传、校验失败、Tauri 命令访问范围、模型和语音设置、密钥隔离及权限页。测试使用临时数据。`npm run test:panel` 用模拟状态检查 Mac 浮窗、菜单位置和按钮操作。
+- 如需测试真实下载源，可指定独立的测试缓存目录并执行 `TERRA_TEST_CACHE="$PWD/.debug/download-test" cargo test --locked --release --manifest-path src-tauri/Cargo.toml real_downloads -- --ignored --nocapture`。空目录首次运行会下载约 6.92 GB，已存在的部分文件可以续传。
+
+安装应用前，准备好上面的语音和 MiniCPM 环境，退出 Terra，再运行 `bash mac/package-app.sh` 或 `npm run package:mac`。也可以指定已存在的父目录，例如 `bash mac/package-app.sh "$HOME/Applications"`。脚本会在目标磁盘构建、进行本机签名并验证，再整体替换旧版应用。当前内置的 Python 运行库要求 macOS 26.0 及以上。应用包含约 6.6 GiB 的运行文件和模型，不包含个人数据或密钥。此构建用于本机，未作 Developer ID 签名和公证。
+
+运行 `npm run package:pkg` 生成独立在线版 PKG，或运行 `npm run package:pkg -- --offline` 将模型放进安装包。脚本在临时目录展开并验证应用及语音运行库，验证通过后将 PKG 和 SHA-256 校验文件放在 `dist/`。打包保留当前安装的应用，不读取个人配置。
+
+运行 `npm run package:dmg` 默认构建在线版镜像，也可显式运行 `npm run package:online`。需要随包提供模型时运行 `npm run package:offline`。输出的 DMG 和校验文件位于 `dist/`。以在线版为例，下面的命令只检查镜像和安装包，不会实际安装应用。
+
+```sh
+(cd dist && shasum -a 256 -c Terra-2.0.1-online-macOS-arm64.dmg.sha256)
+check_dir="$(mktemp -d)"
+mkdir "$check_dir/mount"
+hdiutil attach -readonly -noautoopen -mountpoint "$check_dir/mount" dist/Terra-2.0.1-online-macOS-arm64.dmg
+pkgutil --expand-full "$check_dir/mount/安装 Terra.pkg" "$check_dir/expanded"
+bash mac/installer/verify.sh "$check_dir/expanded"
+hdiutil detach "$check_dir/mount"
+rmdir "$check_dir/mount"
+rm -rf "$check_dir/expanded" && rmdir "$check_dir"
+```
+
+- 打包时自动检查权限状态变化、模型选择和凭据隔离、中英文屏幕文字识别、长连接通信和浮卡位置。用模拟权限检查旧版独立桥的原生窗口和浮窗可运行 `swiftc -swift-version 5 -parse-as-library mac/{PanelOrb,ReplyPlacement,ReplyCard,Permissions,PermissionWindow,Panel,app/tests/PermissionWindowTest}.swift -o mac/bin/test-permissions && mac/bin/test-permissions`。要在 Mac 上验证实际窗口的分页、回复历史、收起和关闭，在项目目录运行 `swiftc -swift-version 5 -parse-as-library mac/ReplyPlacement.swift mac/ReplyCard.swift mac/app/tests/ReplyCardTest.swift -o mac/bin/test-reply && mac/bin/test-reply`，需先用 `bash mac/build.sh` 创建目录。
 - 需要云服务的开发测试和旧版命令行实验使用显式环境变量 `TERRA_OPENAI_API_KEY` 和 `TERRA_VOLC_API_KEY`，分别用于 OpenAI 和火山语音。正式应用不会从环境变量读取密钥。请勿将密钥写入源码或提交到仓库。
 - `cargo test --locked --manifest-path backend/Cargo.toml --test reply -- --ignored --nocapture` 使用合成色块和文字问题验证 Sol 的目标定位，消耗云端额度。不会访问桌面或麦克风。
 - `cargo test --locked --manifest-path backend/Cargo.toml` 运行 Rust 离线测试和 Swift 无界面通信测试，需先构建原生程序。

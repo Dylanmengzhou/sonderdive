@@ -80,6 +80,9 @@ stage(bin_dir / "terra-omni", worker)
 shutil.copyfile(local / "engine/LICENSE", licenses / "LICENSE-llama.cpp")
 shutil.copytree(local / "engine/licenses", licenses, dirs_exist_ok=True)
 
+if (contents / "Resources/TerraOnline").is_file():
+    sys.exit(0)
+
 # Reuse the pinned manifest, without running the download script's main block.
 # cp -c clones on APFS and falls back to a full copy on other filesystems.
 for name, size, _ in runpy.run_path("minicpm/fetch.py")["files"]:

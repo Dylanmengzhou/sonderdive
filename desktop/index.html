@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Terra</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="main.js"></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+    <symbol id="layers" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></symbol>
+    <symbol id="pencil" viewBox="0 0 24 24"><path d="m15 5 4 4M4 20l5-1L21 7a2 2 0 0 0 0-3l-1-1a2 2 0 0 0-3 0L5 15z"/></symbol>
+    <symbol id="computer" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M12 17v4m-5 0h10"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="minus" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M7 12h10"/></symbol>
+    <symbol id="wave" viewBox="0 0 24 24"><path d="M2 10v4m4-9v14m4-17v20m4-15v10m4-13v16m4-11v6"/></symbol>
+    <symbol id="trash" viewBox="0 0 24 24"><path d="M2 6h20M5 6l1 14q0 2 2 2h8q2 0 2-2l1-14M9 6V3q0-1 1-1h4q1 0 1 1v3m-5 4v8m4-8v8"/></symbol>
+    <symbol id="mic" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0m-7 7v4m-3 0h6"/></symbol>
+    <symbol id="cursor" viewBox="0 0 24 24"><path d="M9 9l13 5-5 2 4 5-2 1-4-5-2 5zM2 7h3M7 2v3M2 2l3 3m5 0 3-3M5 10l-3 3"/></symbol>
+    <symbol id="cloud" viewBox="0 0 24 24"><path d="M6 19a5 5 0 0 1-1-10 7 7 0 0 1 13-1 5.5 5.5 0 1 1 0 11H6z"/></symbol>
+    <symbol id="refresh-icon" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 1-3-5M12 6h6V1"/></symbol>
+    <symbol id="lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2" fill="currentColor"/><path d="M8 10V7a4 4 0 1 1 8 0v3"/></symbol>
+    <symbol id="chevrons" viewBox="0 0 24 24"><path d="m7 9 5-5 5 5m0 6-5 5-5-5"/></symbol>
+  </svg>
+  <div class="drag" data-tauri-drag-region></div>
+  <main id="updates" hidden>
+    <div class="update-header">
+      <img src="assets/icon.png" width="50" height="50" alt="">
+      <div>
+        <h1>软件更新</h1>
+        <p id="version"></p>
+      </div>
+    </div>
+    <div class="update-result" role="status" aria-live="polite">
+      <h2 id="update-state">正在读取版本…</h2>
+      <p id="update-note"></p>
+    </div>
+    <label class="row" for="automatic">
+      <span>自动检查更新<small>启动时及每 6 小时检查一次</small></span>
+      <input type="checkbox" id="automatic" role="switch" disabled>
+    </label>
+    <div class="update-actions">
+      <button id="update-check" class="primary" disabled>检查更新</button>
+      <button id="update-download" class="primary" hidden>下载新版</button>
+    </div>
+  </main>
+  <main id="downloads" hidden>
+    <div class="intro">
+      <img src="assets/icon.png" width="56" height="56" alt="">
+      <div>
+        <h1>下载本机模型</h1>
+        <p>首次使用 Terra 需要约 6.92 GB，建议预留 8 GB 空间。</p>
+      </div>
+    </div>
+    <section class="weights">
+      <div><svg><use href="#wave"/></svg>中英语音识别<small>GitHub</small><span>135 MB</span></div>
+      <div><svg><use href="#layers"/></svg>MiniCPM 音视频理解<small>Hugging Face</small><span>6.78 GB</span></div>
+    </section>
+    <section class="transfer">
+      <progress id="download-bar" aria-label="模型下载进度" max="1" value="0"></progress>
+      <div class="row"><p role="status" id="download-note"></p><small id="amount"></small></div>
+    </section>
+    <div class="download-actions">
+      <button id="leave">退出</button>
+      <button id="transfer" class="primary">开始下载</button>
+    </div>
+  </main>
+  <main id="models" hidden>
+    <aside>
+      <div class="brand"><img src="assets/icon.png" width="34" height="34" alt="">Terra</div>
+      <div class="library-label">模型</div>
+      <nav aria-label="模型列表">
+        <div id="entries"></div>
+        <button id="add" class="item"><svg><use href="#plus"/></svg>添加模型</button>
+      </nav>
+      <button class="item" id="speech-link"><svg><use href="#wave"/></svg><span>语音识别<small id="provider"></small></span></button>
+    </aside>
+    <section class="detail">
+      <header class="row">
+        <h1 id="heading"></h1>
+        <button id="rename" class="plain" title="编辑显示名称" aria-label="编辑显示名称"><svg><use href="#pencil"/></svg></button>
+        <span id="current">使用中</span>
+        <button id="delete" class="plain" aria-label="删除模型" title="删除模型"><svg><use href="#trash"/></svg></button>
+      </header>
+      <div class="scroll">
+        <div id="form">
+          <label class="group" id="alias" hidden>显示名称<input id="name" placeholder="选填，留空使用模型 ID"></label>
+          <div class="fields">
+            <div class="group">
+              <label for="api">接口协议</label>
+              <div class="picker"><select id="api">
+                <option value="chat">Chat Completions</option>
+                <option value="openai">OpenAI Responses</option>
+                <option value="anthropic">Anthropic Messages</option>
+                <option value="deepseek">DeepSeek Chat</option>
+              </select><svg><use href="#chevrons"/></svg></div>
+            </div>
+            <label class="group">模型 ID<input id="model" placeholder="服务商提供的模型标识"></label>
+          </div>
+          <div class="group">
+            <div class="row"><label for="baseURL">接口地址</label><button class="link" id="official">使用官方地址</button></div>
+            <div class="control">
+              <input id="baseURL" aria-label="接口地址" inputmode="url">
+              <code id="suffix" title="请求时自动补全路径"></code>
+            </div>
+            <p id="endpoint-change" hidden>接口已更改，请重新输入密钥。</p>
+          </div>
+        </div>
+        <div id="speech" hidden>
+          <button data-cloud="false"><svg><use href="#computer"/></svg><span>本机识别<small>在本机转写语音，无需密钥。</small></span><i></i></button>
+          <button data-cloud="true"><svg><use href="#cloud"/></svg><span>火山引擎<small>将语音片段和相关上下文发送至火山引擎，断线时切回本机。</small></span><i></i></button>
+        </div>
+        <div id="credential" class="group">
+          <div class="row">
+            <label for="secret" id="secret-label">API 密钥</label>
+            <button id="forget" class="link">移除</button>
+          </div>
+          <div class="control">
+            <input id="secret" type="password" autocomplete="off" spellcheck="false">
+            <span id="key-state" title="密钥已存入本机钥匙串。输入新密钥可替换。"><svg><use href="#lock"/></svg>已保存</span>
+          </div>
+          <p id="forget-note" hidden>保存时会移除钥匙串中的密钥。</p>
+        </div>
+        <p id="speech-note" hidden>语音设置对所有模型生效。转写文字和任务上下文会发送给当前模型。</p>
+        <section id="visual">
+          <div class="option row">
+            <div><h2>屏幕输入</h2><p id="visual-note"></p></div>
+            <div class="segmented" role="group" aria-label="屏幕输入">
+              <button id="image">直接发图</button><button id="ocr">本机识字</button>
+            </div>
+          </div>
+          <div class="option row">
+            <div><h2><label for="effort">推理强度</label></h2>
+              <button class="link" id="manage" aria-controls="editor" aria-expanded="false">管理档位</button>
+            </div>
+            <div class="picker"><select id="effort"></select><svg><use href="#chevrons"/></svg></div>
+          </div>
+          <div id="editor" hidden>
+            <div class="row"><p id="level-note"></p><button id="level-add"><svg><use href="#plus"/></svg>添加档位</button></div>
+            <div class="level headings" aria-hidden="true"><span>档位名称</span><span>接口值</span></div>
+            <div id="levels"></div>
+          </div>
+        </section>
+      </div>
+      <footer>
+        <p id="status" role="alert"></p>
+        <div class="row">
+          <p id="subtitle"></p>
+          <span id="saved" role="status" hidden>已保存</span>
+          <button id="cancel">完成</button>
+          <button id="only-save">仅保存</button>
+          <button id="save" class="primary">保存更改</button>
+        </div>
+      </footer>
+    </section>
+  </main>
+  <main id="permissions" hidden>
+    <div class="art"><div class="row">Terra<small id="counter"></small></div><div id="progress"><i></i><i></i><i></i></div></div>
+    <div class="access">
+      <div class="row"><h1>开启语音控制</h1><button id="refresh" aria-label="重新检查权限" title="重新检查权限"><svg><use href="#refresh-icon"/></svg></button></div>
+      <p>在系统设置中为 Terra 打开以下权限。</p>
+      <div id="rows">
+        <button data-pane="Privacy_Microphone" data-flag="mic"><svg><use href="#mic"/></svg><span>麦克风<small>听取并识别语音指令</small></span><strong></strong></button>
+        <button data-pane="Privacy_ScreenCapture" data-flag="screen"><svg><use href="#computer"/></svg><span>录屏与系统录音<small>理解当前画面，保留本机回放</small></span><strong></strong></button>
+        <button data-pane="Privacy_Accessibility" data-flag="ax"><svg><use href="#cursor"/></svg><span>辅助功能<small>按指令控制鼠标和键盘</small></span><strong></strong></button>
+      </div>
+      <div class="row"><button class="plain" id="help">ⓘ　授权遇到问题？</button><button id="later">稍后设置</button></div>
+    </div>
+  </main>
+  <dialog aria-labelledby="question">
+    <h2 id="question"></h2><p id="explanation"></p>
+    <form method="dialog"><button value="cancel" autofocus id="keep">取消</button><button value="ok" id="confirm"></button></form>
+  </dialog>
+</body>
+</html>

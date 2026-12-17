@@ -7,10 +7,10 @@ use std::{
 };
 use terra_backend::{Bridge, bundle_contents, desktop};
 
-/// Finder's Swift process gives the helper two owned, connected sockets. Adopt
+/// The Tauri host gives the helper two owned, connected sockets. Adopt
 /// them before starting the runtime so the descriptors cannot be Tokio's own.
 fn inherited_socket(fd: RawFd) -> Result<UnixStream> {
-    // SAFETY: only called in the bundled child with distinct descriptors from
+    // SAFETY: only called in the attached child with distinct descriptors from
     // posix_spawn. Restore close-on-exec before spawning model subprocesses.
     ensure!(
         unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == 0,
@@ -26,7 +26,9 @@ fn main() -> Result<()> {
     unsafe {
         libc::umask(0o077);
     }
-    let attached = if bundle_contents().is_some() {
+    let bundled = bundle_contents().is_some();
+    let dev_host = !bundled && std::env::args().nth(1).as_deref() == Some("--attached-dev");
+    let attached = if bundled || dev_host {
         Some((inherited_socket(3)?, inherited_socket(4)?))
     } else {
         let root = std::env::current_exe()?
@@ -48,9 +50,17 @@ fn main() -> Result<()> {
                 tokio::net::UnixStream::from_std(control)?,
                 tokio::net::UnixStream::from_std(audio)?,
             );
-            let root = std::env::home_dir()
-                .context("无法定位用户目录")?
-                .join("Library/Application Support/Terra");
+            let root = if dev_host {
+                let project = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .context("无法定位项目")?;
+                std::env::set_current_dir(project)?;
+                project.join(".debug")
+            } else {
+                std::env::home_dir()
+                    .context("无法定位用户目录")?
+                    .join("Library/Application Support/Terra")
+            };
             let result = desktop::run(bridge.clone(), native, root).await;
             if let Err(err) = &result {
                 bridge.send(serde_json::json!({"op":"launchError","message":err.to_string()}));

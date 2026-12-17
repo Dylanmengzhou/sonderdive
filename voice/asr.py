@@ -165,6 +165,11 @@ def listen(source, publish=emit, *, preview=True, clock=False, step_samples=4096
 
 
 if __name__ == '__main__':
+    if '--model-dir' in sys.argv:
+        MODEL = Path(sys.argv[sys.argv.index('--model-dir') + 1])
+    if '--check-runtime' in sys.argv:
+        emit('runtime_ready')
+        sys.exit(0)
     listen(sys.stdin.buffer, preview='--no-preview' not in sys.argv, clock='--clock' in sys.argv,
            step_samples=1024 if '--fast-clock' in sys.argv else 4096,
            defer_mode='--defer-mode' in sys.argv)

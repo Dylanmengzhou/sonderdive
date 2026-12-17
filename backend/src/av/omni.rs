@@ -4,11 +4,12 @@
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::{
     env,
     fs::OpenOptions,
     io::Write,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
     process::Stdio,
     sync::{
@@ -92,10 +93,13 @@ impl Omni {
                     continue;
                 }
                 let s = current.as_mut().unwrap();
-                let result = timeout(Duration::from_secs(30), s.execute(id, op))
-                    .await
-                    .context("MiniCPM 进程未响应")
-                    .and_then(|r| r);
+                let result = timeout(
+                    Duration::from_secs(if cfg!(windows) { 120 } else { 30 }),
+                    s.execute(id, op),
+                )
+                .await
+                .context("MiniCPM 进程未响应")
+                .and_then(|r| r);
                 // Recover a stalled or desynchronized transport next turn.
                 if result.is_err() {
                     current = None;
@@ -177,6 +181,17 @@ struct Session {
     lines: Lines<BufReader<Box<dyn AsyncRead + Send + Unpin>>>,
     dir: TempDir,
 }
+fn worker_name() -> &'static str {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        return "terra-omni-avx2.exe";
+    }
+    if cfg!(windows) {
+        "terra-omni.exe"
+    } else {
+        "Helpers/terra-omni"
+    }
+}
 impl Session {
     fn exited(&mut self) -> bool {
         self.child
@@ -186,8 +201,10 @@ impl Session {
     async fn launch() -> Result<Self> {
         let (worker, model) = if let Some(bundle) = crate::bundle_contents() {
             (
-                bundle.join("Helpers/terra-omni"),
-                bundle.join("Resources/minicpm/model"),
+                bundle.join(worker_name()),
+                crate::model_paths::downloaded_root(&bundle)?
+                    .unwrap_or_else(|| bundle.join("Resources"))
+                    .join("minicpm/model"),
             )
         } else {
             let local = if cfg!(test) {
@@ -197,16 +214,19 @@ impl Session {
             };
             (local.join("build/bin/terra-omni"), local.join("model"))
         };
-        let dir = tempfile::Builder::new()
-            .prefix("terra-omni-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()?;
-        let mut child = Command::new(worker)
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+        let dir = builder.prefix("terra-omni-").tempdir()?;
+        let mut command = Command::new(worker);
+        #[cfg(unix)]
+        command.env_clear().env("PATH", "/usr/bin:/bin");
+        #[cfg(windows)]
+        command.creation_flags(0x08000000);
+        let mut child = command
             .arg(model)
             .arg("--desktop")
             .current_dir(dir.path())
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
             .env("TMPDIR", dir.path())
             .env("HOME", env::var_os("HOME").unwrap_or_default())
             .stdin(Stdio::piped())
@@ -224,9 +244,12 @@ impl Session {
             lines: BufReader::new(stdout).lines(),
             dir,
         };
-        let ready = timeout(Duration::from_secs(60), s.read())
-            .await
-            .context("MiniCPM 预热超时")??;
+        let ready = timeout(
+            Duration::from_secs(if cfg!(windows) { 180 } else { 60 }),
+            s.read(),
+        )
+        .await
+        .context("MiniCPM 预热超时")??;
         ensure!(ready["event"] == "ready", "MiniCPM 没有就绪");
         Ok(s)
     }
@@ -296,8 +319,10 @@ fn unit(base: &Path, pcm: &[u8], image: Option<&str>) -> Result<(TempDir, Value)
     let dir = tempfile::Builder::new().prefix("chunk-").tempdir_in(base)?;
     let store = |name: &str, data: &[u8]| -> Result<String> {
         let path = dir.path().join(name);
-        OpenOptions::new()
-            .mode(0o600)
+        let mut options = OpenOptions::new();
+        #[cfg(unix)]
+        options.mode(0o600);
+        options
             .write(true)
             .create_new(true)
             .open(&path)?

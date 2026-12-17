@@ -12,3 +12,11 @@ mac/bin/
 .codegraph/
 
 /backend/target/
+
+/src-tauri/target/
+/src-tauri/gen/
+/desktop/assets/
+!/src-tauri/icons/icon.png
+/dist/
+
+.DS_Store

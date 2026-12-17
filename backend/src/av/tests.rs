@@ -1,6 +1,8 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::{fs, path::Path};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream},
     time::timeout,
@@ -72,6 +74,7 @@ fn setup(source: impl Fn() -> Value + Send + 'static) -> (Av, Worker, Events) {
 }
 fn audio(msg: &Value) -> Vec<u8> {
     let path = Path::new(msg["units"][0]["audio"].as_str().unwrap());
+    #[cfg(unix)]
     assert_eq!(
         fs::metadata(path).unwrap().permissions().mode() & 0o777,
         0o600

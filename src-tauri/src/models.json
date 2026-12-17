@@ -1,0 +1,59 @@
+[
+  {
+    "label": "中英语音识别",
+    "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-x-asr-160ms-streaming-zipformer-transducer-zh-en-int8-2026-06-05.tar.bz2",
+    "path": "sherpa-onnx-x-asr-160ms-streaming-zipformer-transducer-zh-en-int8-2026-06-05.tar.bz2",
+    "bytes": 134370008,
+    "sha256": "bdf2c0f2474d34bf479871b0f298c74a6f6bf15f24a492dc5401aa3041811915",
+    "extract": [
+      {
+        "path": "voice/model/decoder.onnx",
+        "bytes": 11309084,
+        "sha256": "fd2ac10c5936a1411f7a68e669e8cfec882b17791dd2ca44ab9baf69bb8ab855"
+      },
+      {
+        "path": "voice/model/encoder.int8.onnx",
+        "bytes": 155278641,
+        "sha256": "aad87c04ae3a6332f14560f602b830bafa669e6d8f0db9879debc7c5071765c8"
+      },
+      {
+        "path": "voice/model/joiner.int8.onnx",
+        "bytes": 2581422,
+        "sha256": "82e88dad29301e29144565cd3b7347fa163f07ddb30ea60346b7c4c536adf4ba"
+      },
+      {
+        "path": "voice/model/tokens.txt",
+        "bytes": 59240,
+        "sha256": "ad0df596d9cc60c90795409549ccf7d1c4f901bdc060dd6b2b067d9ef2fddfaf"
+      }
+    ]
+  },
+  {
+    "label": "语音检测",
+    "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
+    "path": "voice/model/silero_vad.onnx",
+    "bytes": 643854,
+    "sha256": "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6"
+  },
+  {
+    "label": "MiniCPM 主模型",
+    "url": "https://huggingface.co/openbmb/MiniCPM-o-4_5-gguf/resolve/47eeee5b877167846601d816a192f9a2ee62fc25/MiniCPM-o-4_5-Q4_K_M.gguf?download=true",
+    "path": "minicpm/model/MiniCPM-o-4_5-Q4_K_M.gguf",
+    "bytes": 5026714400,
+    "sha256": "1237a97ee081b8abebc47aa7dad565701e8f5f904cdc92f6723ac4281bbc0932"
+  },
+  {
+    "label": "视觉编码器",
+    "url": "https://huggingface.co/openbmb/MiniCPM-o-4_5-gguf/resolve/47eeee5b877167846601d816a192f9a2ee62fc25/vision/MiniCPM-o-4_5-vision-F16.gguf?download=true",
+    "path": "minicpm/model/vision/MiniCPM-o-4_5-vision-F16.gguf",
+    "bytes": 1095113184,
+    "sha256": "1453678cc4e4fe18de241952962e234f265cb8dda780773526103ab8ba82f421"
+  },
+  {
+    "label": "音频编码器",
+    "url": "https://huggingface.co/openbmb/MiniCPM-o-4_5-gguf/resolve/47eeee5b877167846601d816a192f9a2ee62fc25/audio/MiniCPM-o-4_5-audio-F16.gguf?download=true",
+    "path": "minicpm/model/audio/MiniCPM-o-4_5-audio-F16.gguf",
+    "bytes": 660167904,
+    "sha256": "d5b188ac7feaf98e17175c3f9bd14bf269301bfd187439fdaa3e3a494fc32ef7"
+  }
+]

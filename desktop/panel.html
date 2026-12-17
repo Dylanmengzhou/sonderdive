@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Terra</title>
+<link rel="stylesheet" href="panel.css">
+<script type="module" src="panel.js"></script>
+</head>
+<body>
+<div id="dock">
+  <div id="tools">
+    <button id="hide" aria-label="暂停并收到系统托盘" title="暂停并收到系统托盘">×</button>
+    <button id="flower" aria-label="开始聆听">
+      <svg viewBox="0 0 64 64" aria-hidden="true">
+        <defs>
+          <radialGradient id="glass" cx=".49" cy=".55" r=".53">
+            <stop stop-color="#0641da"/><stop offset=".45" stop-color="#0088ff"/>
+            <stop offset=".77" stop-color="#11b9ff"/><stop offset=".94" stop-color="#82dcff"/>
+            <stop offset="1" stop-color="#dbf6ff"/>
+          </radialGradient>
+          <linearGradient id="light" x2="0" y2="1">
+            <stop stop-color="white" stop-opacity=".8"/><stop offset=".6" stop-color="#4e67ff" stop-opacity=".12"/><stop offset="1" stop-color="#1b1dd0" stop-opacity=".6"/>
+          </linearGradient>
+        </defs>
+        <path id="shape" d="M32 3 Q41 0 47 10 C59 10 64 22 59 31 C66 42 59 53 48 54 C41 65 29 65 23 58 C11 62 2 51 6 40 C-2 32 1 18 12 15 Q17 2 32 3Z" fill="url(#glass)" stroke="#d3f1ff" stroke-width=".9"/>
+        <use href="#shape" fill="none" stroke="url(#light)" stroke-width="3"/>
+        <path d="M21 19 Q20 16 24 18 L45 29 Q49 31 45 33 L37 34 L41 41 Q42 43 40 44 L37 46 Q35 47 34 45 L30 37 L24 42 Q21 43 21 40Z" fill="white"/>
+      </svg>
+    </button>
+    <button id="more" title="更多操作" aria-label="更多操作">•••</button>
+  </div>
+  <button id="status"><span id="label">开始聆听</span><i></i></button>
+  <section hidden aria-label="回复">
+    <header>
+      <button id="previous" aria-label="上一条回复" title="上一条回复">‹</button>
+      <button id="next" aria-label="下一条回复" title="下一条回复">›</button>
+      <span id="heading"></span>
+      <button id="fold" aria-label="收起回复" title="收起回复"><svg viewBox="0 0 16 16"><path d="m3 10 5-5 5 5"/></svg></button>
+      <button id="close" aria-label="关闭回复" title="关闭回复">×</button>
+    </header>
+    <div id="viewport"><div id="reply"></div></div>
+    <footer hidden>
+      <button id="back" aria-label="上一页" title="上一页">‹</button>
+      <span id="counter"></span>
+      <button id="forward" aria-label="下一页" title="下一页">›</button>
+    </footer>
+  </section>
+</div>
+</body>
+</html>

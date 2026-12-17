@@ -7,7 +7,7 @@ enum ReplyCardTest {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     Task { @MainActor in
-      try await check()
+      do { try await check() } catch { fatalError(String(describing: error)) }
       app.terminate(nil)
     }
     DispatchQueue.global().asyncAfter(deadline: .now() + 12) { exit(1) }
@@ -61,10 +61,12 @@ enum ReplyCardTest {
     precondition(card.isVisible && !card.isKeyWindow)
     precondition(front == NSWorkspace.shared.frontmostApplication?.processIdentifier)
     let root = card.contentView!
-    let scroll = root.subviews.compactMap { $0 as? NSVisualEffectView }.first!.subviews.compactMap {
-      $0 as? NSScrollView
-    }.first!
-    let view = scroll.documentView as! NSTextView
+    func button(_ label: String) -> NSButton {
+      root.subviews.compactMap { $0 as? NSButton }.first { $0.toolTip == label }!
+    }
+    let view = root.subviews.flatMap(\.subviews).compactMap { $0 as? NSTextView }.first!
+    let viewport = view.superview!
+    precondition(view.enclosingScrollView == nil)
     precondition(view.string == text)
     if CommandLine.arguments.contains("--preview") {
       print("Window \(card.windowNumber) frame \(card.frame)")
@@ -75,16 +77,50 @@ enum ReplyCardTest {
     layout["token"] = "different window"
     let long = String(repeating: text + "\n", count: 15)
     await present(long, anchored: false)
-    precondition(view.frame.height > scroll.frame.height)
-    view.scrollToEndOfDocument(nil)
-    precondition(scroll.documentVisibleRect.minY > 0)
-    await present("已完成", anchored: false)
-    precondition(scroll.documentVisibleRect.minY == 0 && view.string == "已完成")
-    let close = root.subviews.compactMap { $0 as? NSButton }.first!
-    close.performClick(nil)
+    precondition(view.frame.height > viewport.frame.height)
+    if CommandLine.arguments.contains("--preview") {
+      print("Long \(card.windowNumber) frame \(card.frame)")
+      fflush(stdout)
+      try await Task.sleep(for: .seconds(2))
+    }
+    let first = view.frame.minY
+    button("下一页").performClick(nil)
+    let second = view.frame.minY
+    precondition(second > first)
+    button("收起回复").performClick(nil)
+    precondition(viewport.isHidden && card.frame.height == 36)
+    button("展开回复").performClick(nil)
+    precondition(!viewport.isHidden && view.frame.minY == second)
+    card.beginInput()
+    card.beginInput()
+    card.endInput()
+    precondition(card.ignoresMouseEvents)
+    card.endInput()
+    precondition(!card.ignoresMouseEvents)
+    card.present("已完成", layout: nil, avoiding: hud, snapshot: { scene }) {
+      _, _, _, _ in preconditionFailure("Should stay on the selected page")
+    }
+    precondition(view.frame.minY == second && button("下一条回复").isEnabled)
+    button("下一条回复").performClick(nil)
+    precondition(view.string == "已完成" && button("下一页").isHidden)
+    button("上一条回复").performClick(nil)
+    precondition(view.frame.minY == second)
+    button("关闭回复").performClick(nil)
     precondition(!card.isVisible && view.string.isEmpty)
-
-    // Pausing while a frame is being read must not bring a dismissed card back.
+    card.restore()
+    precondition(card.isVisible && view.frame.minY == second)
+    var pages = 2
+    while button("下一页").isEnabled {
+      let position = view.frame.minY
+      button("下一页").performClick(nil)
+      pages += 1
+      precondition(view.frame.minY > position && pages < 100)
+    }
+    precondition(view.frame.minY == 0)
+    card.clearHistory()
+    card.restore()
+    precondition(!card.hasHistory && !card.isVisible && view.string.isEmpty)
+    // A pending snapshot must never resurrect a closed card.
     card.present(
       text, layout: nil, avoiding: hud,
       snapshot: {
@@ -96,7 +132,7 @@ enum ReplyCardTest {
     }
     card.dismiss()
     try await Task.sleep(for: .milliseconds(40))
-    precondition(placements == 3 && !card.isVisible)
+    precondition(placements == 2 && !card.isVisible)
     print("ReplyCardTest passed")
   }
 }

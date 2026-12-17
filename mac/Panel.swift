@@ -84,7 +84,6 @@ private final class CapsuleButton: NSButton {
   }
   required init?(coder: NSCoder) { nil }
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-  override func menu(for event: NSEvent) -> NSMenu? { (window as? VoicePanel)?.options() }
   // A grant or an asynchronous pause while the mouse is down must not turn
   // a click on the lock or stop control into a new recording.
   override func mouseDown(with event: NSEvent) {
@@ -177,7 +176,6 @@ private final class PanelSurface: NSView {
   override func mouseDown(with e: NSEvent) { owner?.beginDrag(with: e) }
   override func mouseDragged(with e: NSEvent) { owner?.dragPanel() }
   override func mouseUp(with e: NSEvent) { owner?.endDrag() }
-  override func menu(for event: NSEvent) -> NSMenu? { owner?.options() }
 }
 
 @MainActor final class VoicePanel: NSPanel {
@@ -194,6 +192,7 @@ private final class PanelSurface: NSView {
   private var turns = 0
   private var statusText = "正在准备…", caption = "", notice = ""
   let reply = ReplyCard()
+  var updateAvailable = false
   private var item: NSStatusItem?
   private var trackingStart: (mouse: NSPoint, origin: NSPoint, intent: CapsuleButton.Symbol?)?
   private var moved = false
@@ -240,6 +239,8 @@ private final class PanelSurface: NSView {
     label.isSelectable = false
     label.isEditable = false
     label.wantsLayer = true
+    label.cell?.usesSingleLineMode = true
+    label.layer?.masksToBounds = true
     for button in allButtons {
       button.target = self
       button.action = #selector(pressed(_:))
@@ -251,10 +252,23 @@ private final class PanelSurface: NSView {
       self, selector: #selector(screensChanged),
       name: NSApplication.didChangeScreenParametersNotification, object: nil)
     place(on: NSScreen.main, animated: false)
-    render(animate: false)
+    render()
   }
   override var canBecomeKey: Bool { false }
   override var canBecomeMain: Bool { false }
+  // Handle the orb, capsule and its buttons before AppKit tries to align a
+  // contextual menu with the pointer at the very top of the display.
+  override func sendEvent(_ event: NSEvent) {
+    if event.type == .rightMouseDown ||
+      (event.type == .leftMouseDown && event.modifierFlags.contains(.control)),
+      surface.hitTest(event.locationInWindow) != nil
+    {
+      let capsule = convertToScreen(surface.convert(primaryFrame, to: nil))
+      showOptions(beside: capsule, on: currentScreen)
+      return
+    }
+    super.sendEvent(event)
+  }
   @objc private func screensChanged() {
     reply.dismiss()
     place(on: currentScreen, animated: false)
@@ -294,7 +308,7 @@ private final class PanelSurface: NSView {
     }
     hot = false
     orderFrontRegardless()
-    render(animate: false)
+    render()
   }
   func setPermissionBlocked(_ blocked: Bool) {
     guard permissionBlocked != blocked else { return }
@@ -307,7 +321,7 @@ private final class PanelSurface: NSView {
     phase = .ready
     bubble.alphaValue = blocked ? 0.86 : 1
     if blocked && item != nil { showPanel() }
-    render(animate: false)
+    render()
   }
 
   func update(_ state: [String: Any]) {
@@ -319,10 +333,7 @@ private final class PanelSurface: NSView {
     caption = state["caption"] as? String ?? ""
     phase = (state["phase"] as? String).flatMap(PanelPhase.init(rawValue:)) ?? .notice
     if let info = state["notice"] as? String { notice = info }
-    if !listening || phase == .speaking || phase == .working || phase == .starting {
-      reply.dismiss()
-    }
-    render(animate: isVisible)
+    render()
   }
 
   private var stateTitle: String {
@@ -340,10 +351,16 @@ private final class PanelSurface: NSView {
     }
   }
 
-  private func render(animate: Bool) {
-    label.stringValue = stateTitle
+  private func render() {
+    // Change the text and its hit targets together, even during rapid transcripts.
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    defer { CATransaction.commit() }
+    label.stringValue = stateTitle.components(separatedBy: .newlines).joined(separator: " ")
     label.lineBreakMode = phase == .speaking ? .byTruncatingHead : .byTruncatingTail
-    let w = min(336, max(88, ceil(label.intrinsicContentSize.width) + 38))
+    let inset: CGFloat = 10
+    let trailing: CGFloat = phase == .saving ? inset : 32
+    let w = min(336, max(96, ceil(label.intrinsicContentSize.width) + inset + trailing + 8))
     let cx = centerX(w)
     let dst = NSRect(x: cx - w / 2, y: 53, width: w, height: 28)
     primaryFrame = dst
@@ -370,26 +387,13 @@ private final class PanelSurface: NSView {
     closeControl.isHidden = permissionBlocked || !hot
 
     let lineHeight = ceil(label.intrinsicContentSize.height)
-    let textFrame = NSRect(
-      x: 8, y: 14 - lineHeight / 2, width: w - (action.isHidden ? 16 : 31), height: lineHeight)
-    let speed: Double = !animate || reduced ? 0 : 0.15
-    NSAnimationContext.runAnimationGroup { context in
-      context.duration = speed
-      context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-      func set(_ view: NSView, _ rect: NSRect) {
-        guard view.frame != rect else { return }
-        if speed > 0 && !view.isHiddenOrHasHiddenAncestor && view.frame != .zero {
-          view.animator().frame = rect
-        } else {
-          view.frame = rect
-        }
-      }
-      set(bubble, dst)
-      set(label, textFrame)
-      set(orb, NSRect(x: cx - 29, y: 3, width: 58, height: 58))
-      set(action, NSRect(x: w - 28, y: 0, width: 28, height: 28))
-      set(closeControl, NSRect(x: dst.minX - 14, y: dst.minY - 10, width: 22, height: 22))
-    }
+    bubble.frame = dst
+    bubble.layoutSubtreeIfNeeded()
+    label.frame = NSRect(
+      x: inset, y: 14 - lineHeight / 2, width: w - inset - trailing, height: lineHeight)
+    action.frame = NSRect(x: w - 28, y: 0, width: 28, height: 28)
+    orb.frame = NSRect(x: cx - 29, y: 3, width: 58, height: 58)
+    closeControl.frame = NSRect(x: dst.minX - 14, y: dst.minY - 10, width: 22, height: 22)
     updateItem()
   }
 
@@ -424,10 +428,6 @@ private final class PanelSurface: NSView {
     updateOrb()
   }
   fileprivate func beginDrag(with event: NSEvent) {
-    if event.modifierFlags.contains(.control) {
-      showOptions(at: event)
-      return
-    }
     trackingStart = (NSEvent.mouseLocation, frame.origin, action.isEnabled ? action.symbol : nil)
     moved = false
   }
@@ -449,7 +449,7 @@ private final class PanelSurface: NSView {
       }
       hover(nil)
       place(on: display, animated: true)
-      render(animate: true)
+      render()
     } else if start.intent == action.symbol {
       pressed(action)
     }
@@ -486,16 +486,19 @@ private final class PanelSurface: NSView {
     b.toolTip = recording ? "Terra 正在录音和录屏 · 点击展开" : "展开 Terra"
   }
   @objc private func trayClicked() {
-    if NSApp.currentEvent?.type == .rightMouseUp, let b = item?.button {
-      options().popUp(positioning: nil, at: NSPoint(x: 0, y: b.bounds.height), in: b)
+    if NSApp.currentEvent?.type == .rightMouseUp, let b = item?.button, let window = b.window {
+      showOptions(beside: window.convertToScreen(b.convert(b.bounds, to: nil)), on: window.screen)
     } else {
       showPanel()
     }
   }
   @objc private func menuClicked(_ sender: NSMenuItem) {
-    if let name = sender.identifier?.rawValue { sink(name) }
+    guard let name = sender.identifier?.rawValue else { return }
+    if name == "replies" { reply.restore(); return }
+    if name == "reset" { reply.clearHistory() }
+    sink(name)
   }
-  fileprivate func options() -> NSMenu {
+  func options() -> NSMenu {
     let menu = NSMenu()
     menu.autoenablesItems = false
     func add(_ text: String, _ action: String? = nil, enabled: Bool = true) {
@@ -515,17 +518,38 @@ private final class PanelSurface: NSView {
       menu.addItem(.separator())
       add(listening ? "暂停语音" : historyTitle, "toggle", enabled: phase != .saving)
       add("停止 Esc", "stop", enabled: listening)
+      add("查看回复", "replies", enabled: reply.hasHistory)
       add("清空记忆", "reset")
     }
     menu.addItem(.separator())
     add("模型设置…", "models")
+    #if TERRA_APP
+      add(updateAvailable ? "软件更新 · 有新版本…" : "软件更新…", "updates")
+    #endif
     add("打开日志文件夹", "logs")
     if !permissionBlocked { add("回放日志", "replay", enabled: !recording && !listening) }
     menu.addItem(.separator())
     add("退出 Terra", "quit")
     return menu
   }
-  fileprivate func showOptions(at event: NSEvent?) {
-    if let event { NSMenu.popUpContextMenu(options(), with: event, for: surface) }
+  // NSMenu uses the top corner in global (bottom-up) screen points. The
+  // visible frame excludes the menu bar and Dock, including on other displays.
+  static func menuOrigin(beside anchor: NSRect, size: NSSize, visible: NSRect) -> NSPoint {
+    let bounds = visible.insetBy(dx: 10, dy: 10)
+    let x = max(bounds.minX, min(anchor.midX - size.width / 2, bounds.maxX - size.width))
+    var top = min(anchor.minY - 10, bounds.maxY)
+    if top - size.height < bounds.minY {
+      top = min(bounds.maxY, max(bounds.minY + size.height, anchor.maxY + 10 + size.height))
+    }
+    return NSPoint(x: x, y: top)
+  }
+  private func showOptions(beside anchor: NSRect, on screen: NSScreen?) {
+    guard let screen = screen ?? NSScreen.main else { return }
+    let menu = options()
+    let size = menu.size
+    var point = Self.menuOrigin(beside: anchor, size: size, visible: screen.visibleFrame)
+    if NSApp.userInterfaceLayoutDirection == .rightToLeft { point.x += size.width }
+    menu.popUp(positioning: nil, at: point, in: nil)
+    hover(nil)
   }
 }

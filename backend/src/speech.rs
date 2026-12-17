@@ -102,8 +102,20 @@ struct Decoder {
 }
 
 fn launch(cloud: Option<bool>) -> anyhow::Result<Decoder> {
+    let mut model_root = None;
     let mut cmd = if let Some(bundle) = crate::bundle_contents() {
-        Command::new(bundle.join("Helpers/terra-speech"))
+        model_root = crate::model_paths::downloaded_root(&bundle)?;
+        #[cfg(unix)]
+        let command = Command::new(bundle.join("Helpers/terra-speech"));
+        #[cfg(windows)]
+        let command = {
+            let mut c = Command::new(bundle.join("runtime/python.exe"));
+            c.creation_flags(0x08000000)
+                .args(["-I", "-X", "utf8", "-u", "-B"])
+                .arg(bundle.join("runtime/asr.py"));
+            c
+        };
+        command
     } else {
         let root = if cfg!(test) {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -114,6 +126,9 @@ fn launch(cloud: Option<bool>) -> anyhow::Result<Decoder> {
         cmd.current_dir(root).arg("voice/asr.py");
         cmd
     };
+    if let Some(root) = model_root {
+        cmd.arg("--model-dir").arg(root.join("voice/model"));
+    }
     cmd.arg("--clock");
     match cloud {
         None => {
@@ -124,10 +139,11 @@ fn launch(cloud: Option<bool>) -> anyhow::Result<Decoder> {
         }
         Some(false) => {}
     }
-    let mut child = cmd
-        .env_clear()
+    #[cfg(unix)]
+    cmd.env_clear()
         .env("PATH", "/usr/bin:/bin")
-        .env("LANG", "en_US.UTF-8")
+        .env("LANG", "en_US.UTF-8");
+    let mut child = cmd
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
