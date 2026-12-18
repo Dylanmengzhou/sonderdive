@@ -24,18 +24,28 @@ var instance: Int32 = -1
 #if TERRA_APP
   var link: WorkerLink!
   @MainActor var repairingModels = false
+  @MainActor let composer = TextComposer { text in
+    guard !repairingModels, permissions.refresh().canUseText, link.started else {
+      if !repairingModels { permissions.refresh(requested: true) }
+      return false
+    }
+    emit(["event": "text", "text": text])
+    return true
+  }
   @MainActor func setRepairingModels(_ repairing: Bool) {
     repairingModels = repairing
     if repairing {
       cancelComputerInput()
       mic.stop()
       recorder.stop { _ in }
+      composer.dismiss()
+      recorder.endText()
       emit(["event": "modelsUnavailable"])
       panel.setPermissionBlocked(true)
     } else {
       let access = permissions.refresh()
-      panel.setPermissionBlocked(!access.ready)
-      if access.ready && !link.started {
+      panel.setPermissionBlocked(!access.canUseText)
+      if access.canUseText && !link.started {
         do { try link.start() } catch { lifecycle.end("无法启动 Terra 后端，请检查应用是否完整。") }
       }
     }
@@ -65,10 +75,27 @@ private let screenTextQueue = DispatchQueue(label: "local.terra.screen-text", qo
 
 @MainActor func panelAction(_ event: String) {
   #if TERRA_APP
-    if repairingModels && event == "toggle" {
+    if repairingModels && (event == "toggle" || event == "compose") {
       postToDesktop("revealDownloads")
       return
     }
+    if event == "compose" {
+      if composer.isVisible { composer.dismiss(); return }
+      if openingModels || modelWindow?.isVisible == true { modelWindow?.reveal(); return }
+      guard permissions.refresh().canUseText else {
+        permissions.refresh(requested: true)
+        return
+      }
+      if !panel.isVisible { panel.showPanel() }
+      if !link.started {
+        do { try link.start() } catch { lifecycle.end("无法启动 Terra 后端"); return }
+      }
+      cancelComputerInput()
+      emit(["event": "compose"])
+      return
+    }
+    if event == "toggle" || event == "models" { composer.dismiss() }
+    if event == "reset" { composer.clear() }
     if event == "updates" {
       postToDesktop("updates", ["show": true])
       return
@@ -121,7 +148,11 @@ private let screenTextQueue = DispatchQueue(label: "local.terra.screen-text", qo
 }
 
 let panel: VoicePanel = MainActor.assumeIsolated {
-  let panel = VoicePanel { event in panelAction(event) }
+  #if TERRA_APP
+    let panel = VoicePanel(supportsText: true) { event in panelAction(event) }
+  #else
+    let panel = VoicePanel { event in panelAction(event) }
+  #endif
   #if !TERRA_APP
     if !quiet { panel.showPanel() }
   #endif
@@ -132,8 +163,15 @@ let permissions: PermissionController = MainActor.assumeIsolated {
   PermissionController { state, wasReady in
     #if TERRA_APP
       if repairingModels { return }
+      if !state.canUseText {
+        composer.dismiss()
+        recorder.endText()
+        cancelComputerInput()
+      }
+      panel.setPermissionBlocked(!state.canUseText)
+    #else
+      panel.setPermissionBlocked(!state.ready)
     #endif
-    panel.setPermissionBlocked(!state.ready)
     if wasReady && !state.ready {
       cancelComputerInput()
       mic.stop()
@@ -203,6 +241,20 @@ var monitor: Any?
       }
     #endif
     switch r["op"] as? String {
+    #if TERRA_APP
+    case "openText":
+      guard !repairingModels, permissions.canUseText, !openingModels, modelWindow?.isVisible != true else { return }
+      composer.present(below: panel)
+      return
+    case "textBegin":
+      guard !repairingModels, permissions.canUseText else { emit(["event":"stop"]); return }
+      composer.clear()
+      recorder.beginText()
+      return
+    case "textEnd":
+      recorder.endText()
+      return
+    #endif
     case "status":
       panel.update(r)
       if !panel.permissionBlocked, panel.isVisible, r["phase"] as? String == "result",
@@ -210,7 +262,7 @@ var monitor: Any?
       {
         panel.reply.present(
           text, layout: r["layout"] as? Obj, avoiding: panel.frame,
-          snapshot: { await recorder.replySnapshot() },
+          snapshot: recorder.replySnapshotProvider(),
           placed: { frame, display, anchored, analyzed in
             emit([
               "event": "reply_placed", "displayID": display, "anchored": anchored,
@@ -222,14 +274,15 @@ var monitor: Any?
     case "openModels" where !quiet:
       showModels(r["message"] as? String)
     case "modelProfile" where !quiet:
-      guard permissions.ready, !openingModels, modelWindow?.isVisible != true else {
+      let textOnly = r["textOnly"] as? Bool == true
+      guard (textOnly ? permissions.canUseText : permissions.ready), !openingModels, modelWindow?.isVisible != true else {
         reply(["error": "请先完成设置"])
         return
       }
       Task { @MainActor in
         do {
           let profile = try await Task.detached(priority: .userInitiated) {
-            try ModelSettings().profile()
+            try ModelSettings().profile(textOnly: textOnly)
           }.value
           reply(profile)
         } catch {
@@ -237,7 +290,7 @@ var monitor: Any?
         }
       }
     case "screenText" where !quiet:
-      guard permissions.ready, let jpeg = r["jpeg"] as? String else { throw Issue("无法读取屏幕文字") }
+      guard (permissions.ready || (recorder.textActive && permissions.canUseText)), let jpeg = r["jpeg"] as? String else { throw Issue("无法读取屏幕文字") }
       screenTextQueue.async {
         let items = try? ScreenText.recognize(jpeg)
         DispatchQueue.main.async {
@@ -269,13 +322,13 @@ var monitor: Any?
         "bundle": f.bundleIdentifier ?? "",
       ])
     case "computerFrame":
-      guard quiet || permissions.ready else { throw Issue("Terra 权限不足") }
+      guard quiet || permissions.ready || (recorder.textActive && permissions.canUseText) else { throw Issue("Terra 权限不足") }
       recorder.computerFrame(r, completion: reply)
     case "cancelComputer":
       cancelComputerInput()
       reply([:])
     case "computer":
-      guard quiet || permissions.ready else { throw Issue("Terra 权限不足") }
+      guard quiet || permissions.ready || (recorder.textActive && permissions.canUseText) else { throw Issue("Terra 权限不足") }
       if r["hideReply"] as? Bool == true { panel.reply.dismiss() }
       let epoch = computerInputEpoch
       Task { @MainActor in
@@ -355,6 +408,14 @@ var monitor: Any?
     ]) { e in
       if e.cgEvent?.getIntegerValueField(.eventSourceUserData) == marker { return }
       MainActor.assumeIsolated { cancelComputerInput() }
+      #if TERRA_APP
+        if e.type == .keyDown && e.keyCode == 17 && !e.isARepeat
+          && e.modifierFlags.intersection([.control, .option, .command, .shift]) == [.control, .option]
+        {
+          MainActor.assumeIsolated { panelAction("compose") }
+          return
+        }
+      #endif
       if e.type == .keyDown && e.keyCode == 53 {
         emit(["event": "stop"])
       } else if e.type == .keyDown && e.keyCode == 49

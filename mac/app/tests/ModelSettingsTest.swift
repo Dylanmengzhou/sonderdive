@@ -138,6 +138,9 @@ enum ModelSettingsTest {
       profile["volcKey"] as? String == "secret-speech" && profile["apiKey"] as? String == "secret-d"
     )
     try checkNoSecrets()
+    reads.removeAll()
+    let textProfile = try store.profile(textOnly: true)
+    try check(textProfile["volcKey"] == nil && reads == [moved.account])
     _ = try store.saveSpeech(cloud: false, replacement: "")
     reads.removeAll()
     try check(try wire()["volcKey"] == nil && reads == [moved.account])

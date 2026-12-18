@@ -771,3 +771,24 @@ async fn short_final_still_gets_a_plan() {
     assert_eq!(r.plans().len(), 1);
     assert_eq!(r.plans()[0]["partial"], false);
 }
+
+#[tokio::test]
+async fn text_and_voice_share_one_dialogue_and_planner() {
+    let mut r = rig(|_, _| vec![done()], ack);
+    r.confirm("打开待办清单");
+    assert_eq!(r.finish().await, "已核对结果");
+    r.c.begin(2);
+    r.c.transcript(
+        &json!({"event":"final","text":"总结里面的内容","provider":"text"}),
+        None,
+    );
+    assert_eq!(r.finish().await, "已核对结果");
+    r.c.begin(3);
+    r.confirm("接着做第二条");
+    assert_eq!(r.finish().await, "已核对结果");
+    let plans = r.plans();
+    assert_eq!(plans[1]["context"][0]["text"], "打开待办清单");
+    assert_eq!(plans[1]["goal"], "总结里面的内容");
+    assert_eq!(plans[2]["context"][2]["text"], "总结里面的内容");
+    assert_eq!(r.c.dialog.turns, 3);
+}

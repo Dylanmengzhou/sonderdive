@@ -162,6 +162,20 @@ final class ScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate {
 
   // Reuse the latest video sample for placement without requesting another
   // frame, reconfiguring capture or passing more pixels across the bridge.
+  // Capture only the last sample before a typed turn tears down its stream.
+  // Placement still checks the foreground window after encoding.
+  func finalSnapshotProvider() -> @MainActor () async -> ReplySnapshot? {
+    guard let sample = source, let current = try? target(),
+      displayID == current.display.displayID, current.bounds == bounds,
+      sample.pid == current.app.processIdentifier
+    else { return { nil } }
+    return {
+      guard let image = await sample.placementImage(),
+        (try? self.target().token) == current.token else { return nil }
+      return ReplySnapshot(displayID: current.display.displayID, token: current.token, image: image)
+    }
+  }
+
   func replySnapshot() async -> ReplySnapshot? {
     guard let sample = source, let current = try? target(),
       displayID == current.display.displayID, current.bounds == bounds,

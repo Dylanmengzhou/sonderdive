@@ -19,6 +19,7 @@
     "package:dmg": "bash mac/package-dmg.sh",
     "test:desktop": "cargo test --locked --release --manifest-path src-tauri/Cargo.toml && node tests/desktop.js",
     "test:panel": "mkdir -p mac/bin && swiftc -swift-version 5 mac/PanelOrb.swift mac/ReplyPlacement.swift mac/ReplyBubbles.swift mac/ReplyCard.swift mac/Panel.swift mac/PanelTests.swift -o mac/bin/panel-tests && mac/bin/panel-tests",
+    "test:text": "mkdir -p mac/bin && swiftc -swift-version 5 -parse-as-library mac/PanelOrb.swift mac/ReplyPlacement.swift mac/ReplyBubbles.swift mac/ReplyCard.swift mac/Panel.swift mac/app/TextComposer.swift mac/app/tests/TextComposerTest.swift -o mac/bin/test-text && mac/bin/test-text",
     "test:reply": "mkdir -p mac/bin && swiftc -swift-version 5 -parse-as-library mac/ReplyPlacement.swift mac/ReplyBubbles.swift mac/ReplyCard.swift mac/app/tests/ReplyCardTest.swift -o mac/bin/test-reply && mac/bin/test-reply",
     "test:draw": "node kleki/verify.js",
     "draw": "bash mac/run.sh",

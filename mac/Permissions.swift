@@ -39,6 +39,7 @@ struct TerraAccess: Equatable {
   }
   var missing: Set<TerraPermission> { Set(TerraPermission.allCases.filter { !allows($0) }) }
   var ready: Bool { missing.isEmpty }
+  var canUseText: Bool { screen && accessibility }
 
   var fields: [String: Any] {
     ["mic": microphone.rawValue, "screen": screen, "ax": accessibility, "enforceAll": true]
@@ -71,6 +72,7 @@ final class PermissionController: NSObject {
   private var askingForMic = false
   private(set) var window: PermissionWindow?
   var ready: Bool { gate.access?.ready == true }
+  var canUseText: Bool { gate.access?.canUseText == true }
 
   init(
     read: @escaping () -> TerraAccess = TerraAccess.current,

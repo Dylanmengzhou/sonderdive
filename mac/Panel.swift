@@ -67,7 +67,7 @@ private final class CapsuleGlass: NSView {
 }
 
 private final class CapsuleButton: NSButton {
-  enum Symbol { case play, stop, lock, collapse }
+  enum Symbol { case play, stop, lock, collapse, keyboard }
   var symbol: Symbol { didSet { if oldValue != symbol { needsDisplay = true } } }
   private var pressSymbol: Symbol?
   var hot = false { didSet { if oldValue != hot { needsDisplay = true } } }
@@ -136,6 +136,7 @@ private final class CapsuleButton: NSButton {
       ink.setFill()
       circle.fill()
       return
+    case .keyboard: name = "keyboard"
     case .lock: name = "lock.fill"
     case .collapse: name = "xmark"
     }
@@ -184,6 +185,10 @@ private final class PanelSurface: NSView {
   private let orb = PanelOrb(frame: .zero)
   private let label = NSTextField(labelWithString: "")
   private let action = CapsuleButton(.play, label: "开始语音")
+  private let keyboard = CapsuleButton(.keyboard, label: "文字输入")
+  private let supportsText: Bool
+  private var textTask = false
+  private var busy: Bool { listening || textTask }
   private let closeControl = CapsuleButton(.collapse, label: "收起面板")
   private let sink: (String) -> Void
   private var phase: PanelPhase = .boot
@@ -199,16 +204,18 @@ private final class PanelSurface: NSView {
   private var anchor: Anchor = .center
   private enum Anchor { case left, center, right }
   private var captureStatus: String {
+    if textTask { return "文字指令 · 正在使用屏幕" }
     if recording { return listening ? "正在录音和录屏" : "正在保存本机回放" }
     return listening ? "正在准备麦克风及录屏" : "麦克风及录制已关"
   }
   private var reduced: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
   private var primaryFrame: NSRect = .zero
   private var historyTitle: String { turns > 0 ? "继续语音" : "开始语音" }
-  private var allButtons: [CapsuleButton] { [action, closeControl] }
+  private var allButtons: [CapsuleButton] { [action, closeControl, keyboard] }
   private var currentScreen: NSScreen? { screen ?? NSScreen.main }
 
-  init(sink: @escaping (String) -> Void) {
+  init(supportsText: Bool = false, sink: @escaping (String) -> Void) {
+    self.supportsText = supportsText
     self.sink = sink
     super.init(
       contentRect: NSRect(x: 0, y: 0, width: 396, height: 100),
@@ -232,6 +239,8 @@ private final class PanelSurface: NSView {
     }
     bubble.content.addSubview(label)
     bubble.content.addSubview(action)
+    bubble.content.addSubview(keyboard)
+    keyboard.toolTip = "文字输入 · ⌃⌥T"
     label.font = .systemFont(ofSize: 11.5, weight: .medium)
     label.alignment = .center
     label.textColor = .labelColor
@@ -315,6 +324,7 @@ private final class PanelSurface: NSView {
     permissionBlocked = blocked
     reply.dismiss()
     listening = false
+    textTask = false
     recording = false
     caption = ""
     statusText = ""
@@ -326,6 +336,7 @@ private final class PanelSurface: NSView {
 
   func update(_ state: [String: Any]) {
     guard !permissionBlocked else { return }
+    textTask = state["typingTask"] as? Bool == true
     listening = state["listening"] as? Bool == true
     recording = state["recording"] as? Bool == true
     turns = max(0, state["turns"] as? Int ?? turns)
@@ -345,7 +356,7 @@ private final class PanelSurface: NSView {
     case .speaking, .working:
       if !caption.isEmpty { return caption }
       return phase == .speaking ? "正在聆听" : "正在操作"
-    case .listening, .result: return "正在聆听"
+    case .listening, .result: return listening ? "正在聆听" : "已完成"
     case .paused: return "已暂停"
     case .notice: return statusText
     }
@@ -359,7 +370,8 @@ private final class PanelSurface: NSView {
     label.stringValue = stateTitle.components(separatedBy: .newlines).joined(separator: " ")
     label.lineBreakMode = phase == .speaking ? .byTruncatingHead : .byTruncatingTail
     let inset: CGFloat = 10
-    let trailing: CGFloat = phase == .saving ? inset : 32
+    keyboard.isHidden = !supportsText || phase == .saving
+    let trailing: CGFloat = phase == .saving ? inset : keyboard.isHidden ? 32 : 60
     let w = min(336, max(96, ceil(label.intrinsicContentSize.width) + inset + trailing + 8))
     let cx = centerX(w)
     let dst = NSRect(x: cx - w / 2, y: 53, width: w, height: 28)
@@ -377,13 +389,13 @@ private final class PanelSurface: NSView {
     label.setAccessibilityHelp(info.joined(separator: "。"))
     orb.isHidden = !isVisible
     updateOrb()
-    action.symbol = permissionBlocked ? .lock : listening ? .stop : .play
+    action.symbol = permissionBlocked ? .lock : busy ? .stop : .play
     action.isHidden = phase == .saving
     action.isEnabled = !action.isHidden
-    let title = permissionBlocked ? "打开权限设置" : listening ? "停止 Esc" : historyTitle
+    let title = permissionBlocked ? "打开权限设置" : busy ? "停止 Esc" : historyTitle
     action.setAccessibilityLabel(title)
     action.toolTip = permissionBlocked ? title :
-      listening ? "停止操作并暂停语音 · Esc" : title + " · ⌃⌥空格\n" + notice
+      busy ? "停止操作并暂停语音 · Esc" : title + " · ⌃⌥空格\n" + notice
     closeControl.isHidden = permissionBlocked || !hot
 
     let lineHeight = ceil(label.intrinsicContentSize.height)
@@ -391,6 +403,7 @@ private final class PanelSurface: NSView {
     bubble.layoutSubtreeIfNeeded()
     label.frame = NSRect(
       x: inset, y: 14 - lineHeight / 2, width: w - inset - trailing, height: lineHeight)
+    keyboard.frame = NSRect(x: w - 56, y: 0, width: 28, height: 28)
     action.frame = NSRect(x: w - 28, y: 0, width: 28, height: 28)
     orb.frame = NSRect(x: cx - 29, y: 3, width: 58, height: 58)
     closeControl.frame = NSRect(x: dst.minX - 14, y: dst.minY - 10, width: 22, height: 22)
@@ -455,10 +468,12 @@ private final class PanelSurface: NSView {
     }
   }
   @objc private func pressed(_ sender: NSButton) {
-    if sender === closeControl {
+    if sender === keyboard {
+      sink("compose")
+    } else if sender === closeControl {
       collapse()
     } else if sender === action && action.isEnabled {
-      sink(permissionBlocked ? "permissions" : listening ? "stop" : "toggle")
+      sink(permissionBlocked ? "permissions" : busy ? "stop" : "toggle")
     }
   }
   private func collapse() {
@@ -516,11 +531,12 @@ private final class PanelSurface: NSView {
       add(captureStatus)
       if !notice.isEmpty { add(notice) }
       menu.addItem(.separator())
-      add(listening ? "暂停语音" : historyTitle, "toggle", enabled: phase != .saving)
-      add("停止 Esc", "stop", enabled: listening)
+      if !textTask { add(listening ? "暂停语音" : historyTitle, "toggle", enabled: phase != .saving) }
+      add("停止 Esc", "stop", enabled: busy)
       add("查看回复", "replies", enabled: reply.hasHistory)
       add("清空记忆", "reset")
     }
+    if supportsText { add("文字输入…   ⌃⌥T", "compose", enabled: phase != .saving) }
     menu.addItem(.separator())
     add("模型设置…", "models")
     #if TERRA_APP

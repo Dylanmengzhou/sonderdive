@@ -26,6 +26,7 @@ enum PermissionGateTest {
     for (mask, state) in states.enumerated() {
       var gate = PermissionGate()
       precondition(state.ready == (mask == 0))
+      precondition(state.canUseText == (mask & 6 == 0))
       precondition(state.missing.count == mask.nonzeroBitCount)
       precondition(gate.check(state) == (state.ready ? .hide : .update))
       for _ in 0..<3 {

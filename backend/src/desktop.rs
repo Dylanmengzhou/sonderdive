@@ -24,12 +24,14 @@ enum Phase {
     Checking,
     Starting,
     Listening,
+    Text,
     Saving,
 }
 enum Update {
     Warm(bool),
     Permissions(Value),
     Configured(Result<Profile>),
+    Typed(String, Result<Profile>),
     Recording(Value),
     MicOpen,
     Ready(Value, tokio::sync::oneshot::Receiver<bool>),
@@ -98,6 +100,7 @@ struct Desktop {
     tx: Sender,
     ignored: bool,
     models_pending: bool,
+    compose_pending: bool,
     release: Option<Instant>,
 }
 impl Desktop {
@@ -108,12 +111,14 @@ impl Desktop {
         )
     }
     fn status(&self, phase: &str, text: &str, caption: &str) -> Value {
-        let notice = if self.volc.is_some() {
+        let notice = if self.phase == Phase::Text {
+            "文字指令 · 使用当前屏幕，未开启麦克风或录制"
+        } else if self.volc.is_some() {
             "火山识别 · 指令和屏幕信息交给所选模型 · 本机录音录屏"
         } else {
             "本机识别 · 指令和屏幕信息交给所选模型 · 本机录音录屏"
         };
-        json!({"op":"status","text":text,"phase":phase,"caption":caption,"notice":notice,"turns":self.computer.dialog.turns,"listening":self.listening(),"recording":self.archive.is_some()})
+        json!({"op":"status","text":text,"phase":phase,"caption":caption,"notice":notice,"turns":self.computer.dialog.turns,"listening":self.listening(),"typingTask":self.phase == Phase::Text,"recording":self.archive.is_some()})
     }
     fn show(&self, phase: &str, text: &str, caption: &str) {
         self.bridge.send(self.status(phase, text, caption));
@@ -152,6 +157,53 @@ impl Desktop {
             }
             log.event(event);
             result
+        }
+    }
+    // A typed turn uses the same planner and dialogue, but never starts ASR,
+    // the microphone, or the session recorder. The native screen feed is scoped
+    // to the turn and is released on success, cancellation and failure.
+    fn start_text(&mut self, input: &str) {
+        let text = input.trim();
+        if self.phase != Phase::Idle
+            || self.models_pending
+            || text.is_empty()
+            || text.chars().count() > 8192
+        {
+            return;
+        }
+        self.generation += 1;
+        self.phase = Phase::Text;
+        self.ignored = false;
+        self.show("working", "正在处理文字指令", "");
+        let text = text.to_owned();
+        let profile = self
+            .bridge
+            .request("modelProfile", json!({"textOnly":true}));
+        self.post(async move { Ok(Update::Typed(text, profile.await.and_then(Profile::parse))) });
+    }
+
+    fn finish_text(&mut self) {
+        if self.phase != Phase::Text {
+            return;
+        }
+        self.generation += 1;
+        self.phase = Phase::Idle;
+        let idle = Computer::idle(self.bridge.clone(), self.log.clone());
+        self.computer.dialog = std::mem::replace(&mut self.computer, idle).close();
+        self.bridge.send(json!({"op":"textEnd"}));
+    }
+
+    fn compose(&mut self) {
+        self.finish_text();
+        if self.phase == Phase::Idle {
+            self.show("paused", "等待文字指令", "");
+            self.bridge.send(json!({"op":"openText"}));
+        } else {
+            // Do not expose the editor or its draft in an ongoing recording.
+            self.compose_pending = true;
+            if self.listening() {
+                self.pause(None);
+            }
         }
     }
     fn start(&mut self) {
@@ -286,6 +338,11 @@ impl Desktop {
         }
     }
     fn pause(&mut self, message: Option<String>) {
+        if self.phase == Phase::Text {
+            self.finish_text();
+            self.show("paused", message.as_deref().unwrap_or("已暂停"), "");
+            return;
+        }
         if self.phase == Phase::Saving {
             return;
         }
@@ -412,6 +469,22 @@ impl Desktop {
                 }
             }
             Update::Permissions(p) => self.prepare_model(p)?,
+            Update::Typed(text, Ok(profile)) => {
+                self.log.protect(&profile.key)?;
+                self.computer.configure(profile);
+                self.bridge.send(json!({"op":"textBegin"}));
+                self.computer.begin(self.log.next_request());
+                self.computer.transcript(
+                    &json!({"event":"final","provider":"text","text":text}),
+                    None,
+                );
+            }
+            Update::Typed(_, Err(error)) => {
+                self.finish_text();
+                self.show("notice", "请检查模型设置", "");
+                self.bridge
+                    .send(json!({"op":"openModels","message":error.to_string()}));
+            }
             Update::Configured(Ok(profile)) => self.start_recording(profile)?,
             Update::Configured(Err(error)) => {
                 self.phase = Phase::Idle;
@@ -459,6 +532,9 @@ impl Desktop {
                 if std::mem::take(&mut self.models_pending) {
                     self.bridge.send(json!({"op":"openModels"}));
                 }
+                if std::mem::take(&mut self.compose_pending) {
+                    self.bridge.send(json!({"op":"openText"}));
+                }
                 if let Some(msg) = message {
                     self.show("notice", &msg, "");
                 } else {
@@ -474,9 +550,14 @@ impl Desktop {
             self.startup_audio.silence();
         }
         match event["event"].as_str().unwrap_or_default() {
+            "compose" => self.compose(),
+            "text" => self.start_text(event["text"].as_str().unwrap_or("")),
             "reply_placed" => self.log.event(event),
             "permission_change" => {
                 let revoked = !permissions_ready(&event);
+                if self.phase == Phase::Text && (event["screen"] != true || event["ax"] != true) {
+                    self.pause(Some("屏幕录制或辅助功能权限已关闭".into()));
+                }
                 self.log.event(event);
                 if revoked && self.listening() {
                     // Retire pending permission/recorder/ASR replies before
@@ -485,6 +566,8 @@ impl Desktop {
                 }
             }
             "models" => {
+                self.compose_pending = false;
+                self.finish_text();
                 if self.phase == Phase::Idle {
                     self.bridge.send(json!({"op":"openModels"}));
                 } else {
@@ -495,6 +578,8 @@ impl Desktop {
                 }
             }
             "modelsUnavailable" => {
+                self.compose_pending = false;
+                self.finish_text();
                 self.decoder = None;
                 self.release = None;
                 if self.listening() {
@@ -503,12 +588,16 @@ impl Desktop {
                     self.av.close();
                 }
             }
+            "stop" | "toggle" | "takeover" if self.phase == Phase::Text => {
+                self.pause(None);
+            }
             "toggle" if !self.listening() => self.start(),
             "stop" | "toggle" if self.listening() => self.pause(None),
             "micError" | "recordError" if self.listening() => {
                 self.pause(Some(event["message"].as_str().unwrap_or("录制中断").into()))
             }
             "reset" => {
+                self.finish_text();
                 self.computer.cancel("reset");
                 self.computer.dialog = Dialog::default();
                 self.log.event(json!({"event":"reset"}));
@@ -606,6 +695,7 @@ pub async fn run(bridge: Bridge, mut native: mpsc::Receiver<Native>, root: PathB
         tx,
         ignored: false,
         models_pending: false,
+        compose_pending: false,
         release: None,
     };
     app.log
@@ -642,12 +732,15 @@ pub async fn run(bridge: Bridge, mut native: mpsc::Receiver<Native>, root: PathB
                 }
             }
             result=app.computer.step()=>if let Some(reply)=result{
+                // Let the host freeze its last frame for placement before textEnd.
                 let mut status=app.status("result",&reply.text,"");
+                status["typingTask"]=json!(false);
                 status["layout"]=reply.layout;
                 app.bridge.send(status);
+                app.finish_text();
             },
             Some(msg)=failures.recv()=>{
-                if app.listening(){app.pause(Some(msg));}else{eprintln!("{msg}");}
+                if app.listening() || app.phase == Phase::Text {app.pause(Some(msg));}else{eprintln!("{msg}");}
             },
             _=check.tick()=>{
                 if app.phase == Phase::Idle && app.release.is_some_and(|d|d<=Instant::now()){
@@ -659,6 +752,7 @@ pub async fn run(bridge: Bridge, mut native: mpsc::Receiver<Native>, root: PathB
             }
         }
         if exiting {
+            app.finish_text();
             if app.phase == Phase::Idle {
                 break;
             }
@@ -722,6 +816,7 @@ mod tests {
             tx,
             ignored: false,
             models_pending: false,
+            compose_pending: false,
             release: None,
         };
         (app, rx, ops)
@@ -996,6 +1091,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn composing_waits_for_recording_and_text_does_not_start_audio() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, mut rx, ops) = setup(&tmp, json!({}));
+        app.phase = Phase::Listening;
+        app.archive = Some(app.log.start().unwrap());
+        app.control(json!({"event":"compose"}));
+        assert_eq!(app.phase, Phase::Saving);
+        let (id, event) = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!ops.lock().unwrap().iter().any(|e| e["op"] == "openText"));
+        app.update(id, event).unwrap();
+        assert_eq!(app.phase, Phase::Idle);
+        for text in ["  ", &"a".repeat(8193)] {
+            app.control(json!({"event":"text","text":text}));
+            assert_eq!(app.phase, Phase::Idle);
+        }
+        app.control(json!({"event":"text","text":"帮我看看"}));
+        assert_eq!(app.phase, Phase::Text);
+        assert!(!app.listening());
+        app.control(json!({"event":"stop"}));
+        let (id, stale) = rx.recv().await.unwrap();
+        app.update(id, stale).unwrap();
+        assert_eq!(app.phase, Phase::Idle);
+        app.bridge.ask("barrier", json!({})).await.unwrap();
+        let calls = ops.lock().unwrap();
+        assert!(calls.iter().any(|e| e["op"] == "openText"));
+        assert!(
+            calls
+                .iter()
+                .any(|e| e["op"] == "modelProfile" && e["textOnly"] == true)
+        );
+        assert!(calls.iter().any(|e| e["op"] == "textEnd"));
+        assert!(!calls.iter().any(|e| matches!(
+            e["op"].as_str(),
+            Some("listen" | "recordStart" | "textBegin" | "openModels")
+        )));
+    }
+
+    #[tokio::test]
     async fn model_loss_pauses_and_retires_pending_input() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut app, mut rx, ops) = setup(&tmp, json!({}));
@@ -1006,7 +1142,10 @@ mod tests {
         assert_eq!(app.phase, Phase::Saving);
         assert_ne!(generation, app.generation);
         assert!(!app.listening());
-        let (id, event) = timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+        let (id, event) = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
         app.update(id, event).unwrap();
         assert_eq!(app.phase, Phase::Idle);
         assert!(app.archive.is_none());

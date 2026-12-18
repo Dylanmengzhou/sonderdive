@@ -5,10 +5,31 @@ import ScreenCaptureKit
 final class Recorder {
   var onFailure: ((String) -> Void)?
   private var session: RecordingSession?
+  // A typed command needs screen observations but never creates a recording.
+  private var textGeneration = 0
+  private(set) var textActive = false
+  @available(macOS 15, *)
+  private var textFeed: ScreenFeed?
+
+  func beginText() {
+    guard session == nil else { return }
+    textGeneration &+= 1
+    textActive = true
+  }
+
+  func endText() {
+    textGeneration &+= 1
+    textActive = false
+    if #available(macOS 15, *) {
+      textFeed?.stop {}
+      textFeed = nil
+    }
+  }
+
   private var lastResult: Obj = ["displays": []]
 
   func start(directory: String, completion: @escaping (Obj) -> Void) {
-    guard session == nil else {
+    guard !textActive, session == nil else {
       completion(["error": "上一段录屏尚未结束"])
       return
     }
@@ -54,12 +75,31 @@ final class Recorder {
     group.videoFrame(request, completion: completion)
   }
 
-  func replySnapshot() async -> ReplySnapshot? {
-    guard #available(macOS 15, *), let group = session as? CaptureGroup else { return nil }
-    return await group.replySnapshot()
+  func replySnapshotProvider() -> @MainActor () async -> ReplySnapshot? {
+    if #available(macOS 15, *), let textFeed { return textFeed.finalSnapshotProvider() }
+    return {
+      guard #available(macOS 15, *), let group = self.session as? CaptureGroup else { return nil }
+      return await group.replySnapshot()
+    }
   }
 
   func computerFrame(_ request: Obj, completion: @escaping (Obj) -> Void) {
+    if #available(macOS 15, *), textActive {
+      if let textFeed { textFeed.read(request, completion: completion); return }
+      let generation = textGeneration
+      Task { @MainActor in
+        do {
+          let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+          guard textActive, generation == textGeneration else {
+            completion(["error": "文字指令已取消"])
+            return
+          }
+          if textFeed == nil { textFeed = ScreenFeed(content) }
+          textFeed?.read(request, completion: completion)
+        } catch { completion(["error": "无法读取屏幕，请检查录屏权限"]) }
+      }
+      return
+    }
     guard #available(macOS 15, *), let group = session as? CaptureGroup else {
       completion(["error": "录屏未启动"])
       return

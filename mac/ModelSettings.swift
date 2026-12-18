@@ -272,7 +272,7 @@ struct ModelSettings {
 
   // Private socket reply only. Credentials are not in preferences, user
   // events, command-line arguments or app resources.
-  func profile() throws -> [String: Any] {
+  func profile(textOnly: Bool = false) throws -> [String: Any] {
     let list = try library()
     guard let item = try list.current?.checked() else { throw ModelProblem("请先添加并启用一个模型。") }
     let key = item.hasKey ? try read(item.account) ?? "" : ""
@@ -283,7 +283,7 @@ struct ModelSettings {
       "sendEffort": item.effort != nil,
     ]
     if let effort = item.effort { result["effort"] = effort.value }
-    if list.cloudSpeech {
+    if !textOnly && list.cloudSpeech {
       guard let speechKey = try read(speechAccount), !speechKey.isEmpty else {
         throw ModelProblem("火山语音密钥不可用，请重新配置语音识别。")
       }
