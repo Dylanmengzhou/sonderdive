@@ -19,6 +19,7 @@ check_destination() {
   fi
 }
 check_destination
+bash mac/signing.sh check
 work="$(mktemp -d "$parent/.terra-build.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 app="$work/Terra.app"
@@ -54,15 +55,26 @@ iconutil -c icns "$work/Terra.iconset" -o "$contents/Resources/Terra.icns"
 
 cargo build --locked --release --manifest-path backend/Cargo.toml --target-dir backend/target
 install -m 755 backend/target/release/terra-backend "$contents/Helpers/terra-backend"
-codesign --force --sign - --timestamp=none "$contents/Helpers/terra-backend"
 cargo build --locked --release --manifest-path src-tauri/Cargo.toml --target-dir src-tauri/target
 install -m 755 src-tauri/target/release/terra-desktop "$contents/MacOS/Terra"
 install -m 755 src-tauri/target/release/libTerraPlatform.dylib "$contents/Frameworks/"
-codesign --force --sign - --timestamp=none "$contents/Frameworks/libTerraPlatform.dylib"
 bash mac/package-speech.sh "$contents"
 bash mac/package-omni.sh "$contents"
-codesign --force --sign - --timestamp=none "$app"
-codesign --verify --deep --strict --verbose=1 "$app"
+bash mac/signing.sh sign "$app"
+/usr/bin/python3 -B - "$contents" <<'PY'
+from pathlib import Path
+from subprocess import run, DEVNULL
+import json, sys
+contents = Path(sys.argv[1])
+helper = contents / "Helpers/terra-speech"
+online = (contents / "Resources/TerraOnline").is_file()
+# Check imports from an unrelated working directory with no external Python.
+args = ["--check-runtime"] if online else ["--clock", "--fast-clock", "--no-preview"]
+p = run([helper, *args], env={"PATH": "/usr/bin:/bin"}, cwd="/",
+        stdin=DEVNULL, stdout=-1, timeout=90, check=True)
+if json.loads(p.stdout)["event"] != ("runtime_ready" if online else "ready"):
+    raise SystemExit("语音识别运行环境未就绪")
+PY
 
 # Swap a verified build into place on the same volume. On failure the
 # previous app remains untouched. User data always lives outside the bundle.

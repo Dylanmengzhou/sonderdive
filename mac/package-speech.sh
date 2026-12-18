@@ -10,8 +10,8 @@ if [[ ! -f "$contents/Resources/TerraOnline" ]]; then (cd voice/model && shasum 
 "$python" -I -B - "$contents" <<'PY'
 from pathlib import Path
 from shutil import copyfile, copytree
-from subprocess import check_output, run, DEVNULL
-import json, sys, sysconfig, zipfile
+from subprocess import check_output, run
+import sys, sysconfig, zipfile
 
 contents = Path(sys.argv[1]).resolve()
 helper = contents / "Helpers/terra-speech"
@@ -36,14 +36,10 @@ if not online:
 copyfile(stdlib / "LICENSE.txt", voice / "PYTHON-LICENSE.txt")
 
 def checked(command):
-    # install_name_tool warns about the original signature, replaced immediately below.
+    # install_name_tool warns about the original signature, replaced when the bundle is signed.
     process = run(command, capture_output=True, text=True)
     if process.returncode:
         raise SystemExit(process.stderr or process.stdout or f"{command[0]} failed")
-
-def sign(path):
-    path.chmod(0o755)
-    checked(["codesign", "--force", "--sign", "-", "--timestamp=none", path])
 
 def bundle_binary(src, dst, *, optional=False):
     # Optional CPython modules (e.g. _ssl and _sqlite3) can depend on packages
@@ -71,7 +67,7 @@ def bundle_binary(src, dst, *, optional=False):
         flags.extend(["-id", "@executable_path/../Frameworks/" + dst.name])
     if flags:
         checked(["install_name_tool", *flags, dst])
-    sign(dst)
+    dst.chmod(0o755)
 
 libpython = base / "Python"
 if not libpython.is_file():
@@ -103,12 +99,4 @@ for name in ("numpy", "sherpa_onnx"):
         copytree(licenses, voice / "licenses" / name)
 run(["xcrun", "clang", "-O2", "-I", sysconfig.get_path("include"),
      "mac/SpeechHost.c", framework, "-o", helper], check=True)
-sign(helper)
-
-# Check imports from an unrelated working directory with no external Python.
-args = ["--check-runtime"] if online else ["--clock", "--fast-clock", "--no-preview"]
-p = run([helper, *args], env={"PATH": "/usr/bin:/bin"}, cwd="/",
-        stdin=DEVNULL, stdout=-1, timeout=90, check=True)
-if json.loads(p.stdout)["event"] != ("runtime_ready" if online else "ready"):
-    raise SystemExit("语音识别运行环境未就绪")
 PY

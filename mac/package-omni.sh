@@ -74,7 +74,6 @@ def stage(source, target):
             if license_file.is_file():
                 shutil.copyfile(license_file, licenses / "LICENSE-OpenSSL")
     subprocess.run(["/usr/bin/install_name_tool", *edits, target], check=True)
-    subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", target], check=True)
 
 stage(bin_dir / "terra-omni", worker)
 shutil.copyfile(local / "engine/LICENSE", licenses / "LICENSE-llama.cpp")

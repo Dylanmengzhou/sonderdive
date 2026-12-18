@@ -13,7 +13,7 @@ test -x "$app/Contents/MacOS/Terra"
 test -x "$app/Contents/Helpers/terra-backend"
 test -x "$app/Contents/Helpers/terra-omni"
 test -x "$app/Contents/Helpers/terra-speech"
-codesign --verify --strict --deep --verbose=1 "$app"
+bash mac/signing.sh verify "$app"
 if [[ ! -f "$app/Contents/Resources/TerraOnline" ]]; then
   (cd "$app/Contents/Resources/voice/model" && shasum -a 256 -c SHA256SUMS)
 fi
@@ -26,6 +26,7 @@ contents = root / 'Terra.app/Contents'
 online = (contents / 'Resources/TerraOnline').is_file()
 for f in contents.rglob('*'):
     assert not f.is_symlink(), f
+    assert f.suffix.lower() not in ('.pem', '.p12', '.pfx', '.keychain-db') and f.name != 'rcodesign', f
     assert f.name not in ('.debug', '.env', 'recordings', 'voice.jsonl', 'local.terra.desktop.plist'), f
     if online:
         assert f.name != 'model' and not f.name.endswith(('.onnx', '.gguf', '.tar.bz2', '.part')), f

@@ -135,8 +135,8 @@ Windows 2.0.3 沿用原有浮卡。继续说话、开始操作和暂停都会保
 
 打开 DMG，将 Terra 拖到「应用程序」，推出镜像后从「应用程序」打开 Terra。更新时先退出旧版，拖入后选择「替换」。首次使用时按提示授予麦克风、录屏与系统录音、辅助功能权限，并自行添加模型服务和密钥。调用在线接口仍需网络。
 
-- **在线版** `Terra-2.0.8-online-macOS-arm64.dmg` 约 36 MB，含运行环境。第一次打开 Terra 时，点击「开始下载」从 GitHub 和 Hugging Face 下载约 6.92 GB 的语音与 MiniCPM 模型。建议预留 8 GB。可以暂停或退出，重新打开后点「继续下载」。连接失败时会自动重试，仍失败可检查网络后再点「重试」。
-- **离线版** `Terra-2.0.8-macOS-arm64.dmg` 直接包含模型，首次启动无需下载模型。
+- **在线版** `Terra-2.0.9-online-macOS-arm64.dmg` 约 36 MB，含运行环境。第一次打开 Terra 时，点击「开始下载」从 GitHub 和 Hugging Face 下载约 6.92 GB 的语音与 MiniCPM 模型。建议预留 8 GB。可以暂停或退出，重新打开后点「继续下载」。连接失败时会自动重试，仍失败可检查网络后再点「重试」。
+- **离线版** `Terra-2.0.9-macOS-arm64.dmg` 直接包含模型，首次启动无需下载模型。
 
 在线版把每个用户的模型保存在 `~/Library/Application Support/Terra/models/v1/`。程序按 `src-tauri/src/models.json` 校验文件的大小和 SHA-256，全部通过后启动本机服务。更新和覆盖安装只替换应用，须保留上述缓存路径。每次启动先检查本地模型。即使校验标记丢失或版本变动，也会先在本机校验，文件完整就直接启动，不弹下载窗口。
 
@@ -144,7 +144,7 @@ Windows 2.0.3 沿用原有浮卡。继续说话、开始操作和暂停都会保
 
 离线版使用应用包内的模型。离线版换成在线版且没有独立缓存时需要重新下载。
 
-这个版本要求 Apple 芯片和 macOS 26 或更高版本。当前构建用于本机测试，应用为本机临时签名，安装包和镜像没有 Developer ID 签名或 Apple 公证。向其他设备分发前需为应用及其嵌套代码、安装包和磁盘镜像完成发布签名和公证，并在目标机器上验证。
+这个版本要求 Apple 芯片和 macOS 26 或更高版本。当前构建用于本机测试，从 2.0.9 起，应用及其辅助程序复用固定的本机自签名证书。首次从旧版升级时，macOS 可能要求重新授权。后续使用同一签名身份覆盖安装，权限仍由 macOS 管理。安装包和镜像没有 Developer ID 签名或 Apple 公证。向其他设备分发前需为应用及其嵌套代码、安装包和磁盘镜像完成发布签名和公证，并在目标机器上验证。
 
 ## 构建与验证
 
@@ -178,12 +178,19 @@ Mac 帧率测试用 `npm run test:fps`。需先编译当前版本的 MiniCPM 服
 - `npm ci` 和 `npx playwright install chromium` 后运行 `npm run test:desktop`，检查下载窗口、断点续传、校验失败、Tauri 命令访问范围、模型和语音设置、密钥隔离及权限页。测试使用临时数据。`npm run test:panel` 用模拟状态检查 Mac 浮窗、菜单位置和按钮操作。
 - 如需测试真实下载源，可指定独立的测试缓存目录并执行 `TERRA_TEST_CACHE="$PWD/.debug/download-test" cargo test --locked --release --manifest-path src-tauri/Cargo.toml real_downloads -- --ignored --nocapture`。空目录首次运行会下载约 6.92 GB，已存在的部分文件可以续传。
 
+### macOS 构建签名
+
+首次在 Apple 芯片构建机上创建测试身份时，运行一次 `bash mac/signing.sh init`。脚本下载并校验 rcodesign 0.29.0，生成仅用于代码签名的本机证书和私钥。打包脚本不会自动创建或替换身份。普通用户安装 DMG 无需运行此命令。
+
+- 将 `~/Library/Application Support/TerraSigning/` 加密备份，迁移构建机时恢复原目录，保留目录权限 700 和私钥权限 600。这里的私钥依赖文件权限保护，不要发给同事或提交到仓库。清理模型和应用数据时也要保留此目录。
+- 打包前运行 `bash mac/signing.sh check` 可检查构建身份。每次打包都会核对证书、私钥和工具，签名后及挂载镜像后都会用系统 `codesign` 验证应用标识和固定证书。若校验失败，请恢复原来的签名文件。换证可能导致系统再次请求授权。
+
 安装应用前，准备好上面的语音和 MiniCPM 环境，退出 Terra，再运行 `bash mac/package-app.sh` 或 `npm run package:mac`。也可以指定已存在的父目录，例如 `bash mac/package-app.sh "$HOME/Applications"`。脚本会在目标磁盘构建、进行本机签名并验证，再整体替换旧版应用。当前内置的 Python 运行库要求 macOS 26.0 及以上。应用包含约 6.6 GiB 的运行文件和模型，不包含个人数据或密钥。此构建用于本机，未作 Developer ID 签名和公证。
 
 运行 `npm run package:dmg` 或 `npm run package:online` 生成在线版拖拽安装镜像。需要随包提供模型时运行 `npm run package:offline`。打包时用 pip 将生成 Finder 布局所需的依赖装入临时目录。脚本会挂载并验证镜像、应用签名和语音运行库，在 `dist/` 输出 DMG 和校验文件。验证在线版校验和可运行
 
 ```sh
-(cd dist && shasum -a 256 -c Terra-2.0.8-online-macOS-arm64.dmg.sha256)
+(cd dist && shasum -a 256 -c Terra-2.0.9-online-macOS-arm64.dmg.sha256)
 ```
 
 - 打包时自动检查权限状态变化、模型选择和凭据隔离、中英文屏幕文字识别、长连接通信和浮卡位置。用模拟权限检查旧版独立桥的原生窗口和浮窗可运行 `swiftc -swift-version 5 -parse-as-library mac/{PanelOrb,ReplyPlacement,ReplyBubbles,ReplyCard,Permissions,PermissionWindow,Panel,app/tests/PermissionWindowTest}.swift -o mac/bin/test-permissions && mac/bin/test-permissions`。
