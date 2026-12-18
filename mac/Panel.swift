@@ -543,7 +543,7 @@ private final class PanelSurface: NSView {
       add(updateAvailable ? "软件更新 · 有新版本…" : "软件更新…", "updates")
     #endif
     add("打开日志文件夹", "logs")
-    if !permissionBlocked { add("回放日志", "replay", enabled: !recording && !listening) }
+    if !permissionBlocked { add("回放日志", "replay", enabled: !recording && !busy) }
     menu.addItem(.separator())
     add("退出 Terra", "quit")
     return menu

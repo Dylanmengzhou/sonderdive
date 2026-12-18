@@ -112,13 +112,13 @@ impl Desktop {
     }
     fn status(&self, phase: &str, text: &str, caption: &str) -> Value {
         let notice = if self.phase == Phase::Text {
-            "文字指令 · 使用当前屏幕，未开启麦克风或录制"
+            "文字指令 · 本机保存操作轨迹和屏幕关键帧"
         } else if self.volc.is_some() {
             "火山识别 · 指令和屏幕信息交给所选模型 · 本机录音录屏"
         } else {
             "本机识别 · 指令和屏幕信息交给所选模型 · 本机录音录屏"
         };
-        json!({"op":"status","text":text,"phase":phase,"caption":caption,"notice":notice,"turns":self.computer.dialog.turns,"listening":self.listening(),"typingTask":self.phase == Phase::Text,"recording":self.archive.is_some()})
+        json!({"op":"status","text":text,"phase":phase,"caption":caption,"notice":notice,"turns":self.computer.dialog.turns,"listening":self.listening(),"typingTask":self.phase == Phase::Text,"recording":self.archive.is_some() && self.phase != Phase::Text})
     }
     fn show(&self, phase: &str, text: &str, caption: &str) {
         self.bridge.send(self.status(phase, text, caption));
@@ -190,6 +190,9 @@ impl Desktop {
         self.phase = Phase::Idle;
         let idle = Computer::idle(self.bridge.clone(), self.log.clone());
         self.computer.dialog = std::mem::replace(&mut self.computer, idle).close();
+        if self.archive.take().is_some() {
+            self.log.finish_text();
+        }
         self.bridge.send(json!({"op":"textEnd"}));
     }
 
@@ -339,6 +342,9 @@ impl Desktop {
     }
     fn pause(&mut self, message: Option<String>) {
         if self.phase == Phase::Text {
+            if let Some(reason) = &message {
+                self.log.event(json!({"event":"failure","reason":reason}));
+            }
             self.finish_text();
             self.show("paused", message.as_deref().unwrap_or("已暂停"), "");
             return;
@@ -471,9 +477,14 @@ impl Desktop {
             Update::Permissions(p) => self.prepare_model(p)?,
             Update::Typed(text, Ok(profile)) => {
                 self.log.protect(&profile.key)?;
+                self.archive = Some(self.log.start()?);
+                let request = self.log.next_request();
+                self.log
+                    .event(json!({"event":"starting","mode":"computer","input":"text",
+                    "planner":profile.public(),"contextTurns":self.computer.dialog.turns}));
                 self.computer.configure(profile);
                 self.bridge.send(json!({"op":"textBegin"}));
-                self.computer.begin(self.log.next_request());
+                self.computer.begin(request);
                 self.computer.transcript(
                     &json!({"event":"final","provider":"text","text":text}),
                     None,
@@ -636,8 +647,13 @@ impl Desktop {
                 }
             }
             "replay" if self.phase == Phase::Idle => {
-                if let Some(path) = self.log.latest() {
-                    tokio::spawn(async move {
+                let log = self.log.clone();
+                let empty = self.status("notice", "暂无回放，完成文字任务或暂停语音后可查看", "");
+                let bridge = self.bridge.clone();
+                tokio::spawn(async move {
+                    // Text completion is queued on the writer. Never open the previous turn.
+                    log.flush().await;
+                    if let Some(path) = log.latest() {
                         #[cfg(unix)]
                         let mut open = Command::new("/usr/bin/open");
                         #[cfg(windows)]
@@ -648,10 +664,10 @@ impl Desktop {
                             .join("explorer.exe"),
                         );
                         let _ = open.arg(path).status().await;
-                    });
-                } else {
-                    self.show("notice", "还没有回放 · 暂停语音后自动生成", "");
-                }
+                    } else {
+                        bridge.send(empty);
+                    }
+                });
             }
             _ => {}
         }
@@ -740,7 +756,11 @@ pub async fn run(bridge: Bridge, mut native: mpsc::Receiver<Native>, root: PathB
                 app.finish_text();
             },
             Some(msg)=failures.recv()=>{
-                if app.listening() || app.phase == Phase::Text {app.pause(Some(msg));}else{eprintln!("{msg}");}
+                if app.listening() || app.phase == Phase::Text {
+                    app.pause(Some(msg));
+                } else {
+                    app.show("notice", &msg, "");
+                }
             },
             _=check.tick()=>{
                 if app.phase == Phase::Idle && app.release.is_some_and(|d|d<=Instant::now()){
@@ -748,7 +768,10 @@ pub async fn run(bridge: Bridge, mut native: mpsc::Receiver<Native>, root: PathB
                     app.av.close();
                     app.decoder=None;
                 }
-                if app.listening()&&let Some(dir)=&app.archive && let Err(e)=ensure_space(dir){app.pause(Some(e.to_string()));}
+                if (app.listening() || app.phase == Phase::Text)
+                    && let Some(dir) = &app.archive && let Err(e) = ensure_space(dir) {
+                    app.pause(Some(e.to_string()));
+                }
             }
         }
         if exiting {
@@ -1087,6 +1110,50 @@ mod tests {
                 e["op"].as_str(),
                 Some("listen" | "recordStart" | "permissions")
             )));
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_text_turns_save_separate_replays_without_audio() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, _rx, _ops) = setup(&tmp, json!({}));
+        let mut dirs = vec![];
+        for event in ["stop", "takeover", "modelsUnavailable"] {
+            let profile = Profile::parse(json!({
+                "provider":"chat","model":"mock","baseUrl":"http://127.0.0.1:1/v1"
+            }))
+            .unwrap();
+            app.start_text(event);
+            app.update(app.generation, Update::Typed(event.into(), Ok(profile)))
+                .unwrap();
+            assert_eq!(app.status("working", "", "")["recording"], false);
+            let dir = app.archive.clone().unwrap();
+            app.log.event(json!({"event":"model_input","image":"YWJj"}));
+            app.control(json!({"event":event}));
+            assert_eq!(app.phase, Phase::Idle);
+            assert!(app.archive.is_none());
+            dirs.push((dir, event));
+        }
+        app.log.flush().await;
+        for (dir, event) in dirs {
+            let html = std::fs::read_to_string(dir.join("replay.html")).unwrap();
+            let data = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
+            let events: Vec<Value> = data
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(events[0]["input"], "text");
+            let prompts: Vec<_> = events
+                .iter()
+                .filter(|e| e["event"] == "utterance")
+                .collect();
+            assert_eq!(prompts.len(), 1);
+            assert_eq!(prompts[0]["text"], event);
+            assert_eq!(events.last().unwrap()["event"], "interrupted");
+            assert!(!data.contains("mic_stop") && !data.contains("speech_final"));
+            assert!(!dir.join("mic.wav").exists());
+            let frame = events.iter().find_map(|e| e["preview"].as_str()).unwrap();
+            assert!(html.contains(frame) && dir.join(frame).is_file());
         }
     }
 

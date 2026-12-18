@@ -447,7 +447,9 @@ impl Computer {
             self.dialog.record(&t, e["allowHistory"] != false);
             let ms = t.elapsed();
             t.voice_end = e["voiceEndLagMs"].as_i64().map(|lag| ms - lag);
-            t.log(json!({"event":"speech_final","voiceEndSample":e["voiceEndSample"],"voiceEndLagMs":e["voiceEndLagMs"],"voiceEndMs":t.voice_end,"speechLeadMs":t.first.zip(t.voice_end).map(|(a,b)|b-a),"text":text,"provider":e["provider"],"early":t.activity.len(),"firstDispatchMs":t.first,"leadMs":t.first.map(|a|ms-a)}));
+            if e["provider"] != "text" {
+                t.log(json!({"event":"speech_final","voiceEndSample":e["voiceEndSample"],"voiceEndLagMs":e["voiceEndLagMs"],"voiceEndMs":t.voice_end,"speechLeadMs":t.first.zip(t.voice_end).map(|(a,b)|b-a),"text":text,"provider":e["provider"],"early":t.activity.len(),"firstDispatchMs":t.first,"leadMs":t.first.map(|a|ms-a)}));
+            }
             t.log(json!({"event":"utterance","text":text,"contextTurns":self.dialog.turns-1,"provider":e["provider"]}));
             if let Some(summary) = summary {
                 let (id, tx) = (t.id, self.tx.clone());

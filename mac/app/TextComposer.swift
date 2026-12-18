@@ -137,7 +137,7 @@ private final class CommandEditor: NSTextView {
     send.isEnabled = !draft.isEmpty && !tooLong
     send.contentTintColor = send.isEnabled ? .controlAccentColor : .tertiaryLabelColor
     placeholder.isHidden = !editor.string.isEmpty
-    hint.stringValue = tooLong ? "最多输入 8192 个字符" : "发送时使用当前屏幕   ·   ⇧ 回车换行   ·   Esc 收起"
+    hint.stringValue = tooLong ? "最多输入 8192 个字符" : "本机保存轨迹和截图   ·   ⇧ 回车换行   ·   Esc 收起"
     hint.textColor = tooLong ? .systemRed : .secondaryLabelColor
     guard let layout = editor.layoutManager, let container = editor.textContainer else { return }
     layout.ensureLayout(for: container)

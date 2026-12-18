@@ -16,7 +16,7 @@ Windows 用户请看 [Windows 11 x64 测试版](#windows-11-x64-测试版)。以
 
 语音和文字共享同一段对话。聆听中切换到文字，Terra 会先暂停聆听、保存回放，再显示输入框。输入结束后按 `⌃⌥空格` 或点小花继续语音。
 
-文字指令需要屏幕录制和辅助功能权限，无需麦克风权限或语音服务密钥。首次打开仍需准备本地模型并配置规划模型。发送后，Terra 会按模型设置将指令、上下文和当前屏幕截图或本机识别的文字交给规划服务。文字任务结束或取消后停止采集。指令会写入本机 `voice.jsonl` 日志，不生成音视频回放。
+文字指令需要屏幕录制和辅助功能权限，无需麦克风权限或语音服务密钥。首次打开仍需准备本地模型并配置规划模型。发送后，Terra 会按模型设置将指令、上下文和当前屏幕截图或本机识别的文字交给规划服务。文字任务结束或取消后停止采集。每条开始执行的文字指令都会在本机单独保存 HTML 轨迹、事件和屏幕关键帧。文字模式不开麦，也不录制连续视频。
 
 ## 权限设置
 
@@ -89,9 +89,9 @@ Windows 2.0.3 沿用原有浮卡。继续说话、开始操作和暂停都会保
 
 ## 调试和回放
 
-应用版的数据目录是 `~/Library/Application Support/Terra/`，右键花朵或程序坞图标选「打开日志文件夹」即可查看。每次开始到暂停都会在 `recordings/` 生成一份本机记录，原始事件保存在同级的 `voice.jsonl`。开发版和之前的记录保留在项目 `.debug/`，下面的终端命令以开发版为例。请将整个目录视为敏感信息。暂停后在右键菜单点「回放日志」，或用「查看日志.command」浏览历史记录。
+应用版的数据目录是 `~/Library/Application Support/Terra/`，右键花朵或程序坞图标选「打开日志文件夹」即可查看。每段语音从开始到暂停、每条文字任务从执行到结束，都会在 `recordings/` 生成一份本机记录，原始事件保存在同级的 `voice.jsonl`。开发版和之前的记录保留在项目 `.debug/`，下面的终端命令以开发版为例。请将整个目录视为敏感信息。语音暂停或文字任务结束后，在右键菜单点「回放日志」，或用「查看日志.command」浏览历史记录。
 
-- `replay.html` 可按时间查看语音、规划、操作、屏幕画面和错误，需和媒体文件放在同一目录。
+- `replay.html` 可按时间查看输入、规划、操作、屏幕画面和错误，需和媒体文件放在同一目录。文字任务中途停止或手动接管也会保存。若在首次规划前中断，可能只有事件记录。
 - `display-*.mp4` 记录各显示器和光标，H.264 最高 24 fps。`mic.wav` 为送入识别器的 16 kHz 单声道麦克风音频，不含独立的系统音轨。`mic_open` 记录麦克风启动回执，`ready` 中的 `prewarmed` 和 `bufferedMs` 用于排查识别器预热和启动等待。
 - `events.jsonl` 的 `starting.planner`、`live_plan` 和 `model_input` 记录所选服务商、模型、推理档位和屏幕输入方式。文件还保存中间转写、最终转写、规划与动作回执。`frame-*.jpg` 保存本地取样的画面。`live_plan` 是说话中开始规划，`dispatch` 是发出输入，`native_return` 代表系统已接收，实际效果需核对随后的画面。`visual_assessment` 记录每次比较和保留的版本，`observation` 包含区域变化和轨迹覆盖，`reconcile` 标明需要核对的旧识别结果。`speech_final.leadMs` 相对最终转写，`speechLeadMs` 相对本机语音检测估计的尾音，正数代表提前，负数代表滞后。尾音时间会受设备缓冲和语音检测误差影响。判断是否真的早于话音结束，请对照录音。
 - 要查首次响应，在同一条请求、同一轮规划中查看 `stream_end.firstTextMs`（开始请求到第一个非空文本片段，非流式时可能为空）和 `decision.firstDecisionMs`（开始规划到首个通过校验的决策，可能是等待）。要测说完到开始操作的延迟，用同一请求的第一次 `dispatch.ms` 减去 `speech_final.voiceEndMs`。这些值都以毫秒为单位。
@@ -134,8 +134,8 @@ Windows 2.0.3 沿用原有浮卡。继续说话、开始操作和暂停都会保
 
 打开 DMG，将 Terra 拖到「应用程序」，推出镜像后从「应用程序」打开 Terra。更新时先退出旧版，拖入后选择「替换」。首次使用时按提示授予麦克风、录屏与系统录音、辅助功能权限，并自行添加模型服务和密钥。调用在线接口仍需网络。
 
-- **在线版** `Terra-2.0.6-online-macOS-arm64.dmg` 约 36 MB，含运行环境。第一次打开 Terra 时，点击「开始下载」从 GitHub 和 Hugging Face 下载约 6.92 GB 的语音与 MiniCPM 模型。建议预留 8 GB。可以暂停或退出，重新打开后点「继续下载」。连接失败时会自动重试，仍失败可检查网络后再点「重试」。
-- **离线版** `Terra-2.0.6-macOS-arm64.dmg` 直接包含模型，首次启动无需下载模型。
+- **在线版** `Terra-2.0.7-online-macOS-arm64.dmg` 约 36 MB，含运行环境。第一次打开 Terra 时，点击「开始下载」从 GitHub 和 Hugging Face 下载约 6.92 GB 的语音与 MiniCPM 模型。建议预留 8 GB。可以暂停或退出，重新打开后点「继续下载」。连接失败时会自动重试，仍失败可检查网络后再点「重试」。
+- **离线版** `Terra-2.0.7-macOS-arm64.dmg` 直接包含模型，首次启动无需下载模型。
 
 在线版把每个用户的模型保存在 `~/Library/Application Support/Terra/models/v1/`。程序按 `src-tauri/src/models.json` 校验文件的大小和 SHA-256，全部通过后启动本机服务。更新和覆盖安装只替换应用，须保留上述缓存路径。每次启动先检查本地模型。即使校验标记丢失或版本变动，也会先在本机校验，文件完整就直接启动，不弹下载窗口。
 
@@ -182,7 +182,7 @@ Mac 帧率测试用 `npm run test:fps`。需先编译当前版本的 MiniCPM 服
 运行 `npm run package:dmg` 或 `npm run package:online` 生成在线版拖拽安装镜像。需要随包提供模型时运行 `npm run package:offline`。打包时用 pip 将生成 Finder 布局所需的依赖装入临时目录。脚本会挂载并验证镜像、应用签名和语音运行库，在 `dist/` 输出 DMG 和校验文件。验证在线版校验和可运行
 
 ```sh
-(cd dist && shasum -a 256 -c Terra-2.0.6-online-macOS-arm64.dmg.sha256)
+(cd dist && shasum -a 256 -c Terra-2.0.7-online-macOS-arm64.dmg.sha256)
 ```
 
 - 打包时自动检查权限状态变化、模型选择和凭据隔离、中英文屏幕文字识别、长连接通信和浮卡位置。用模拟权限检查旧版独立桥的原生窗口和浮窗可运行 `swiftc -swift-version 5 -parse-as-library mac/{PanelOrb,ReplyPlacement,ReplyBubbles,ReplyCard,Permissions,PermissionWindow,Panel,app/tests/PermissionWindowTest}.swift -o mac/bin/test-permissions && mac/bin/test-permissions`。
