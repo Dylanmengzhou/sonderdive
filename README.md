@@ -58,12 +58,17 @@ Terra 独立管理自己的模型与语音识别设置。首次安装模型列�
 
 ## 屏幕上的回复
 
-- 花朵下方的状态条显示转写和操作状态，按钮单独占位。继续说话、开始操作和暂停都保留回复。长文按完整行分页，用下方左右箭头翻页，顶部箭头切换回复。
-- 点右上方的折叠箭头可收成一行，展开后回到原页。点 × 隐藏，再右键小花选择「查看回复」即可找回。正在回看旧回复或已翻到第 2 页及以后时，新回复不会夺走阅读位置。浮卡最多回看本次运行的最近 20 条回复，退出或清空记忆后清除。此操作不删除已有日志和回放。
-- 两个平台共用上述交互。以下浮卡选位功能适用于 macOS。
-- 如果问题指向屏幕里的具体对象，模型可在同一次回答里附上当前画面的目标矩形 `focus`。本机优先在它旁边找空地。泛问、坐标越界或活动窗口已经改变时，忽略这个矩形。
-- 浮卡复用屏幕视频流里的最新画面，按局部对比度估算整张卡片覆盖的文字和图像密度，避让问题目标、控制面板和鼠标。画面过满时尽量减少覆盖。没有可用画面时按可见屏幕和已知障碍物选位。定位不会增加采集请求或云端调用。
-- `reply_placed` 记录显示器、卡片在 AppKit 全局坐标里的位置和大小，以及是否分析了画面、是否使用目标区域。回放仍保留用户实际看到的画面。送进模型的桌面视频流按进程排除 Terra 的窗口。
+花朵下方的状态条显示转写和操作状态。长文按完整行分页，点下方的左右箭头翻页。右键小花，选择「查看回复」可以找回已关闭的内容。回复历史最多保留 20 条，退出或清空记忆后清除，已有日志和回放不受影响。
+
+### macOS 2.0.4 测试版
+
+- 闲聊、道谢和暂停聆听时，报告保留在当前页，简短回应另起一条气泡。说「收起报告」可隐藏回复。发出新任务时，Terra 会在执行操作前收起旧报告，新的问答结果会替换旧内容。也可以说「保留这份报告，再帮我……」。
+- 每行文字独立成一条气泡。收到完整结果后，Mac 让圆点沿文字展开、拉出再分离。开启系统「减少动态效果」时直接显示全文。移入气泡上方的操作区，可以切换历史、复制整条回复、折叠或关闭。展开后回到原页。
+- 模型在同一次回复中选择位置、底色、正文色、标题色、字体和字号。可用字体包括系统字体、圆体、衬线体和等宽字体，字号为 14–24 磅。Mac 会校验文字对比度，在颜色过近时自动调整。
+- 视觉模型用当前全屏图像的左上角像素坐标指定气泡起点 `origin`，用 `focus` 标记需要避开的内容。Mac 按实际换行后的尺寸调整位置，尽量避开正文、鼠标、控制面板和正在阅读的报告。使用本机识字、坐标失效或窗口变化时，Mac 根据可用画面和屏幕边界选位。
+- 选位复用已有视频帧，不增加采集请求或云端调用。`reply_placed` 记录显示器、窗口在 AppKit 全局坐标里的位置和大小，以及是否分析画面、是否使用目标区域。发给模型的桌面视频流排除 Terra 的窗口，本机回放保留实际显示的画面。
+
+Windows 2.0.3 沿用原有浮卡。继续说话、开始操作和暂停都会保留回复，回看历史或翻页时新回复不会打断阅读。
 
 ## 会话与数据
 
@@ -117,7 +122,7 @@ Terra 独立管理自己的模型与语音识别设置。首次安装模型列�
 
 ### macOS
 
-直接双击 `Terra-2.0.3-online-macOS-arm64.pkg`，按系统安装器提示安装到「应用程序」。如果拿到的是 DMG，打开镜像再双击「安装 Terra.pkg」。两种版本都要在首次使用时授予麦克风、录屏与系统录音、辅助功能权限，并自行添加模型服务和密钥。覆盖安装保留用户配置和授权。调用在线接口仍需网络。
+在本机测试新版气泡时，双击 `Terra-2.0.4-online-macOS-arm64.pkg`，按系统安装器提示安装到「应用程序」。如果拿到的是 DMG，打开镜像再双击「安装 Terra.pkg」。两种版本都要在首次使用时授予麦克风、录屏与系统录音、辅助功能权限，并自行添加模型服务和密钥。覆盖安装保留用户配置和授权。调用在线接口仍需网络。
 
 - **在线版** `Terra-2.0.1-online-macOS-arm64.dmg` 约 26 MB，含运行环境。第一次打开 Terra 时，点击「开始下载」从 GitHub 和 Hugging Face 下载约 6.92 GB 的语音与 MiniCPM 模型。建议预留 8 GB。可以暂停或退出，重新打开后点「继续下载」。连接失败时会自动重试，仍失败可检查网络后再点「重试」。
 - **离线版** `Terra-2.0.1-macOS-arm64.dmg` 直接包含模型，首次启动无需下载模型。
@@ -174,7 +179,15 @@ rmdir "$check_dir/mount"
 rm -rf "$check_dir/expanded" && rmdir "$check_dir"
 ```
 
-- 打包时自动检查权限状态变化、模型选择和凭据隔离、中英文屏幕文字识别、长连接通信和浮卡位置。用模拟权限检查旧版独立桥的原生窗口和浮窗可运行 `swiftc -swift-version 5 -parse-as-library mac/{PanelOrb,ReplyPlacement,ReplyCard,Permissions,PermissionWindow,Panel,app/tests/PermissionWindowTest}.swift -o mac/bin/test-permissions && mac/bin/test-permissions`。要在 Mac 上验证实际窗口的分页、回复历史、收起和关闭，在项目目录运行 `swiftc -swift-version 5 -parse-as-library mac/ReplyPlacement.swift mac/ReplyCard.swift mac/app/tests/ReplyCardTest.swift -o mac/bin/test-reply && mac/bin/test-reply`，需先用 `bash mac/build.sh` 创建目录。
+- 打包时自动检查权限状态变化、模型选择和凭据隔离、中英文屏幕文字识别、长连接通信和浮卡位置。用模拟权限检查旧版独立桥的原生窗口和浮窗可运行 `swiftc -swift-version 5 -parse-as-library mac/{PanelOrb,ReplyPlacement,ReplyBubbles,ReplyCard,Permissions,PermissionWindow,Panel,app/tests/PermissionWindowTest}.swift -o mac/bin/test-permissions && mac/bin/test-permissions`。
+- `npm run test:reply` 用模拟画面检查 Mac 原生气泡、闲聊保留、分页和历史。加上 `-- --preview` 可放慢演示。以下命令用本机 HTTP 服务模拟四轮模型回复，并将 Rust 后端的结果送进原生窗口，全程无需 API 密钥、麦克风或录屏权限。
+
+```bash
+events="$(mktemp)"
+cargo test --locked --manifest-path backend/Cargo.toml --lib mac_bubbles_from_loopback_responses -- --nocapture | sed -n 's/^TERRA_REPLY //p' > "$events"
+npm run test:reply -- --replay "$events" --preview
+```
+
 - 需要云服务的开发测试和旧版命令行实验使用显式环境变量 `TERRA_OPENAI_API_KEY` 和 `TERRA_VOLC_API_KEY`，分别用于 OpenAI 和火山语音。正式应用不会从环境变量读取密钥。请勿将密钥写入源码或提交到仓库。
 - `cargo test --locked --manifest-path backend/Cargo.toml --test reply -- --ignored --nocapture` 使用合成色块和文字问题验证 Sol 的目标定位，消耗云端额度。不会访问桌面或麦克风。
 - `cargo test --locked --manifest-path backend/Cargo.toml` 运行 Rust 离线测试和 Swift 无界面通信测试，需先构建原生程序。

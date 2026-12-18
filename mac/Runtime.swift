@@ -245,6 +245,7 @@ var monitor: Any?
       reply([:])
     case "computer":
       guard quiet || permissions.ready else { throw Issue("Terra 权限不足") }
+      if r["hideReply"] as? Bool == true { panel.reply.dismiss() }
       let epoch = computerInputEpoch
       Task { @MainActor in
         panel.reply.beginInput()

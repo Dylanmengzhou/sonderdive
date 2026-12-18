@@ -1,6 +1,8 @@
 //! Streaming desktop planner for one desktop planning lane.
 //! Each in-flight request owns its socket. Dropping the future also drops
 //! that socket, isolating the next prediction from every cancelled answer.
+#[cfg(target_os = "macos")]
+mod bubbles;
 mod protocol;
 mod providers;
 mod stream;

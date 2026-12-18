@@ -156,6 +156,15 @@ impl Rig {
             .map(|v| v["action"].clone())
             .collect()
     }
+    #[cfg(target_os = "macos")]
+    fn visibility_changes(&self) -> Vec<Value> {
+        self.native
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.get("hideReply").cloned())
+            .collect()
+    }
     fn cancels(&self) -> usize {
         self.native
             .lock()
@@ -191,6 +200,8 @@ async fn streamed_input_lands_before_final_and_model_completion_with_one_receipt
     r.close_stream(tag);
     assert_eq!(r.finish().await, "已核对结果");
     assert_eq!(r.actions(), vec![drag()]);
+    #[cfg(target_os = "macos")]
+    assert!(r.visibility_changes().is_empty());
     let plans = r.plans();
     assert_eq!(plans.len(), 1);
     assert_eq!(plans[0]["partial"], false);
@@ -216,6 +227,86 @@ async fn streamed_input_lands_before_final_and_model_completion_with_one_receipt
         timing["leadMs"].as_i64().unwrap() - timing["speechLeadMs"].as_i64().unwrap(),
         400
     );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn report_survives_chat_until_an_explicit_dismissal_or_committed_input() {
+    let mut r = rig(
+        |n, _| match n {
+            0 => vec![
+                json!({"op":"done","text":"今天天气\n晴朗","policy":"replace",
+            "focus":[2,3,18,7],"origin":[30,4],"style":{"font":"rounded","size":18,
+            "foreground":"#111111","background":"#FFFFFF","accent":"#005599"}}),
+            ],
+            1 => vec![json!({"op":"done","text":"不客气","policy":"keep"})],
+            2 => vec![json!({"op":"done","text":"收起了","policy":"hide"})],
+            3 => vec![json!({"op":"key","key":"enter","policy":"hide"}), drag()],
+            5 => vec![json!({"op":"key","key":"enter","policy":"keep"}), drag()],
+            _ => vec![done()],
+        },
+        ack,
+    );
+    r.confirm("总结天气");
+    let report = r.response().await;
+    assert_eq!(report.layout["policy"], "replace");
+    assert_eq!(report.layout["origin"], json!([30, 4]));
+    assert_eq!(report.layout["focus"], json!([2, 3, 18, 7]));
+    assert_eq!(report.layout["style"]["accent"], "#005599");
+    assert_eq!(report.layout["style"]["font"], "rounded");
+    r.c.begin(2);
+    r.confirm("谢谢");
+    let chat = r.response().await;
+    assert_eq!(chat.text, "不客气");
+    assert_eq!(chat.layout["policy"], "keep");
+    r.c.begin(3);
+    r.confirm("收起报告");
+    assert_eq!(r.response().await.layout["policy"], "hide");
+    assert!(r.actions().is_empty());
+    assert!(r.visibility_changes().is_empty());
+    r.c.begin(4);
+    r.confirm("打开并拖动");
+    let legacy = r.response().await;
+    assert_eq!(legacy.layout["policy"], "replace");
+    assert!(legacy.layout["origin"].is_null() && legacy.layout["style"].is_null());
+    assert_eq!(r.actions(), [key(), drag()]);
+    assert_eq!(r.visibility_changes(), [json!(true)]);
+    r.c.begin(5);
+    r.confirm("保留报告再操作一次");
+    r.response().await;
+    assert_eq!(r.visibility_changes(), [json!(true), json!(false)]);
+    assert_eq!(r.actions(), [key(), drag(), key(), drag()]);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn cancelled_hide_and_ocr_position_are_never_reused() {
+    let mut r = rig(|_, _| vec![done()], ack);
+    r.confirm("收起并打开应用");
+    let cancelled = r.hold(1).await;
+    r.c.cancel("manual");
+    r.c.begin(2);
+    r.confirm("先保留");
+    let current = r.hold(1).await;
+    r.c.current.as_mut().unwrap().jobs.get_mut(&1).unwrap().meta["screenInput"] = json!("ocr");
+    r.emit(Signal::Piece(
+        cancelled,
+        json!({"op":"key","key":"enter","policy":"hide"}),
+    ));
+    r.emit(Signal::Piece(
+        cancelled,
+        json!({"op":"done","text":"收起了","policy":"hide"}),
+    ));
+    r.close_stream(cancelled);
+    r.emit(Signal::Piece(
+        current,
+        json!({"op":"done","text":"好的","policy":"keep","origin":[17,24]}),
+    ));
+    r.close_stream(current);
+    let reply = r.response().await;
+    assert_eq!(reply.layout["policy"], "keep");
+    assert!(reply.layout["origin"].is_null());
+    assert!(r.actions().is_empty() && r.visibility_changes().is_empty());
 }
 
 #[tokio::test]

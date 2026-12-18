@@ -1,4 +1,4 @@
-// Run from mac/ with swiftc -swift-version 5 {PanelOrb,ReplyPlacement,ReplyCard,Panel,PanelTests}.swift -o bin/panel-tests && bin/panel-tests
+// Run from mac/ with swiftc -swift-version 5 {PanelOrb,ReplyPlacement,ReplyBubbles,ReplyCard,Panel,PanelTests}.swift -o bin/panel-tests && bin/panel-tests
 // Exercise a real non-activating panel with synthetic status messages only.
 import AppKit
 

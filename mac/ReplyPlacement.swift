@@ -3,9 +3,10 @@ import Foundation
 
 enum ReplyPlacement {
   /// All rectangles use global AppKit points. Only the observed image uses top-down pixels.
+  /// The model places the top-left of the first line. NSWindow needs the bottom-left.
   static func origin(
     image: CGImage?, screen: CGRect, visible: CGRect, size: CGSize, focus: CGRect?,
-    obstacles: [CGRect]
+    obstacles: [CGRect], preferred: CGPoint? = nil
   ) -> CGPoint {
     guard size.width > 0, size.height > 0, visible.width >= size.width,
       visible.height >= size.height, !screen.isEmpty
@@ -17,15 +18,29 @@ enum ReplyPlacement {
     let protected = (obstacles + [anchor].compactMap { $0 })
       .map { $0.intersection(visible) }.filter { !$0.isEmpty }
 
+    // Respect the exact suggestion even when it falls between grid samples. The
+    // model cannot know the final size after wrapping or the Dock's inset.
+    let suggestion = preferred.flatMap { point -> CGPoint? in
+      guard (screen.minX...screen.maxX).contains(point.x),
+        (screen.minY...screen.maxY).contains(point.y)
+      else { return nil }
+      return CGPoint(
+        x: min(max(visible.minX, point.x), visible.maxX - size.width),
+        y: min(max(visible.minY, point.y - size.height), visible.maxY - size.height))
+    }
+    let desired = suggestion ?? CGPoint(
+      x: visible.midX - size.width / 2, y: visible.midY - size.height / 2)
+
     // Sample the entire usable area, plus exact fits next to a target or between obstacles.
     let gap: CGFloat = 10
     func positions(
-      _ lower: CGFloat, _ upper: CGFloat, _ length: CGFloat,
+      _ lower: CGFloat, _ upper: CGFloat, _ length: CGFloat, _ ideal: CGFloat,
       _ extents: (CGRect) -> (CGFloat, CGFloat)
     ) -> [CGFloat] {
       let room = upper - length - lower
       let steps = max(1, Int(ceil(room / 12)))
-      var values = (0...steps).map { lower + CGFloat($0) * room / CGFloat(steps) }
+      var values = [ideal]
+      for i in 0...steps { values.append(lower + CGFloat(i) * room / CGFloat(steps)) }
       for rect in protected {
         let (a, b) = extents(rect)
         for value in [a - length - gap, b + gap, (a + b - length) / 2, a - length, b]
@@ -35,8 +50,8 @@ enum ReplyPlacement {
       }
       return values
     }
-    let xs = positions(visible.minX, visible.maxX, size.width) { ($0.minX, $0.maxX) }
-    let ys = positions(visible.minY, visible.maxY, size.height) { ($0.minY, $0.maxY) }
+    let xs = positions(visible.minX, visible.maxX, size.width, desired.x) { ($0.minX, $0.maxX) }
+    let ys = positions(visible.minY, visible.maxY, size.height, desired.y) { ($0.minY, $0.maxY) }
     let diagonal = hypot(visible.width, visible.height)
     var best = visible.origin
     var minimum = CGFloat.infinity
@@ -57,17 +72,19 @@ enum ReplyPlacement {
         }
         if score >= minimum { continue }
         score += density?.mean(in: card.insetBy(dx: -9, dy: -9)) ?? 0
-        if let anchor {
+        if suggestion == nil, let anchor {
           // Prefer a nearby margin with the answer aligned to the subject.
           let dx = max(0, card.minX - anchor.maxX, anchor.minX - card.maxX)
           let dy = max(0, card.minY - anchor.maxY, anchor.minY - card.maxY)
           let centers = hypot(card.midX - anchor.midX, card.midY - anchor.midY)
           score += (0.10 * hypot(dx, dy) + 0.03 * centers) / diagonal
         } else {
-          // A small tie-breaker keeps generic answers out of the middle of a blank page.
-          let side = min(card.minX - visible.minX, visible.maxX - card.maxX)
-          score += (0.004 * side + 0.001 * abs(card.midY - visible.midY)) / diagonal
+          // Keep corrections local. Without a hint or subject, prefer visible
+          // whitespace near the center over a distant empty corner.
+          let distance = hypot(x - desired.x, y - desired.y)
+          score += (suggestion == nil ? 0.07 : 0.18) * distance / diagonal
         }
+        if score == 0 { return card.origin }
         if score < minimum {
           minimum = score
           best = card.origin

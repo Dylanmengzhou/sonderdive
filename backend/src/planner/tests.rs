@@ -87,7 +87,30 @@ fn only_reply_variants_request_a_nullable_focus_after_the_text() {
         let fields = &variant["properties"];
         match fields["op"]["enum"][0].as_str().unwrap() {
             "done" | "ask" | "blocked" => {
+                #[cfg(not(target_os = "macos"))]
                 assert_eq!(variant["required"], json!(["op", "text", "focus"]));
+                #[cfg(target_os = "macos")]
+                {
+                    assert_eq!(
+                        variant["required"],
+                        json!(["op", "text", "focus", "policy", "origin", "style"])
+                    );
+                    assert_eq!(fields["origin"]["anyOf"][0]["maxItems"], 2);
+                    assert_eq!(fields["origin"]["anyOf"][1]["type"], "null");
+                    assert_eq!(fields["style"]["additionalProperties"], false);
+                    assert_eq!(
+                        fields["style"]["required"],
+                        json!(["background", "foreground", "accent", "font", "size"])
+                    );
+                    assert_eq!(
+                        fields["style"]["properties"]["font"]["enum"],
+                        json!(["system", "rounded", "serif", "mono"])
+                    );
+                    assert_eq!(
+                        fields["style"]["properties"]["size"]["enum"],
+                        json!((14..=24).collect::<Vec<_>>())
+                    );
+                }
                 assert_eq!(
                     fields["focus"]["anyOf"],
                     json!([
@@ -96,35 +119,81 @@ fn only_reply_variants_request_a_nullable_focus_after_the_text() {
                     ])
                 );
             }
-            _ => assert!(fields.get("focus").is_none()),
+            op => {
+                assert!(fields.get("focus").is_none());
+                assert!(fields.get("style").is_none() && fields.get("origin").is_none());
+                if cfg!(target_os = "macos") && !matches!(op, "wait" | "recall") {
+                    assert_eq!(fields["policy"]["enum"], json!(["hide", "keep"]));
+                } else {
+                    assert!(fields.get("policy").is_none());
+                }
+            }
         }
     }
 }
 
+fn streamed_reply(action: &Value) -> Value {
+    let wire = json!({"actions":[action]}).to_string();
+    let seen = StdMutex::new(Vec::new());
+    let emit = |v| seen.lock().unwrap().push(v);
+    let mut stream = Stream::new(shape(), &emit);
+    for ch in wire.chars() {
+        stream.push(&ch.to_string(), None).unwrap();
+    }
+    assert!(seen.lock().unwrap().is_empty());
+    stream.finish(&wire).unwrap();
+    let mut replies = seen.into_inner().unwrap();
+    assert_eq!(replies.len(), 1);
+    replies.pop().unwrap()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn bubble_hints_are_validated_without_losing_the_answer_or_executing_nested_input() {
+    let mut action = json!({"op":"done","text":"今天\n晴朗","focus":[12,22,140,120],
+        "policy":"replace","origin":[1439,899],"style":{"background":"#08090a",
+        "foreground":"#FFFFFE","accent":"#42D8Fe","font":"rounded","size":18}});
+    assert_eq!(streamed_reply(&action), action);
+    for origin in [
+        json!([-1, 0]),
+        json!([1440, 0]),
+        json!([0, 900]),
+        json!([0, 1, 2]),
+        json!([0.5, 1]),
+        click(),
+    ] {
+        action["origin"] = origin;
+        assert_eq!(streamed_reply(&action)["origin"], Value::Null);
+    }
+    action["origin"] = json!([0, 0]);
+    action["style"] = json!({"background":"#fff","foreground":"#FFFFFF00","accent":"#2b2c2d",
+        "font":"unavailable","size":25,"injected":click()});
+    action["op"] = json!("ask");
+    action["policy"] = json!("hide");
+    let fallback = streamed_reply(&action);
+    assert_eq!(fallback["origin"], action["origin"]);
+    assert_eq!(fallback["policy"], "keep");
+    assert_eq!(fallback["style"], json!({"accent":"#2b2c2d"}));
+    assert_eq!(fallback["text"], action["text"]);
+    action["policy"] = json!("keep");
+    action["style"] = Value::Null;
+    assert_eq!(streamed_reply(&action), action);
+    assert!(!shape().validate(&mut json!({"op":"wait","policy":"hide"})));
+    assert!(!shape().validate(&mut json!({"op":"key","key":"enter","origin":[10, 5]})));
+    let mut key = json!({"op":"key","key":"enter","policy":"replace"});
+    assert!(shape().validate(&mut key));
+    assert_eq!(key["policy"], "keep");
+}
+
 #[test]
 fn replies_wait_for_completion_and_survive_unusable_focus() {
-    let check = |action: Value, expected: &Value| {
-        let wire = json!({"actions":[action]}).to_string();
-        let seen = StdMutex::new(Vec::new());
-        let emit = |v| seen.lock().unwrap().push(v);
-        let mut stream = Stream::new(shape(), &emit);
-        for ch in wire.chars() {
-            stream.push(&ch.to_string(), None).unwrap();
-        }
-        assert!(seen.lock().unwrap().is_empty());
-        stream.finish(&wire).unwrap();
-        assert_eq!(
-            seen.lock().unwrap().as_slice(),
-            std::slice::from_ref(expected)
-        );
-    };
     for op in ["done", "ask", "blocked"] {
         let mut action = json!({"op":op,"text":"第二段\n\n包含 ] 和 } 的回复"});
-        check(action.clone(), &action);
+        assert_eq!(streamed_reply(&action), action);
         action["focus"] = json!([1300, 780, 140, 120]);
-        check(action.clone(), &action);
+        assert_eq!(streamed_reply(&action), action);
         action["focus"] = Value::Null;
-        check(action.clone(), &action);
+        assert_eq!(streamed_reply(&action), action);
     }
     let plain = json!({"op":"done","text":"内容完整","focus":null});
     for focus in [
@@ -139,7 +208,7 @@ fn replies_wait_for_completion_and_survive_unusable_focus() {
     ] {
         let mut action = plain.clone();
         action["focus"] = focus;
-        check(action, &plain);
+        assert_eq!(streamed_reply(&action), plain);
     }
 }
 
@@ -184,6 +253,8 @@ fn visual_order_and_assessment_precede_actions() {
         body["text"]["format"]["schema"]["required"],
         json!(["alignment", "better", "approach", "evidence", "actions"])
     );
+    #[cfg(target_os = "macos")]
+    check_strict_schema(&body["text"]["format"]["schema"]);
     let report = json!({"alignment":"consistent","better":"current","approach":"change","evidence":"已修改 [ ]"});
     let mut answer = report.clone();
     answer["actions"] = json!([key()]);
@@ -559,6 +630,13 @@ fn profiles_preserve_explicit_choices_and_exclude_private_fields() {
     let a = json!({"image":"private", "initial":"private", "screenText":[{"text":"toolbar"}],
         "visual":{"detail":{"jpeg":"private"}, "reference":{"jpeg":"private"}}});
     let body = protocol::configured_request(&a, RequestShape::from_args(&a), &p);
+    #[cfg(target_os = "macos")]
+    assert!(
+        body["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Set origin to null with OCR")
+    );
     assert_eq!(body["reasoning"]["effort"], "auto");
     assert_eq!(body["model"], raw["model"]);
     assert!(body.to_string().contains("toolbar"));
@@ -649,6 +727,147 @@ async fn serve_once(listener: &TcpListener, reply: &str) -> (String, Value) {
     reader.read_exact(&mut bytes).await.unwrap();
     reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
     (header, serde_json::from_slice(&bytes).unwrap())
+}
+
+// Non-fine-tuned Responses models require an object root and closed, fully
+// required objects in every branch, including the nested bubble styles.
+#[cfg(target_os = "macos")]
+fn check_strict_schema(schema: &Value) {
+    assert_eq!(schema["type"], "object");
+    assert!(schema.get("anyOf").is_none());
+    assert!(schema.to_string().len() < 120_000);
+    let (mut properties, mut enums) = (0, 0);
+    let mut nodes = vec![(schema, 1)];
+    while let Some((node, depth)) = nodes.pop() {
+        assert!(depth <= 10);
+        if let Some(props) = node["properties"].as_object() {
+            assert_eq!(node["additionalProperties"], false);
+            assert_eq!(node["required"], json!(props.keys().collect::<Vec<_>>()));
+            properties += props.len();
+            nodes.extend(props.values().map(|v| (v, depth + 1)));
+        }
+        if let Some(items) = node.get("items") {
+            nodes.push((items, depth + 1));
+        }
+        if let Some(options) = node["anyOf"].as_array() {
+            nodes.extend(options.iter().map(|v| (v, depth + 1)));
+        }
+        if let Some(values) = node["enum"].as_array() {
+            assert!(values.len() <= 250 || node["enum"].to_string().len() <= 15_000);
+            enums += values.len();
+        }
+    }
+    assert!(properties <= 5_000 && enums <= 1_000);
+}
+
+// Exercise real HTTP, SSE, schema validation and the computer actor. The
+// desktop boundary only supplies a synthetic JPEG and never accepts input.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn mac_bubbles_from_loopback_responses() {
+    use crate::{Bridge, archive::Log, computer::Computer};
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let profile =
+        Profile::parse(json!({"provider":"openai","baseUrl":base,"model":MODEL})).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let log = Log::new(
+        tmp.path().into(),
+        vec![],
+        tokio::sync::mpsc::unbounded_channel().0,
+    )
+    .unwrap();
+    let mut data = Vec::new();
+    jpeg_encoder::Encoder::new(&mut data, 80)
+        .encode(
+            &[34, 36, 42].repeat(1440 * 900),
+            1440,
+            900,
+            jpeg_encoder::ColorType::Rgb,
+        )
+        .unwrap();
+    let frame = json!({"token":"desktop","displayID":1,"pid":14,"app":"Demo","width":1440,
+        "height":900,"jpeg":STANDARD.encode(data)});
+    let bridge = Bridge::mock(move |request| {
+        assert_eq!(request["op"], "computerFrame");
+        frame.clone()
+    });
+    let mut computer = Computer::idle(bridge, log);
+    computer.configure(profile);
+    let light = json!({"background":"#FFFFFF","foreground":"#000000","accent":"#000000","font":"system","size":18});
+    let dark = json!({"background":"#000000","foreground":"#FFFFFF","accent":"#45D8FF","font":"rounded","size":18});
+    let cases = [
+        (
+            "今天天气怎么样",
+            "城东区 · 今天\n晴朗 · 1～5°C\n降水概率 10% · 湿度 44% · 风速 3 米/秒",
+            "replace",
+            json!([840, 320]),
+            &light,
+        ),
+        ("谢谢", "不客气。", "keep", json!([840, 500]), &light),
+        ("把报告收起来", "已收起。", "hide", Value::Null, &light),
+        (
+            "总结一下公告",
+            "今日简报\n• 图书馆周末延长开放时间\n• 新展览周六开放预约\n• 滨河步道恢复通行",
+            "replace",
+            json!([215, 480]),
+            &dark,
+        ),
+    ];
+    for (n, (goal, text, policy, origin, style)) in cases.into_iter().enumerate() {
+        let focus = (n == 0).then_some([220, 300, 500, 266]);
+        let wire = json!({"actions":[{"op":"done","text":text,"focus":focus,"policy":policy,
+            "origin":origin,"style":style}]})
+        .to_string();
+        let (start, end) = wire.split_at(wire.find("\"style\"").unwrap());
+        let completed = json!({"type":"response.completed","response":response(&wire)});
+        let sse = format!(
+            "data: {}\n\ndata: {}\n\ndata: {completed}\n\ndata: [DONE]\n\n",
+            delta(start),
+            delta(end)
+        );
+        let http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+            sse.len()
+        );
+        let turn = n as u64 + 1;
+        computer.begin(turn);
+        computer.transcript(&json!({"event":"final","text":goal}), None);
+        let ((header, body), reply) = timeout(Duration::from_secs(5), async {
+            tokio::join!(serve_once(&listener, &http), async {
+                loop {
+                    if let Some(answer) = computer.step().await {
+                        break answer;
+                    }
+                }
+            })
+        })
+        .await
+        .unwrap();
+        assert!(header.starts_with("POST /v1/responses HTTP/"));
+        assert!(!header.to_ascii_lowercase().contains("authorization:"));
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["text"]["format"]["strict"], true);
+        check_strict_schema(&body["text"]["format"]["schema"]);
+        let content = &body["input"][0]["content"];
+        let observation: Value =
+            serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(observation["goal"], goal);
+        assert_eq!(observation["width"], 1440);
+        assert_eq!(observation["height"], 900);
+        assert_eq!(content[1]["type"], "input_image");
+        assert_eq!(reply.text, text);
+        assert_eq!(
+            reply.layout,
+            json!({"token":"desktop","displayID":1,"width":1440,"height":900,
+            "focus":focus,"policy":policy,"origin":origin,"style":style})
+        );
+        // --nocapture provides a replayable status stream for the Swift preview.
+        let status = json!({"op":"status","phase":"result","listening":true,"recording":false,
+            "caption":"","turns":turn,"text":reply.text,"layout":reply.layout});
+        println!("TERRA_REPLY {status}");
+    }
 }
 
 #[tokio::test]

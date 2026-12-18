@@ -100,6 +100,16 @@ impl ComputerReply {
             let focus = crate::planner::reply_focus(&job.status["focus"], width, height);
             reply.layout = json!({"token":frame["token"], "displayID":frame["displayID"],
                 "width":width,"height":height,"focus":focus});
+            #[cfg(target_os = "macos")]
+            {
+                reply.layout["origin"] = if job.meta["screenInput"] == "ocr" {
+                    Value::Null
+                } else {
+                    job.status["origin"].clone()
+                };
+                reply.layout["style"] = job.status["style"].clone();
+                reply.layout["policy"] = json!(job.status["policy"].as_str().unwrap_or("replace"));
+            }
         }
         reply
     }
@@ -168,6 +178,8 @@ struct Turn {
     acted_on: Vec<String>,
     audiovisual: Value,
     first: Option<i64>,
+    #[cfg(target_os = "macos")]
+    reply_decided: bool,
     voice_end: Option<i64>,
     jobs: BTreeMap<u64, Job>,
     wake: Option<Instant>,
@@ -199,6 +211,8 @@ impl Turn {
             acted_on: vec![],
             audiovisual: Value::Null,
             first: None,
+            #[cfg(target_os = "macos")]
+            reply_decided: false,
             voice_end: None,
             jobs: BTreeMap::new(),
             wake: None,
@@ -737,6 +751,16 @@ impl Computer {
         }
         let j = t.jobs.get_mut(&turn).unwrap();
         let action = j.actions.pop_front().unwrap();
+        // Keep presentation metadata out of native input, action comparison and
+        // gesture history. It can only take effect at the dispatch boundary.
+        #[cfg(target_os = "macos")]
+        let (action, keep_reply) = {
+            let mut action = action;
+            let policy = action
+                .as_object_mut()
+                .and_then(|obj| obj.shift_remove("policy"));
+            (action, policy.is_some_and(|v| v == "keep"))
+        };
         if j.posted == 0 {
             if t.memory.repeats(&action) {
                 j.error = Some(
@@ -777,6 +801,15 @@ impl Computer {
         j.posted += 1;
         let pace = t.memory.pace();
         let request = json!({"pid":frame["pid"],"displayID":frame["displayID"],"width":frame["width"],"height":frame["height"],"action":action,"inputPace":pace});
+        // A provisional transcript can still be corrected after a reversible
+        // gesture. Only a committed plan for the final goal can retire a report.
+        #[cfg(target_os = "macos")]
+        let request = if t.is_final && !t.reply_decided && j.version == t.version {
+            t.reply_decided = true;
+            merge(request, json!({"hideReply": !keep_reply}))
+        } else {
+            request
+        };
         let app = frame["app"].clone();
         let ms = t.elapsed();
         t.first.get_or_insert(ms);

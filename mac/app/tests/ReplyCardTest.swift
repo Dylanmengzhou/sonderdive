@@ -1,138 +1,189 @@
 import AppKit
 
 // Run explicitly on a Mac. No screen capture, microphone or cloud calls.
-@main
+@main @MainActor
 enum ReplyCardTest {
-  @MainActor static func main() {
+  static let preview = CommandLine.arguments.contains("--preview")
+
+  static func main() {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     Task { @MainActor in
       do { try await check() } catch { fatalError(String(describing: error)) }
       app.terminate(nil)
     }
-    DispatchQueue.global().asyncAfter(deadline: .now() + 12) { exit(1) }
+    DispatchQueue.global().asyncAfter(deadline: .now() + 30) { exit(1) }
     app.run()
   }
 
-  @MainActor static func check() async throws {
+  static func inspect(_ card: ReplyCard, _ name: String) async throws {
+    guard preview else { return }
+    print("\(name) \(card.windowNumber) frame \(card.frame)")
+    fflush(stdout)
+    try await Task.sleep(for: .seconds(card.bubbles.duration + 0.8))
+  }
+
+  static func check() async throws {
     let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
     let display = NSScreen.main!
     let id = display.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as! UInt32
     let raster = CGContext(
-      data: nil, width: 960, height: 640, bitsPerComponent: 8, bytesPerRow: 0,
+      data: nil, width: 1440, height: 900, bitsPerComponent: 8, bytesPerRow: 0,
       space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-    let scene = ReplySnapshot(displayID: id, token: "document", image: raster.makeImage()!)
-    var layout =
-      try JSONSerialization.jsonObject(
-        with: Data(
-          """
-          {"displayID":\(id),"token":"document","width":960,"height":640,"focus":[240,160,120,80]}
-          """.utf8)) as! [String: Any]
-    let other = CGRect(x: -1440, y: 230, width: 1440, height: 960)
-    precondition(
-      scene.focus(layout, in: other) == CGRect(x: -1080, y: 830, width: 180, height: 120))
-    let focus = scene.focus(layout, in: display.frame)!
+    let scene = ReplySnapshot(displayID: id, token: "desktop", image: raster.makeImage()!)
+    var layout: [String: Any] = [
+      "displayID": id, "token": "desktop", "width": 1440, "height": 900,
+      "focus": [240, 160, 120, 80], "origin": [840, 320], "policy": "replace",
+      "style": ["background": "#FFFFFF", "foreground": "#000000", "font": "system", "size": 18],
+    ]
+    let other = CGRect(x: -2880, y: 230, width: 2880, height: 1800)
+    precondition(scene.focus(layout, in: other) == CGRect(x: -2400, y: 1550, width: 240, height: 160))
+    precondition(scene.preferred(layout, in: other) == CGPoint(x: -1200, y: 1390))
+    precondition(scene.dark(other, in: other))
+    let unsafe = ReplyStyle(["background": "#FFFFFF", "foreground": "#FFFFFF",
+                             "accent": "#c0c0c0", "size": 300, "font": "unavailable"])
+    precondition(unsafe.font.pointSize == 19)
+    precondition(ReplyStyle.contrast(unsafe.background, unsafe.foreground) >= 4.5)
+    precondition(ReplyStyle.contrast(unsafe.background, unsafe.accent) >= 4.5)
+    precondition(ReplyStyle(["font": "mono", "size": 14]).font.isFixedPitch)
+    precondition(ReplyStyle(["font": "serif", "size": 24]).font.pointSize == 24)
+
     let card = ReplyCard()
-    let hud = CGRect(
-      x: display.frame.midX - 170, y: display.visibleFrame.maxY - 108, width: 340, height: 100)
-    let text = """
-      窗边的香草盆栽
-      薄荷适合放在有散射光的位置，土壤表面微干时就可以浇水。
-      罗勒喜欢阳光，尽量把它放在靠近窗户的地方。
-      迷迭香耐旱，等盆土干透再浇水，保持通风。
-      三种香草分盆养护，方便各自调整浇水时间。
-      """
-    var placements = 0
-    func present(_ content: String, anchored: Bool) async {
+    let hud = CGRect(x: display.frame.midX - 170, y: display.visibleFrame.maxY - 108,
+                     width: 340, height: 100)
+    func present(_ content: String, _ meta: [String: Any]) async {
       await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-        card.present(content, layout: layout, avoiding: hud, snapshot: { scene }) {
+        card.present(content, layout: meta, avoiding: hud, snapshot: { scene }) {
           rect, displayID, used, analyzed in
-          precondition(displayID == id && used == anchored && analyzed)
+          let focus = scene.focus(meta, in: display.frame)
+          precondition(displayID == id && used == (focus != nil) && analyzed)
           precondition(display.visibleFrame.contains(rect) && !rect.intersects(hud))
-          if anchored { precondition(!rect.intersects(focus)) }
-          placements += 1
+          if let focus { precondition(!rect.intersects(focus)) }
           continuation.resume()
         }
       }
     }
+    func button(_ label: String) -> NSButton {
+      let controls = card.contentView!.subviews.flatMap(\.subviews).compactMap { $0 as? NSButton }
+      return controls.first { $0.toolTip == label }!
+    }
+    // Optional output of the real local HTTP/Computer integration test.
+    if let i = CommandLine.arguments.firstIndex(of: "--replay") {
+      let data = try String(contentsOfFile: CommandLine.arguments[i + 1], encoding: .utf8)
+      let events = try data.split(separator: "\n").map {
+        try JSONSerialization.jsonObject(with: Data($0.utf8)) as! [String: Any]
+      }
+      precondition(events.count == 4)
+      var first = CGRect.zero
+      for (step, event) in events.enumerated() {
+        precondition(event["op"] as? String == "status" && event["phase"] as? String == "result")
+        var meta = event["layout"] as! [String: Any]
+        meta["displayID"] = id
+        let value = event["text"] as! String
+        if step == 2 {
+          card.present(value, layout: meta, avoiding: hud, snapshot: { scene }) {
+            _, _, _, _ in preconditionFailure("Hide must not create a new window")
+          }
+          precondition(!card.isVisible && card.companion == nil && card.hasHistory)
+          continue
+        }
+        await present(value, meta)
+        switch step {
+        case 0:
+          first = card.frame
+          precondition(card.bubbles.string == value && card.bubbles.widths.count == 3)
+        case 1:
+          let aside = card.companion!
+          precondition(card.frame == first && aside.bubbles.string == value)
+          precondition(!first.intersects(aside.frame))
+        default:
+          precondition(card.isVisible && card.bubbles.string == value && card.companion == nil)
+          precondition(card.bubbles.style.accent != card.bubbles.style.foreground)
+        }
+        try await inspect(card.companion ?? card, "Replay\(step)")
+      }
+      card.clearHistory()
+      print("ReplyCardTest passed (4 HTTP replies)")
+      return
+    }
 
-    await present(text, anchored: true)
-    try await Task.sleep(for: .milliseconds(250))
+    let text = "城东区 · 今天\n晴朗 · 1～5°C\n降水概率 10% · 湿度 44% · 风速 3 米/秒"
+    await present(text, layout)
     precondition(card.isVisible && !card.isKeyWindow)
     precondition(front == NSWorkspace.shared.frontmostApplication?.processIdentifier)
-    let root = card.contentView!
-    func button(_ label: String) -> NSButton {
-      root.subviews.compactMap { $0 as? NSButton }.first { $0.toolTip == label }!
-    }
-    let view = root.subviews.flatMap(\.subviews).compactMap { $0 as? NSTextView }.first!
-    let viewport = view.superview!
-    precondition(view.enclosingScrollView == nil)
-    precondition(view.string == text)
-    if CommandLine.arguments.contains("--preview") {
-      print("Window \(card.windowNumber) frame \(card.frame)")
-      fflush(stdout)
-      try await Task.sleep(for: .seconds(2))
-    }
+    precondition(card.bubbles.subviews.first?.enclosingScrollView == nil)
+    precondition(card.bubbles.string == text && card.bubbles.widths.count == 3)
+    precondition(card.bubbles.widths[2] > card.bubbles.widths[1])
+    precondition(card.bubbles.style.font.pointSize == 18)
+    precondition(card.bubbles.animating || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    try await inspect(card, "Weather")
 
     layout["token"] = "different window"
-    let long = String(repeating: text + "\n", count: 15)
-    await present(long, anchored: false)
-    precondition(view.frame.height > viewport.frame.height)
-    if CommandLine.arguments.contains("--preview") {
-      print("Long \(card.windowNumber) frame \(card.frame)")
-      fflush(stdout)
-      try await Task.sleep(for: .seconds(2))
-    }
-    let first = view.frame.minY
+    precondition(scene.preferred(layout, in: other) == nil && scene.focus(layout, in: other) == nil)
+    let long = String(repeating: text + "\n" + String(repeating: "持续换行测试👩🏽‍💻", count: 10) + "\n", count: 12)
+    await present(long, layout)
+    precondition(card.bubbles.pageCount > 2 && card.bubbles.widths.count <= 10)
+    try await inspect(card, "Long")
     button("下一页").performClick(nil)
-    let second = view.frame.minY
-    precondition(second > first)
+    precondition(card.bubbles.page == 1 && !card.bubbles.animating)
     button("收起回复").performClick(nil)
-    precondition(viewport.isHidden && card.frame.height == 36)
+    precondition(card.bubbles.isHidden && card.frame.height == 68)
     button("展开回复").performClick(nil)
-    precondition(!viewport.isHidden && view.frame.minY == second)
+    precondition(!card.bubbles.isHidden && card.bubbles.page == 1)
+
+    let report = card.frame
+    layout["policy"] = "keep"
+    await present("不客气。", layout)
+    let aside = card.companion!
+    precondition(aside.isVisible && !aside.frame.intersects(card.frame))
+    precondition(aside.bubbles.string == "不客气。" && card.frame == report && card.bubbles.page == 1)
     card.beginInput()
     card.beginInput()
     card.endInput()
-    precondition(card.ignoresMouseEvents)
+    precondition(card.ignoresMouseEvents && aside.ignoresMouseEvents)
     card.endInput()
-    precondition(!card.ignoresMouseEvents)
+    precondition(!card.ignoresMouseEvents && !aside.ignoresMouseEvents)
     card.present("已完成", layout: nil, avoiding: hud, snapshot: { scene }) {
       _, _, _, _ in preconditionFailure("Should stay on the selected page")
     }
-    precondition(view.frame.minY == second && button("下一条回复").isEnabled)
+    precondition(card.bubbles.page == 1 && button("下一条回复").isEnabled && !aside.isVisible)
     button("下一条回复").performClick(nil)
-    precondition(view.string == "已完成" && button("下一页").isHidden)
+    precondition(card.bubbles.string == "不客气。" && button("下一页").superview!.isHidden)
     button("上一条回复").performClick(nil)
-    precondition(view.frame.minY == second)
+    precondition(card.bubbles.page == 1)
     button("关闭回复").performClick(nil)
-    precondition(!card.isVisible && view.string.isEmpty)
+    precondition(!card.isVisible && card.bubbles.string.isEmpty)
     card.restore()
-    precondition(card.isVisible && view.frame.minY == second)
-    var pages = 2
-    while button("下一页").isEnabled {
-      let position = view.frame.minY
+    precondition(card.isVisible && card.bubbles.page == 1)
+    let count = card.bubbles.pageCount
+    for page in 2..<count {
+      precondition(button("下一页").isEnabled)
       button("下一页").performClick(nil)
-      pages += 1
-      precondition(view.frame.minY > position && pages < 100)
+      precondition(card.bubbles.page == page && card.bubbles.pageCount == count)
     }
-    precondition(view.frame.minY == 0)
+    precondition(!button("下一页").isEnabled)
+    layout["policy"] = "replace"
+    layout["style"] = ["background": "#000000", "foreground": "#ffffff", "accent": "#45d8ff",
+                       "font": "rounded", "size": 19]
+    await present("今日简报\n• 图书馆周末延长开放时间\n• 新展览周六开放预约\n• 滨河步道恢复通行", layout)
+    precondition(card.bubbles.page == 0 && card.bubbles.style.accent != card.bubbles.style.foreground)
+    try await inspect(card, "News")
+    card.present("已收起", layout: ["policy": "hide"], avoiding: hud, snapshot: { scene }) {
+      _, _, _, _ in preconditionFailure("Hide should not display a new bubble")
+    }
+    precondition(!card.isVisible && card.hasHistory)
+    card.restore()
+    precondition(card.isVisible && card.bubbles.string.hasPrefix("今日简报"))
     card.clearHistory()
     card.restore()
-    precondition(!card.hasHistory && !card.isVisible && view.string.isEmpty)
+    precondition(!card.hasHistory && !card.isVisible && card.bubbles.string.isEmpty)
     // A pending snapshot must never resurrect a closed card.
-    card.present(
-      text, layout: nil, avoiding: hud,
-      snapshot: {
-        await Task.yield()
-        return scene
-      }
-    ) { _, _, _, _ in
-      preconditionFailure("Stale card displayed")
+    card.present(text, layout: nil, avoiding: hud, snapshot: { await Task.yield(); return scene }) {
+      _, _, _, _ in preconditionFailure("Stale card displayed")
     }
     card.dismiss()
     try await Task.sleep(for: .milliseconds(40))
-    precondition(placements == 2 && !card.isVisible)
+    precondition(!card.isVisible)
     print("ReplyCardTest passed")
   }
 }

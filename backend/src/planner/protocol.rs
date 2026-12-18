@@ -1,5 +1,7 @@
 //! One schema and one validator for both live speech and final answers.
 use super::Profile;
+#[cfg(target_os = "macos")]
+use super::bubbles;
 use serde_json::{Map, Value, json};
 
 const XY: &[&str] = &["x", "y"];
@@ -26,7 +28,7 @@ const ASSESSMENT: &[(&str, &[&str])] = &[
     ("evidence", &[]),
 ];
 
-fn object(properties: Map<String, Value>) -> Value {
+pub(super) fn object(properties: Map<String, Value>) -> Value {
     let required = properties.keys().collect::<Vec<_>>();
     json!({"type":"object","required":required,"properties":properties,"additionalProperties":false})
 }
@@ -51,6 +53,8 @@ fn schema(compare: bool) -> Value {
                 };
                 props.insert(key.into(), spec);
             }
+            #[cfg(target_os = "macos")]
+            bubbles::properties(op, &mut props);
             object(props)
         })
         .collect::<Vec<_>>();
@@ -151,6 +155,10 @@ impl RequestShape {
             if !ok {
                 return false;
             }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            expected += bubbles::normalize(op, action, self.width, self.height);
         }
         if !action.as_object().is_some_and(|obj| obj.len() == expected) {
             return false;
@@ -288,6 +296,8 @@ pub(super) fn configured_request(args: &Value, shape: RequestShape, profile: &Pr
         );
         guide
     };
+    #[cfg(target_os = "macos")]
+    bubbles::instruct(&mut instructions, partial, profile.text_only());
     #[cfg(windows)]
     {
         instructions = instructions
