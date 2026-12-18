@@ -166,6 +166,7 @@ struct Segment {
 
 #[derive(Default)]
 struct Progress {
+    encoded_samples: u64,
     frames: u64,
     samples: u64,
     final_at: Option<Instant>,
@@ -246,12 +247,25 @@ impl Turn {
             return self.enqueue(audio, end, true);
         }
         loop {
-            let step = if self.next == start { RATE / 2 } else { RATE };
+            let offset = self.next - start;
+            // One audio chunk per image. Speed up short Mac commands only when
+            // the worker has acknowledged the previous chunk. Reserve space
+            // for the full 32 seconds and the final view (40 units on macOS).
+            let fast = cfg!(target_os = "macos")
+                && offset < 6 * RATE
+                && self.progress.lock().unwrap().encoded_samples == offset;
+            let step = if offset == 0 || fast { RATE / 2 } else { RATE };
             if end.saturating_sub(self.next) < step + TAIL {
                 break;
             }
+            // Preserve the onset view, then sample the latest available buffer.
+            if cfg!(target_os = "macos") && offset > 0 {
+                self.frame = self.capture.read();
+            }
             self.enqueue(audio, self.next + step, false)?;
-            self.frame = self.capture.read();
+            if !cfg!(target_os = "macos") {
+                self.frame = self.capture.read();
+            }
         }
         Ok(())
     }
@@ -347,7 +361,11 @@ async fn process(
             visual += 1;
             previous = Some(input);
         }
-        let before_final = progress.lock().unwrap().final_at.is_none();
+        let before_final = {
+            let mut p = progress.lock().unwrap();
+            p.encoded_samples = unit.end - start;
+            p.final_at.is_none()
+        };
         trace(
             json!({"event":"av_encoded","index":segments,"visual":include,
             "tokens":ack["added"],"beforeFinal":before_final,"ms":began.elapsed().as_millis()}),

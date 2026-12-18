@@ -29,7 +29,7 @@ fn delta(text: &str) -> Value {
 }
 
 #[test]
-fn requests_keep_the_schema_and_filter_auxiliary_audio_metadata() {
+fn previews_filter_auxiliary_audio_metadata_and_only_omit_unused_replies() {
     let mut a = args();
     a["audiovisual"] = json!({"summary":"页面可见","frames":3,"samples":1000,"pcm":"secret"});
     a["cursor"] = json!({"x":4,"y":7,"extra":true});
@@ -52,10 +52,17 @@ fn requests_keep_the_schema_and_filter_auxiliary_audio_metadata() {
         .collect::<Vec<_>>();
     assert_eq!(
         names,
-        [
-            "click", "double", "right", "move", "drag", "scroll", "type", "key", "wait", "done",
-            "ask", "blocked", "recall"
-        ]
+        if cfg!(target_os = "macos") {
+            vec![
+                "click", "double", "right", "move", "drag", "scroll", "type", "key", "wait",
+                "recall",
+            ]
+        } else {
+            vec![
+                "click", "double", "right", "move", "drag", "scroll", "type", "key", "wait",
+                "done", "ask", "blocked", "recall",
+            ]
+        }
     );
     let obs: Value =
         serde_json::from_str(request["input"][0]["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -68,7 +75,20 @@ fn requests_keep_the_schema_and_filter_auxiliary_audio_metadata() {
     assert_eq!(obs["localHint"], "hint");
     a["partial"] = json!(false);
     let final_body = protocol::request(&a, RequestShape::from_args(&a));
-    assert_eq!(schema, &final_body["text"]["format"]["schema"]);
+    let mut expected = final_body["text"]["format"]["schema"].clone();
+    if cfg!(target_os = "macos") {
+        let variants = expected["properties"]["actions"]["items"]["anyOf"]
+            .as_array_mut()
+            .unwrap();
+        assert_eq!(variants.len(), 13);
+        variants.retain(|v| {
+            !matches!(
+                v["properties"]["op"]["enum"][0].as_str(),
+                Some("ask" | "done" | "blocked")
+            )
+        });
+    }
+    assert_eq!(schema, &expected);
     assert!(
         !final_body["input"][0]["content"][0]["text"]
             .as_str()
@@ -985,4 +1005,19 @@ async fn redirects_never_resend_secrets_or_report_private_urls() {
             .await
             .is_err()
     );
+}
+
+#[test]
+fn first_text_timing_skips_empty_chunks_and_uncommitted_retries() {
+    let mut stream = Stream::new(shape(), &|_| {});
+    stream.push("", None).unwrap();
+    assert!(stream.first_text_ms.is_none());
+    stream.push("{", None).unwrap();
+    let first = stream.first_text_ms.unwrap();
+    stream.push("\"actions\":[", None).unwrap();
+    assert_eq!(stream.first_text_ms, Some(first));
+    stream.restart();
+    assert!(stream.first_text_ms.is_none());
+    stream.push("{", None).unwrap();
+    assert!(stream.first_text_ms.unwrap() >= first);
 }

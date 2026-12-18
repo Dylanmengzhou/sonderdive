@@ -66,6 +66,15 @@ fn length(path: &Path) -> Option<u64> {
         .map(|m| m.len())
 }
 
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(out, "{byte:02x}").unwrap();
+    }
+    out
+}
+
 fn valid(path: &Path, weight: &Weight) -> Result<bool> {
     if length(path) != Some(weight.bytes) {
         return Ok(false);
@@ -80,7 +89,7 @@ fn valid(path: &Path, weight: &Weight) -> Result<bool> {
         }
         digest.update(&buf[..n]);
     }
-    Ok(format!("{:x}", digest.finalize()) == weight.sha256)
+    Ok(hex(&digest.finalize()) == weight.sha256)
 }
 
 impl Asset {
@@ -94,12 +103,13 @@ impl Asset {
     fn partial(&self, root: &Path) -> PathBuf {
         root.join(format!("{}.part", self.file.path))
     }
-    fn present(&self, root: &Path) -> u64 {
-        if self
-            .targets()
+    fn complete_size(&self, root: &Path) -> bool {
+        self.targets()
             .iter()
             .all(|w| length(&root.join(&w.path)) == Some(w.bytes))
-        {
+    }
+    fn present(&self, root: &Path) -> u64 {
+        if self.complete_size(root) {
             return self.file.bytes;
         }
         length(&self.partial(root))
@@ -293,10 +303,25 @@ impl Store {
     pub fn bytes(&self) -> u64 {
         self.assets.iter().map(|f| f.present(&self.root)).sum()
     }
+    pub(super) fn repairs(&self, invalid: &str) -> Vec<(String, u64)> {
+        self.assets
+            .iter()
+            .filter(|a| a.label == invalid || !a.complete_size(&self.root))
+            .map(|a| {
+                let n = length(&a.partial(&self.root))
+                    .filter(|n| *n <= a.file.bytes)
+                    .unwrap_or(0);
+                (a.label.clone(), a.file.bytes - n)
+            })
+            .collect()
+    }
+    pub(super) fn previously_installed(&self) -> bool {
+        self.root.join(".ready").is_file()
+    }
     // Revalidate when the manifest or any individual file changes. Don't
     // rehash 7 GB or contact a server on ordinary offline launches.
-    fn stamp(&self) -> Option<String> {
-        let mut text = format!("{:x}", Sha256::digest(MANIFEST.as_bytes()));
+    pub(super) fn stamp(&self) -> Option<String> {
+        let mut text = hex(&Sha256::digest(MANIFEST.as_bytes()));
         for file in self.assets.iter().flat_map(Asset::targets) {
             let m = self.root.join(&file.path).symlink_metadata().ok()?;
             if !m.is_file() || m.len() != file.bytes {
@@ -304,12 +329,51 @@ impl Store {
             }
             let t = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
             text.push_str(&format!(" {}:{}", m.len(), t.as_nanos()));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                text.push_str(&format!(":{}:{}:{}", m.ino(), m.ctime(), m.ctime_nsec()));
+            }
         }
         Some(text)
     }
-    pub fn ready(&self) -> bool {
-        self.stamp()
-            .is_some_and(|s| fs::read_to_string(self.root.join(".ready")).is_ok_and(|v| v == s))
+    // A missing/outdated marker is a cache miss, not a request to download.
+    // Only accept hashes from a stable snapshot. Cache writes are best effort:
+    // a read-only but intact model directory is sufficient to start Terra.
+    pub(super) fn check_local(&self) -> Result<String, String> {
+        let Some(stamp) = self.stamp() else {
+            let missing = self.assets.iter().find(|a| !a.complete_size(&self.root));
+            return Err(missing
+                .map(|a| a.label.clone())
+                .unwrap_or("本机模型".into()));
+        };
+        if fs::read_to_string(self.root.join(".ready")).as_deref().ok() == Some(&stamp) {
+            return Ok(stamp);
+        }
+        for asset in &self.assets {
+            if !asset.validated(&self.root).unwrap_or(false) {
+                return Err(asset.label.clone());
+            }
+        }
+        if self.stamp().as_ref() != Some(&stamp) {
+            return Err("本机模型".into());
+        }
+        if let Ok(_lock) = self.acquire() {
+            let _ = self.save_stamp(&stamp);
+        }
+        Ok(stamp)
+    }
+    fn save_stamp(&self, stamp: &str) -> Result<()> {
+        let temp = self.root.join(".ready.tmp");
+        let mut marker = private_file()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temp)?;
+        marker.write_all(stamp.as_bytes())?;
+        drop(marker);
+        fs::rename(temp, self.root.join(".ready"))?;
+        Ok(())
     }
     fn acquire(&self) -> Result<File> {
         directory(&self.root).context("无法创建模型目录")?;
@@ -320,6 +384,9 @@ impl Store {
             .open(self.root.join(".lock"))?;
         lock.try_lock()
             .context("另一个 Terra 正在下载，请稍后再试")?;
+        Ok(lock)
+    }
+    fn check_space(&self) -> Result<()> {
         #[cfg(unix)]
         let available = {
             let mut status = std::mem::MaybeUninit::<libc::statvfs>::uninit();
@@ -341,13 +408,15 @@ impl Store {
                 required as f64 / 1e9
             );
         }
-        Ok(lock)
+        Ok(())
     }
-    pub async fn prepare(&self, mut report: impl FnMut(&str, u64)) -> Result<()> {
-        let _lock = self.acquire()?;
-        if self.ready() {
-            return Ok(());
+    pub async fn prepare(&self, mut report: impl FnMut(&str, u64)) -> Result<String> {
+        // The user may have restored the file while the repair window was open.
+        if let Ok(stamp) = self.check_local() {
+            return Ok(stamp);
         }
+        let _lock = self.acquire()?;
+        self.check_space()?;
         let client = Client::builder()
             .https_only(true)
             .connect_timeout(Duration::from_secs(20))
@@ -361,7 +430,7 @@ impl Store {
             if asset.validated(&self.root)? {
                 continue;
             }
-            let done = self.bytes() - asset.present(&self.root);
+            let done = self.bytes().saturating_sub(asset.present(&self.root));
             for attempt in 0..3 {
                 if attempt > 0 {
                     report(&format!("网络中断，即将重试{label}"), self.bytes());
@@ -381,16 +450,9 @@ impl Store {
             report(&format!("正在校验{label}"), done + asset.file.bytes);
             asset.install(&self.root).with_context(|| label.clone())?;
         }
-        let stamp = self.stamp().context("模型文件不完整，请重试")?;
-        let temp = self.root.join(".ready.tmp");
-        let mut marker = private_file()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&temp)?;
-        marker.write_all(stamp.as_bytes())?;
-        fs::rename(temp, self.root.join(".ready"))?;
-        Ok(())
+        drop(_lock);
+        self.check_local()
+            .map_err(|label| anyhow::anyhow!("{label}校验失败，请重试"))
     }
 }
 
@@ -407,7 +469,7 @@ mod tests {
             file: Weight {
                 path: "sample.bin".into(),
                 bytes: 6,
-                sha256: format!("{:x}", Sha256::digest(b"abcdef")),
+                sha256: hex(&Sha256::digest(b"abcdef")),
             },
         }
     }
@@ -434,7 +496,7 @@ mod tests {
         item.file = Weight {
             path: "pinned.tar.bz2".into(),
             bytes: data.len() as u64,
-            sha256: format!("{:x}", Sha256::digest(&data)),
+            sha256: hex(&Sha256::digest(&data)),
         };
         fs::write(item.partial(&dir), data).unwrap();
         item.install(&dir).unwrap();
@@ -508,9 +570,58 @@ mod tests {
             assets: vec![item],
         };
         fs::write(dir.join(".ready"), store.stamp().unwrap()).unwrap();
-        assert!(store.ready());
+        assert!(store.check_local().is_ok());
         fs::remove_file(dir.join("sample.bin")).unwrap();
-        assert!(!store.ready());
+        assert!(store.check_local().is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[tokio::test]
+    async fn upgrade_loss_and_repair_reuse_healthy_weights() {
+        let dir = std::env::temp_dir().join(format!("terra-repair-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let first = sample(String::new());
+        let mut other = sample(String::new());
+        other.file.path = "other.bin".into();
+        other.label = "second".into();
+        let good = dir.join(&first.file.path);
+        let missing = dir.join(&other.file.path);
+        let store = Store {
+            root: dir.clone(),
+            assets: vec![first, other],
+        };
+        fs::write(&good, b"abcdef").unwrap();
+        fs::write(&missing, b"abcdef").unwrap();
+        let initial = store.check_local().unwrap();
+        for marker in [None, Some("previous release")] {
+            if let Some(value) = marker {
+                fs::write(dir.join(".ready"), value).unwrap();
+            } else {
+                fs::remove_file(dir.join(".ready")).unwrap();
+            }
+            assert_eq!(
+                store.prepare(|_, _| panic!("no network")).await.unwrap(),
+                initial
+            );
+            assert_eq!(fs::read_to_string(dir.join(".ready")).unwrap(), initial);
+        }
+        let untouched = fs::metadata(&good).unwrap().modified().unwrap();
+        for damage in [None, Some(b"broken")] {
+            if let Some(data) = damage {
+                fs::write(&missing, data).unwrap();
+            } else {
+                fs::remove_file(&missing).unwrap();
+            }
+            assert_ne!(store.stamp().as_ref(), Some(&initial));
+            assert_eq!(store.check_local().unwrap_err(), "second");
+            assert_eq!(store.repairs("second"), vec![("second".to_owned(), 6)]);
+            // A complete .part simulates an interrupted install. Both URLs are invalid:
+            // even one redundant network request would make this fail.
+            fs::write(store.assets[1].partial(&dir), b"abcdef").unwrap();
+            store.prepare(|_, _| {}).await.unwrap();
+            assert_eq!(fs::read(&missing).unwrap(), b"abcdef");
+            assert_eq!(fs::metadata(&good).unwrap().modified().unwrap(), untouched);
+            assert!(store.check_local().is_ok());
+        }
         fs::remove_dir_all(dir).unwrap();
     }
     // Use an isolated cache; a developer may seed *.part with known prefixes.
@@ -523,7 +634,7 @@ mod tests {
             .prepare(|label, n| println!("{label} {n}"))
             .await
             .unwrap();
-        assert!(store.ready());
+        assert!(store.check_local().is_ok());
         assert_eq!(store.bytes(), store.total());
         store
             .prepare(|_, _| panic!("warm launch should not download"))

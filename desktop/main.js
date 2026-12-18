@@ -84,21 +84,43 @@ function downloadScreen() {
       button.disabled = pausing = false
     }
   }
-  const size = n => n < 1e9 ? (n / 1e6).toFixed(1) + ' MB' : (n / 1e9).toFixed(2) + ' GB'
+  const size = n => n < 1e6 ? Math.ceil(n / 1000) + ' KB'
+    : n < 1e9 ? (n / 1e6).toFixed(1) + ' MB' : (n / 1e9).toFixed(2) + ' GB'
   return {
-    present({phase, message, bytes, total}) {
+    present({phase, message, bytes, total, repairs = [], paused}) {
+      const repairing = repairs.length > 0
+      if (repairing) {
+        $('downloads').querySelector('h1').textContent = paused ? '本机模型不完整，已暂停' : '需要修复本机模型'
+        $('downloads').querySelector('.intro p').textContent = paused
+          ? '只补齐缺失或损坏的模型，完成后请手动恢复聆听。' : '完整的模型会保留，无需重新下载。'
+        const list = $('downloads').querySelector('.weights')
+        if (!list.dataset.repair) {
+          list.dataset.repair = 'true'
+          list.replaceChildren(...repairs.map(([name, count]) => {
+            const row = document.createElement('div')
+            const amount = document.createElement('span')
+            amount.textContent = count ? size(count) : '待校验'
+            row.append(name, amount)
+            return row
+          }))
+        }
+      }
       running = phase === 'running'
       if (!running) pausing = false
-      $('download-bar').max = total
-      $('download-bar').value = bytes
-      $('amount').textContent = bytes ? size(bytes) + ' / ' + size(total) : size(total)
+      const remaining = repairs.reduce((n, [, count]) => n + count, 0)
+      $('download-bar').hidden = repairing && phase === 'idle'
+      $('download-bar').max = repairing ? Math.max(1, remaining) : total
+      $('download-bar').value = repairing ? Math.max(0, remaining - (total - bytes)) : bytes
+      $('amount').textContent = repairing
+        ? phase === 'idle' ? (remaining ? '待下载 ' + size(remaining) : '') : total > bytes ? '剩余 ' + size(total - bytes) : ''
+        : bytes ? size(bytes) + ' / ' + size(total) : size(total)
       $('download-note').classList.toggle('error', phase === 'failed')
       $('download-note').textContent = message || (phase === 'paused' ? '已暂停，下载进度已保留'
-        : bytes ? '已保留上次进度，继续时会校验文件' : '可随时暂停或退出，下次继续下载')
+        : repairing ? '修复前会再次检查本机文件' : bytes ? '已保留上次进度，继续时会校验文件' : '可随时暂停或退出，下次继续下载')
       $('leave').textContent = running ? '退出并保留进度' : '退出'
       button.disabled = pausing
       button.textContent = pausing ? '正在暂停…' : running ? '暂停' : phase === 'failed' ? '重试'
-        : bytes === total ? '校验模型' : bytes || phase === 'paused' ? '继续下载' : '开始下载'
+        : repairing ? '修复模型' : bytes === total ? '校验模型' : bytes || phase === 'paused' ? '继续下载' : '开始下载'
     },
     close, clear() {}
   }

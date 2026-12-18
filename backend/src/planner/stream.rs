@@ -158,6 +158,8 @@ type Emit<'a> = dyn Fn(Value) + Send + Sync + 'a;
 
 pub(super) struct Stream<'a> {
     emit: &'a Emit<'a>,
+    started: std::time::Instant,
+    pub(super) first_text_ms: Option<u128>,
     decoder: Decoder,
     sequences: HashMap<u64, String>,
     sent: Vec<Value>,
@@ -169,13 +171,18 @@ impl<'a> Stream<'a> {
         Self {
             emit,
             decoder: Decoder::new(shape),
+            started: std::time::Instant::now(),
+            first_text_ms: None,
             sequences: HashMap::new(),
             sent: Vec::new(),
             held: None,
         }
     }
     pub fn restart(&mut self) {
+        // Count time spent on a failed transport, but discard its uncommitted output.
+        let started = self.started;
         *self = Self::new(self.decoder.shape, self.emit);
+        self.started = started;
     }
 
     pub fn committed(&self) -> bool {
@@ -196,6 +203,9 @@ impl<'a> Stream<'a> {
             if !delta.is_empty() {
                 self.sequences.insert(number, delta.into());
             }
+        }
+        if self.first_text_ms.is_none() && !delta.is_empty() {
+            self.first_text_ms = Some(self.started.elapsed().as_millis());
         }
         self.decoder.push(delta, |item, terminal| {
             if terminal {

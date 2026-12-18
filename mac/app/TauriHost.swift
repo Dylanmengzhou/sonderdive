@@ -87,6 +87,8 @@ public func terraAction(_ utf8: UnsafePointer<CChar>) {
   MainActor.assumeIsolated {
     switch action {
     case "updateAvailable", "updateCurrent": panel.updateAvailable = action == "updateAvailable"
+    case "modelsUnavailable": setRepairingModels(true)
+    case "modelsRestored": setRepairingModels(false)
     case "reopen": reopen()
     case "reveal": lifecycle.reveal()
     case "recordings": lifecycle.recordings()

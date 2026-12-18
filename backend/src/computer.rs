@@ -22,6 +22,25 @@ type Tag = (u64, u64);
 const SETTLE: u64 = 145;
 const RETRY: u64 = 180;
 const PACE: u64 = 28;
+// Incomplete openings cannot identify an action target. Don't occupy both
+// prediction lanes before ASR has even supplied the object of the command.
+fn opening_fragment(text: &str) -> bool {
+    let mut rest = text.trim_end_matches(['，', '。', ',', ' ']);
+    for prefix in ["你", "请", "帮我", "给我", "随便"] {
+        if let Some(tail) = rest.strip_prefix(prefix) {
+            rest = tail.trim_start();
+        }
+    }
+    rest.is_empty()
+        || matches!(rest, "打" | "帮" | "给")
+        || ["打开", "搜一下", "搜索", "查一下", "找一下", "新建"]
+            .iter()
+            .any(|verb| {
+                rest.strip_prefix(verb)
+                    .is_some_and(|tail| matches!(tail.trim(), "" | "个" | "一" | "一个" | "一下"))
+            })
+}
+
 fn after(ms: u64) -> Instant {
     Instant::now() + Duration::from_millis(ms)
 }
@@ -140,6 +159,7 @@ struct Job {
     preferred: bool,
     actions: VecDeque<Value>,
     seen: u64,
+    plan_start_ms: i64,
     posted: u64,
     status: Value,
     assessment: Value,
@@ -164,6 +184,7 @@ struct Turn {
     is_final: bool,
     speculative: bool,
     flushing: bool,
+    opening_only: bool,
     hint: Value,
     version: u64,
     round: u64,
@@ -197,6 +218,7 @@ impl Turn {
             is_final: false,
             speculative: false,
             flushing: false,
+            opening_only: false,
             hint: Value::Null,
             version: 0,
             round: 0,
@@ -228,6 +250,7 @@ impl Turn {
     }
     fn available(&self) -> Option<usize> {
         if self.flushing
+            || self.opening_only
             || self.goal.is_empty()
             || self
                 .jobs
@@ -438,6 +461,8 @@ impl Computer {
             t.hint = e["localHint"].clone();
         }
         t.speculative = speculative;
+        t.opening_only =
+            !final_text && self.planners[0].profile.mac_sol() && opening_fragment(text);
         t.goal = text.into();
         t.version += 1;
         t.progress = Instant::now();
@@ -459,7 +484,18 @@ impl Computer {
         self.current = Some(t);
     }
     fn observe(&self, t: &mut Turn) {
-        let Some(lane) = t.available() else { return };
+        let Some(mut lane) = t.available() else {
+            return;
+        };
+        // Cancelling a stale prediction drops its WebSocket. Use the other
+        // prewarmed lane if free, without starting a second paid prediction.
+        if t.jobs.is_empty()
+            && self.planners[0].profile.mac_sol()
+            && !self.planners[lane].has_idle_socket()
+            && self.planners[1 - lane].has_idle_socket()
+        {
+            lane = 1 - lane;
+        }
         t.round += 1;
         let tag = (t.id, t.round);
         let mut job = Job {
@@ -474,6 +510,7 @@ impl Computer {
             preferred: false,
             actions: VecDeque::new(),
             seen: 0,
+            plan_start_ms: 0,
             posted: 0,
             status: Value::Null,
             assessment: Value::Null,
@@ -530,6 +567,7 @@ impl Computer {
     fn plan(&self, t: &Turn, j: &mut Job, frame: Arc<Value>, visual: Value, shared: bool) {
         let tag = j.tag;
         let planner = self.planners[j.lane].clone();
+        j.plan_start_ms = t.elapsed();
         j.meta = merge(
             planner.profile.public(),
             json!({"turn":tag.1,"app":frame["app"],"seq":frame["seq"],"width":frame["width"],"height":frame["height"],"partial":j.partial,"overlap":shared}),
@@ -649,7 +687,11 @@ impl Computer {
                 t.history.push(entry);
             }
             Signal::Piece(_, a) => {
-                t.log(json!({"event":"decision","turn":tag.1,"op":a["op"],"index":j.seen,"action":a,"partial":j.partial}));
+                let mut event = json!({"event":"decision","turn":tag.1,"op":a["op"],"index":j.seen,"action":a,"partial":j.partial});
+                if j.seen == 0 {
+                    event["firstDecisionMs"] = json!(t.elapsed() - j.plan_start_ms);
+                }
+                t.log(event);
                 j.seen += 1;
                 if matches!(
                     a["op"].as_str(),
@@ -833,7 +875,7 @@ impl Computer {
                 error.get_or_insert(e);
             }
             Ok(reply) => {
-                t.log(merge(j.meta.clone(),json!({"event":"stream_end","count":j.seen,"actualModel":reply["model"],"tokens":reply["usage"]["total_tokens"],"incomplete":reply["incomplete"]})));
+                t.log(merge(j.meta.clone(),json!({"event":"stream_end","count":j.seen,"firstTextMs":reply["firstTextMs"],"actualModel":reply["model"],"tokens":reply["usage"]["total_tokens"],"incomplete":reply["incomplete"]})));
                 if j.seen == 0 {
                     error = Some("没有收到动作".into());
                 }

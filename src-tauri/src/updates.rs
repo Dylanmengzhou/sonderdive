@@ -13,7 +13,7 @@ use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 const FEED: &str = "https://api.github.com/repos/Dylanmengzhou/sonderdive/releases?per_page=30";
 const SITE: &str = "https://github.com/Dylanmengzhou/sonderdive/releases/download";
 const PERIOD: Duration = Duration::from_secs(6 * 3600);
-const MAC: &str = "online-macOS-arm64.pkg";
+const MAC: &str = "online-macOS-arm64.dmg";
 const WIN: &str = "online-Windows-x64-Setup.exe";
 
 #[derive(Deserialize)]
@@ -140,7 +140,11 @@ async fn check(app: &AppHandle, manual: bool) {
                 Some((version, url)) if version > app.package_info().version => {
                     status.available = Some(version.to_string());
                     status.url = Some(url);
-                    "下载后退出 Terra，覆盖安装即可保留模型和设置"
+                    if cfg!(target_os = "macos") {
+                        "退出 Terra，打开磁盘映像，将 Terra 拖入「应用程序」并替换旧版"
+                    } else {
+                        "下载后退出 Terra，覆盖安装即可保留模型和设置"
+                    }
                 }
                 _ => "当前已是最新版本",
             },
@@ -281,7 +285,8 @@ mod tests {
         let mut list = vec![
             release("v2.0.10", WIN),
             release("2.0.9", WIN),
-            release("v2.0.3", MAC),
+            release("v2.0.3", "online-macOS-arm64.dmg"),
+            release("v2.0.4", "online-macOS-arm64.pkg"),
         ];
         let mut draft = release("v3.0.0", MAC);
         draft.draft = true;

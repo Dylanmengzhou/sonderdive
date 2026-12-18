@@ -1,38 +1,33 @@
 #!/bin/bash
-# Wrap an already built TerraCore.pkg in the macOS Installer workflow.
+# Finder drag-install image. Never mount over an existing application directory.
 set -euo pipefail
-work="${1:?component package directory}"
+work="${1:?staging directory}"
 out="${2:?output directory}"
 version="${3:?app version}"
-volume="安装 Terra"
-name="Terra-${version}-macOS-arm64.dmg"
-mkdir "$work/resources" "$work/image"
-cp mac/installer/Conclusion.html "$work/resources/"
-if [[ "${4:-offline}" == online ]]; then
-  volume="安装 Terra（在线版）"
-  name="Terra-${version}-online-macOS-arm64.dmg"
-  cp mac/installer/Online.html "$work/resources/Welcome.html"
-else
-  cp mac/installer/Welcome.html "$work/resources/"
-fi
-productbuild --distribution mac/installer/Distribution.xml --resources "$work/resources" \
-  --package-path "$work" "$work/image/安装 Terra.pkg"
-if [[ "${5:-dmg}" == pkg ]]; then
-  name="${name%.dmg}.pkg"
-  pkgutil --expand-full "$work/image/安装 Terra.pkg" "$work/expanded"
-  bash mac/installer/verify.sh "$work/expanded"
-  mv "$work/image/安装 Terra.pkg" "$out/$name"
-  (cd "$out" && shasum -a 256 "$name" > "$name.sha256")
-  echo "已生成本机测试安装包 $out/$name"
-  echo "未使用 Developer ID 签名，未公证。"
-  exit 0
-fi
-# The main model is over 4 GiB. Keep the already compressed Installer payload
-# intact. Only the package appears in Finder, with no Applications alias.
-hdiutil create -volname "$volume" -fs HFS+ -format UDZO -imagekey zlib-level=1 \
-  -srcfolder "$work/image" "$work/$name"
+name="Terra-$version-macOS-arm64.dmg"
+if [[ "$4" == online ]]; then name="Terra-$version-online-macOS-arm64.dmg"; fi
+root="$work/root"
+volume="$work/mount"
+mkdir "$volume"
+ln -s /Applications "$root/Applications"
+# Build-only dependencies for Finder metadata, isolated from the application.
+/usr/bin/python3 -m pip install -q --disable-pip-version-check --target "$work/layout" \
+  ds-store==1.3.1 mac-alias==2.2.2
+hdiutil create -volname "Terra → Applications" -fs HFS+ -format UDRW -srcfolder "$root" "$work/stage.dmg"
+hdiutil attach -nobrowse -noautoopen -mountpoint "$volume" "$work/stage.dmg"
+trap 'hdiutil detach "$volume"' EXIT
+PYTHONPATH="$work/layout" /usr/bin/python3 -B mac/installer/layout.py "$volume"
+hdiutil detach "$volume"
+trap - EXIT
+hdiutil convert "$work/stage.dmg" -format UDZO -imagekey zlib-level=6 -o "$work/$name"
 hdiutil verify "$work/$name"
+mkdir -p "$volume"
+hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$volume" "$work/$name"
+trap 'hdiutil detach "$volume"' EXIT
+bash mac/installer/verify.sh "$volume"
+hdiutil detach "$volume"
+trap - EXIT
 mv "$work/$name" "$out/$name"
 (cd "$out" && shasum -a 256 "$name" > "$name.sha256")
-echo "已生成本机测试安装镜像 $out/$name"
+echo "已生成拖放安装镜像 $out/$name"
 echo "未使用 Developer ID 签名，未公证。"

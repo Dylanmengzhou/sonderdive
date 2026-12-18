@@ -153,6 +153,12 @@ try {
     assert.equal(await d.innerText('#download-note.error'),'无法连接下载站点，请检查网络')
     await d.click('#transfer')
     assert.deepEqual(await d.evaluate(()=>window.actions),['start','pause','start','start'])
+    await d.evaluate(()=>window.updateTransfer({phase:'idle',paused:true,repairs:[['语音检测',643854]],bytes:6916365496,message:''}))
+    assert.match(await d.innerText('#downloads h1'), /已暂停/)
+    assert.match(await d.innerText('.weights'), /语音检测/)
+    assert.equal(await d.innerText('#amount'),'待下载 644 KB')
+    assert.equal(await d.innerText('#transfer'),'修复模型')
+    assert(await d.locator('#downloads').evaluate(e=>e.scrollHeight<=e.clientHeight&&e.scrollWidth<=e.clientWidth))
     await d.close()
   }
   const p=await view('models')

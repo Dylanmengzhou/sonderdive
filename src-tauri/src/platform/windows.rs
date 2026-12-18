@@ -275,6 +275,7 @@ async fn run(
             }
             Some("showModels") => show_models(&app, &message),
             Some("fault") => alert("Windows 本机服务无法执行该操作，请检查权限或重新启动。"),
+            Some("toggle") if crate::downloads::pending(&app) => crate::downloads::reveal(&app),
             Some("toggle") => {
                 Win::action("reveal");
                 events.send(Native::Event(message)).await?;
@@ -318,6 +319,7 @@ impl DesktopPlatform for Win {
     fn action(name: &str) {
         let Some(host) = HOST.get() else { return };
         match name {
+            "modelsUnavailable" => host.bridge.send(json!({"op":"action","name":"stop"})),
             "updateAvailable" | "updateCurrent" => {
                 if let Some(tauri::menu::MenuItemKind::MenuItem(item)) = host.menu.get("updates") {
                     let _ = item.set_text(if name == "updateAvailable" {

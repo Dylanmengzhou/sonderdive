@@ -315,7 +315,12 @@ impl Session {
     }
 }
 
-fn unit(base: &Path, pcm: &[u8], image: Option<&str>) -> Result<(TempDir, Value)> {
+#[cfg(target_os = "macos")]
+const PREVIEW_LIMITS: (u16, u16, usize) = (1440, 1440, 4_000_000);
+#[cfg(not(target_os = "macos"))]
+const PREVIEW_LIMITS: (u16, u16, usize) = (640, 480, 600_000);
+
+pub(super) fn unit(base: &Path, pcm: &[u8], image: Option<&str>) -> Result<(TempDir, Value)> {
     let dir = tempfile::Builder::new().prefix("chunk-").tempdir_in(base)?;
     let store = |name: &str, data: &[u8]| -> Result<String> {
         let path = dir.path().join(name);
@@ -334,9 +339,14 @@ fn unit(base: &Path, pcm: &[u8], image: Option<&str>) -> Result<(TempDir, Value)
     wave.extend_from_slice(pcm);
     let audio = store("audio.wav", &wave)?;
     let frame = if let Some(s) = image {
-        ensure!(s.len() <= 600_000, "无效画面");
+        ensure!(s.len() <= PREVIEW_LIMITS.2, "无效画面");
         let data = STANDARD.decode(s)?;
-        ensure!(preview(&data), "画面必须是 640 × 480 以内的 JPEG");
+        ensure!(
+            preview(&data),
+            "画面必须是 {} × {} 以内的 JPEG",
+            PREVIEW_LIMITS.0,
+            PREVIEW_LIMITS.1
+        );
         store("video.jpg", &data)?
     } else {
         String::new()
@@ -356,7 +366,7 @@ fn preview(bytes: &[u8]) -> bool {
         if matches!(b[1], 192 | 194) && len >= 8 {
             let h = u16::from_be_bytes([b[5], b[6]]);
             let w = u16::from_be_bytes([b[7], b[8]]);
-            return (1..=640).contains(&w) && (1..=480).contains(&h);
+            return (1..=PREVIEW_LIMITS.0).contains(&w) && (1..=PREVIEW_LIMITS.1).contains(&h);
         }
         b = &b[len + 2..];
     }

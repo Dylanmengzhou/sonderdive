@@ -733,3 +733,41 @@ async fn text_only_profile_sends_exact_screen_text_without_any_screen_pixels() {
     assert_eq!(args["visual"]["feedback"]["changed"], true);
     assert!(!args.to_string().contains("jpeg"));
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn sol_reserves_preview_for_the_action_target_and_keeps_it_on_confirmation() {
+    let mut r = rig(|_, _| vec![done()], ack);
+    r.speculative("打");
+    for prefix in ["打开", "打开一个", "你帮我", "你帮我随便打开个"] {
+        r.partial(prefix);
+        assert!(r.c.deadline().is_none());
+    }
+    // New voice after the false starts. A matching final must not repost the request.
+    r.partial("打开一个画画网站");
+    let tag = r.hold(1).await;
+    r.confirm("打开一个画画网站");
+    assert!(r.c.current.as_ref().unwrap().jobs.contains_key(&tag.1));
+    r.emit(Signal::Piece(tag, key()));
+    r.close_stream(tag);
+    r.finish().await;
+    assert_eq!(r.actions(), vec![key()]);
+    assert!(
+        r.events()
+            .await
+            .iter()
+            .any(|e| e["event"] == "decision" && e["firstDecisionMs"].is_u64())
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn short_final_still_gets_a_plan() {
+    let mut r = rig(|_, _| vec![done()], ack);
+    r.partial("打开");
+    assert!(r.c.deadline().is_none());
+    r.confirm("打开");
+    r.finish().await;
+    assert_eq!(r.plans().len(), 1);
+    assert_eq!(r.plans()[0]["partial"], false);
+}

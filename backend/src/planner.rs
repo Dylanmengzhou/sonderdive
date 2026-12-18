@@ -115,6 +115,9 @@ impl Profile {
     fn official_responses(&self) -> bool {
         self.provider == "openai" && self.endpoint.url.as_str() == transport::OPENAI_RESPONSES
     }
+    pub(crate) fn mac_sol(&self) -> bool {
+        cfg!(target_os = "macos") && self.official_responses() && self.model == MODEL
+    }
     pub(crate) fn deep_reasoning(&self) -> bool {
         matches!(self.effort.as_deref(), Some("high" | "xhigh" | "max"))
     }
@@ -164,6 +167,10 @@ impl Planner {
             mock: Some(Arc::new(f)),
             ..Self::new(String::new())
         }
+    }
+
+    pub(crate) fn has_idle_socket(&self) -> bool {
+        self.socket.try_lock().is_ok_and(|idle| idle.is_some())
     }
 
     pub async fn warm(&self) {
@@ -218,7 +225,9 @@ impl Planner {
             Ok(response) => response,
             Err(_) => Err(anyhow::anyhow!("模型动作流超时")),
         };
-        completed(response, &mut stream)
+        let mut result = completed(response, &mut stream)?;
+        result["firstTextMs"] = json!(stream.first_text_ms);
+        Ok(result)
     }
 
     async fn exchange(&self, mut body: Value, stream: &mut Stream<'_>) -> Result<Value> {

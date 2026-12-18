@@ -63,6 +63,19 @@ final class ScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate {
     return Target(display: display, bounds: bounds, app: app, token: token)
   }
 
+  static func configuration(for bounds: CGRect) -> SCStreamConfiguration {
+    let config = SCStreamConfiguration()
+    let scale = min(1, 1440 / max(bounds.width, bounds.height))
+    config.width = max(1, Int((bounds.width * scale).rounded()))
+    config.height = max(1, Int((bounds.height * scale).rounded()))
+    config.pixelFormat = kCVPixelFormatType_32BGRA
+    config.colorSpaceName = CGColorSpace.sRGB
+    config.showsCursor = false  // Cursor coordinates are returned independently.
+    config.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+    config.queueDepth = 4
+    return config
+  }
+
   private func bind(_ target: Target) throws {
     if displayID == target.display.displayID, bounds == target.bounds, failure == nil,
       source == nil || source?.pid == target.app.processIdentifier
@@ -73,15 +86,7 @@ final class ScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate {
     let filter = SCContentFilter(
       display: target.display, excludingApplications: excluded, exceptingWindows: [])
     filter.includeMenuBar = true
-    let config = SCStreamConfiguration()
-    let scale = min(1, 1440 / max(target.bounds.width, target.bounds.height))
-    config.width = max(1, Int((target.bounds.width * scale).rounded()))
-    config.height = max(1, Int((target.bounds.height * scale).rounded()))
-    config.pixelFormat = kCVPixelFormatType_32BGRA
-    config.colorSpaceName = CGColorSpace.sRGB
-    config.showsCursor = false  // Cursor coordinates are returned independently.
-    config.minimumFrameInterval = CMTime(value: 1, timescale: 12)
-    config.queueDepth = 4
+    let config = Self.configuration(for: target.bounds)
     let next = SCStream(filter: filter, configuration: config, delegate: self)
     try next.addStreamOutput(self, type: .screen, sampleHandlerQueue: .main)
     stream = next
@@ -214,7 +219,7 @@ final class ScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate {
 
 // Keep a single source buffer plus a temporary in-flight render, within the
 // stream's pool of four. Static screens reuse the previously compressed bytes.
-private actor ScreenSample {
+actor ScreenSample {
   struct Encoded {
     let width: Int
     let height: Int
@@ -240,19 +245,14 @@ private actor ScreenSample {
   func encoded(_ preview: Bool) throws -> Encoded {
     if let cached = cache[preview] { return cached }
     let image = CIImage(cvPixelBuffer: pixels)
-    let size = image.extent.size
-    let scale = preview ? min(1, 640 / size.width, 480 / size.height) : 1
-    let width = max(1, Int((size.width * scale).rounded()))
-    let height = max(1, Int((size.height * scale).rounded()))
-    let scaled = image.clampedToExtent().transformed(
-      by: CGAffineTransform(scaleX: CGFloat(width) / size.width, y: CGFloat(height) / size.height),
-      highQualityDownsample: preview
-    ).cropped(to: CGRect(x: 0, y: 0, width: width, height: height))
+    // The shared stream already caps the long edge at 1440 for both consumers.
+    let width = CVPixelBufferGetWidth(pixels)
+    let height = CVPixelBufferGetHeight(pixels)
     let quality = CIImageRepresentationOption(
       rawValue: kCGImageDestinationLossyCompressionQuality as String)
     guard
       let jpeg = Self.context.jpegRepresentation(
-        of: scaled, colorSpace: CGColorSpaceCreateDeviceRGB(),
+        of: image, colorSpace: CGColorSpaceCreateDeviceRGB(),
         options: [quality: preview ? 0.78 : 0.86])
     else { throw Issue("屏幕帧压缩失败") }
     let output = Encoded(width: width, height: height, jpeg: jpeg.base64EncodedString())

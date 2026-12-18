@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Terra",
   "identifier": "local.terra.desktop",
-  "version": "2.0.3",
+  "version": "2.0.5",
   "build": { "frontendDist": "../desktop" },
   "app": {
     "withGlobalTauri": true,

@@ -216,6 +216,9 @@ form {justify-content:flex-end;gap:9px;margin-top:18px}
 .weights>div {min-height:43px;font-weight:500;gap:9px;border-bottom:1px solid var(--line)}
 .weights svg {color:var(--detail);width:18px}
 .weights span,#amount {margin-left:auto;font-variant-numeric:tabular-nums;white-space:nowrap}
+#downloads:has(.weights[data-repair]) {gap:12px}
+.weights[data-repair]>div {min-height:29px}
+.weights[data-repair] {min-height:76px}
 #download-bar {display:block;width:100%;height:6px;appearance:none;border:0;border-radius:6px;background:var(--button);overflow:hidden;margin-bottom:10px}
 #download-bar::-webkit-progress-bar {background:var(--button)}
 #download-bar::-webkit-progress-value {background:var(--accent);border-radius:6px}

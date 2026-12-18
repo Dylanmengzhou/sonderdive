@@ -494,6 +494,15 @@ impl Desktop {
                     }
                 }
             }
+            "modelsUnavailable" => {
+                self.decoder = None;
+                self.release = None;
+                if self.listening() {
+                    self.pause(Some("本机模型不完整，已暂停".into()));
+                } else {
+                    self.av.close();
+                }
+            }
             "toggle" if !self.listening() => self.start(),
             "stop" | "toggle" if self.listening() => self.pause(None),
             "micError" | "recordError" if self.listening() => {
@@ -984,6 +993,28 @@ mod tests {
                 Some("listen" | "recordStart" | "permissions")
             )));
         }
+    }
+
+    #[tokio::test]
+    async fn model_loss_pauses_and_retires_pending_input() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, mut rx, ops) = setup(&tmp, json!({}));
+        app.phase = Phase::Listening;
+        app.archive = Some(app.log.start().unwrap());
+        let generation = app.generation;
+        app.control(json!({"event":"modelsUnavailable"}));
+        assert_eq!(app.phase, Phase::Saving);
+        assert_ne!(generation, app.generation);
+        assert!(!app.listening());
+        let (id, event) = timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+        app.update(id, event).unwrap();
+        assert_eq!(app.phase, Phase::Idle);
+        assert!(app.archive.is_none());
+        let calls = ops.lock().unwrap();
+        for op in ["mute", "recordStop"] {
+            assert_eq!(calls.iter().filter(|e| e["op"] == op).count(), 1);
+        }
+        assert!(!calls.iter().any(|e| e["op"] == "listen"));
     }
 
     #[tokio::test]

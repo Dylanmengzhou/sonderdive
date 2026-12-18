@@ -19,6 +19,11 @@ struct Presentation(Mutex<HashMap<String, Value>>);
 
 fn present(app: &AppHandle, event: &Value) -> tauri::Result<()> {
     let label = match event["event"].as_str() {
+        #[cfg(target_os = "macos")]
+        Some("revealDownloads") => {
+            downloads::reveal(app);
+            return Ok(());
+        }
         Some("quit") => {
             app.exit(0);
             return Ok(());
@@ -67,7 +72,8 @@ fn current_presentation(
 
 fn hide(window: &WebviewWindow) -> tauri::Result<()> {
     if window.label() == "downloads" {
-        window.app_handle().exit(0);
+        #[cfg(any(windows, target_os = "macos"))]
+        downloads::quit(window.app_handle());
         return Ok(());
     }
     window.hide()?;
@@ -251,7 +257,7 @@ fn main() {
             #[cfg(any(windows, target_os = "macos"))]
             if downloads::pending(app) {
                 if name == "quit" {
-                    app.exit(0);
+                    downloads::quit(app);
                 } else if name == "reveal" {
                     downloads::reveal(app);
                 }
@@ -295,9 +301,13 @@ fn main() {
         #[cfg(any(windows, target_os = "macos"))]
         RunEvent::ExitRequested {
             api, code: None, ..
-        } if !downloads::pending(_app) => {
+        } => {
             api.prevent_exit();
-            Native::action("quit");
+            if downloads::pending(_app) {
+                downloads::quit(_app);
+            } else {
+                Native::action("quit");
+            }
         }
         _ => {}
     });

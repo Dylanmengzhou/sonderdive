@@ -23,6 +23,23 @@ let recorder = MainActor.assumeIsolated { Recorder() }
 var instance: Int32 = -1
 #if TERRA_APP
   var link: WorkerLink!
+  @MainActor var repairingModels = false
+  @MainActor func setRepairingModels(_ repairing: Bool) {
+    repairingModels = repairing
+    if repairing {
+      cancelComputerInput()
+      mic.stop()
+      recorder.stop { _ in }
+      emit(["event": "modelsUnavailable"])
+      panel.setPermissionBlocked(true)
+    } else {
+      let access = permissions.refresh()
+      panel.setPermissionBlocked(!access.ready)
+      if access.ready && !link.started {
+        do { try link.start() } catch { lifecycle.end("无法启动 Terra 后端，请检查应用是否完整。") }
+      }
+    }
+  }
   var commandOutput: FileHandle { link.control }
   let mic = Mic(output: link.audio)
   private var modelWindow: TauriModelWindow?
@@ -48,6 +65,10 @@ private let screenTextQueue = DispatchQueue(label: "local.terra.screen-text", qo
 
 @MainActor func panelAction(_ event: String) {
   #if TERRA_APP
+    if repairingModels && event == "toggle" {
+      postToDesktop("revealDownloads")
+      return
+    }
     if event == "updates" {
       postToDesktop("updates", ["show": true])
       return
@@ -109,6 +130,9 @@ let panel: VoicePanel = MainActor.assumeIsolated {
 
 let permissions: PermissionController = MainActor.assumeIsolated {
   PermissionController { state, wasReady in
+    #if TERRA_APP
+      if repairingModels { return }
+    #endif
     panel.setPermissionBlocked(!state.ready)
     if wasReady && !state.ready {
       cancelComputerInput()
@@ -171,6 +195,13 @@ var monitor: Any?
     emit(msg)
   }
   do {
+    #if TERRA_APP
+      if repairingModels, let op = r["op"] as? String,
+        ["listen", "recordStart", "computer", "computerFrame", "screenText", "modelProfile"].contains(op)
+      {
+        throw Issue("模型不完整，Terra 已暂停")
+      }
+    #endif
     switch r["op"] as? String {
     case "status":
       panel.update(r)

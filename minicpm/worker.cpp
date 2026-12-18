@@ -13,6 +13,12 @@
 using json = nlohmann::json;
 static FILE *channel;
 static bool desktop=false;
+#ifdef __APPLE__
+// 32 s of audio with two views/s for the first 6 s, plus onset and tail.
+static constexpr int desktop_units=40;
+#else
+static constexpr int desktop_units=32;
+#endif
 static uint64_t turn_id=0;
 static void send_event(json value) {
     if(desktop) value["turnId"]=turn_id;
@@ -150,7 +156,7 @@ int main(int argc,char **argv) {
             if (!active) throw std::runtime_error("无活动录音");
             if (op=="push" || op=="batch") {
                 for (auto &unit:request.at("units")) {
-                    if(index>=(desktop?32:12)) throw std::runtime_error("输入过长");
+                    if(index>=(desktop?desktop_units:12)) throw std::runtime_error("输入过长");
                     const auto audio=unit.at("audio").get<std::string>();
                     const auto frame=unit.value("frame","");
                     const auto before=c->n_past;

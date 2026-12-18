@@ -235,13 +235,8 @@ fn ring_rejects_out_of_range_or_expired_samples() {
     assert!(audio.read(4, 4).is_err());
 }
 
-// Opt in with cargo test --lib av::tests::local_worker -- --ignored
-// This uses bundled sample files only, without a live microphone or desktop.
-#[tokio::test]
-#[ignore = "requires the local C++ MiniCPM worker, model and sample files"]
-async fn local_worker() {
-    let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../minicpm/.local/samples");
-    let wav = fs::read(samples.join("a.wav")).unwrap();
+fn sample_pcm(path: &Path) -> Vec<u8> {
+    let wav = fs::read(path).unwrap();
     let mut chunk = &wav[12..];
     let pcm = loop {
         let size = u32::from_le_bytes(chunk[4..8].try_into().unwrap()) as usize;
@@ -250,6 +245,16 @@ async fn local_worker() {
         }
         chunk = &chunk[8 + size + (size & 1)..];
     };
+    pcm.to_vec()
+}
+
+// Opt in with cargo test --lib av::tests::local_worker -- --ignored
+// This uses bundled sample files only, without a live microphone or desktop.
+#[tokio::test]
+#[ignore = "requires the local C++ MiniCPM worker, model and sample files"]
+async fn local_worker() {
+    let samples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../minicpm/.local/samples");
+    let pcm = sample_pcm(&samples.join("a.wav"));
     let jpeg = STANDARD.encode(fs::read(samples.join("a.jpg")).unwrap());
     let bridge = Bridge::mock(move |_| json!({"pid":1,"seq":42,"jpeg":jpeg,"token":"sample"}));
     let av = Av::new(
@@ -267,7 +272,7 @@ async fn local_worker() {
         }),
     );
     av.warm().await.unwrap();
-    av.audio(pcm);
+    av.audio(&pcm);
     av.begin(1, &span(0, 6144));
     let n = pcm.len() as u64 / 2;
     av.advance(&span(0, n));
@@ -282,4 +287,165 @@ async fn local_worker() {
         text.chars().count()
     );
     av.close();
+}
+
+#[cfg(target_os = "macos")]
+fn motion_frame(index: usize, width: u16, height: u16) -> String {
+    let mut rgb = vec![255; width as usize * height as usize * 3];
+    let x = 40 + index * 10;
+    for y in 310..550 {
+        let row = y * width as usize;
+        for pixel in rgb[(row + x) * 3..(row + x + 160) * 3].chunks_exact_mut(3) {
+            pixel.copy_from_slice(&[15, 86, 229]);
+        }
+    }
+    let mut bytes = vec![];
+    jpeg_encoder::Encoder::new(&mut bytes, 78)
+        .encode(&rgb, width, height, jpeg_encoder::ColorType::Rgb)
+        .unwrap();
+    STANDARD.encode(bytes)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn model_jpeg_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    for (width, height, ok) in [
+        (1440, 931, true),
+        (931, 1440, true),
+        (1441, 931, false),
+        (931, 1441, false),
+    ] {
+        let image = motion_frame(0, width, height);
+        assert_eq!(omni::unit(dir.path(), &[0; 3200], Some(&image)).is_ok(), ok);
+    }
+}
+
+// No desktop, microphone or API calls. Measure actual worker acknowledgements,
+// not the rate at which test images are created or queued.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "requires local MiniCPM and macOS Tingting, runs a sustained Metal benchmark"]
+async fn model_fps() {
+    let frames: Vec<_> = (0..120).map(|n| motion_frame(n, 1440, 931)).collect();
+    let temp = tempfile::tempdir().unwrap();
+    let voice = temp.path().join("question.wav");
+    let status = std::process::Command::new("/usr/bin/say")
+        .args([
+            "-v",
+            "Tingting",
+            "-r",
+            "165",
+            "--file-format=WAVE",
+            "--data-format=LEI16@16000",
+            "-o",
+        ])
+        .arg(&voice)
+        .arg("请仔细观察屏幕，告诉我蓝色方块往哪个方向移动。")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let pcm = sample_pcm(&voice);
+    let count = pcm.len() as u64 / 2;
+    assert!(count > RATE);
+    let worker = Omni::new();
+    let mut times = vec![];
+    // Bound context size by resetting every quarter second of source video.
+    for (batch, group) in frames.chunks(30).enumerate() {
+        let client = worker.client(batch as u64 + 1);
+        client.start().await.unwrap();
+        for (i, image) in group.iter().enumerate() {
+            let n = batch * 30 + i;
+            let audio = pcm[n * 16000 / 120 * 2..(n + 1) * 16000 / 120 * 2].to_vec();
+            let t = Instant::now();
+            let ack = client
+                .push(audio, Some(image.clone()), || {})
+                .await
+                .unwrap();
+            times.push(t.elapsed().as_secs_f64());
+            assert_eq!(ack["visual"], true);
+            assert_eq!(ack["index"], i + 1);
+        }
+        assert!(!client.end().await.unwrap().is_empty());
+    }
+    drop(worker);
+    times.sort_by(f64::total_cmp);
+    let elapsed = times.iter().sum::<f64>();
+    eprintln!(
+        "120 frames @ 1440x931: {elapsed:.2}s prefill, {:.2} FPS, p95 {:.1} ms",
+        120. / elapsed,
+        times[113] * 1000.
+    );
+
+    // Replay a real-time PCM clock. A read takes only the newest frame from a
+    // synthetic 120 Hz source, just like the single-buffer Mac capture stream.
+    let clock = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let source = clock.clone();
+    let bridge = Bridge::mock(move |_| {
+        let n = source.load(Ordering::Relaxed);
+        // Stretch the motion over the question instead of looping every second.
+        let index = (n * RATE as usize / count as usize).min(frames.len() - 1);
+        json!({"pid":1,"token":"demo","seq":n+1,"width":1440,"height":931,"jpeg":frames[index]})
+    });
+    let av = Av::new(
+        bridge,
+        Arc::new(|e| {
+            if e["event"] == "av_result" || e["event"] == "av_failed" {
+                eprintln!("{e}");
+            }
+        }),
+    );
+    av.warm().await.unwrap();
+    let origin = Instant::now();
+    for (i, block) in pcm.chunks(2048).enumerate() {
+        let end = count.min((i as u64 + 1) * 1024);
+        tokio::time::sleep_until(origin + Duration::from_secs_f64(end as f64 / RATE as f64)).await;
+        clock.store((end * 120 / RATE) as usize, Ordering::Relaxed);
+        av.audio(block);
+        if end == 6144 {
+            av.begin(1, &span(0, end));
+        } else if end > 6144 && end < count {
+            av.advance(&span(0, end));
+        }
+    }
+    let summary = av.finish_live(&span(0, count)).await.unwrap();
+    assert_eq!(summary["samples"], count);
+    assert!(summary["frames"].as_u64().unwrap() >= 2);
+    assert!(!summary["summary"].as_str().unwrap().is_empty());
+    av.close();
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn mac_fast_sampling_waits_for_worker_and_fits_full_turn() {
+    let (av, mut worker, log) = setup(frame);
+    av.audio(&vec![0; 32 * RATE as usize * 2]);
+    av.begin(1, &span(0, 6144));
+    worker.started(1).await;
+    let initial = worker.next(1, "push").await;
+    let mut end = audio(&initial).len() as u64 / 2;
+    av.advance(&span(0, end + RATE / 2 + TAIL));
+    // An outstanding encoding must not cause a second half-second submission.
+    assert_eq!(av.state.lock().unwrap().turn.as_ref().unwrap().next, end);
+    for index in 1..=40 {
+        worker.encoded(1, index, index == 1).await;
+        observed(&log, "av_encoded").await;
+        log.lock().unwrap().clear();
+        let step = if end < RATE * 6 { RATE / 2 } else { RATE };
+        if end + step + TAIL > 32 * RATE {
+            let result = av.finish_live(&span(0, 32 * RATE));
+            let tail = worker.next(1, "push").await;
+            assert_eq!(end + audio(&tail).len() as u64 / 2, 32 * RATE);
+            assert!(index + 1 <= 40);
+            worker.encoded(1, index + 1, false).await;
+            worker.done(1).await;
+            assert_eq!(result.await.unwrap()["samples"], 32 * RATE);
+            return;
+        }
+        av.advance(&span(0, end + step + TAIL));
+        let segment = worker.next(1, "push").await;
+        assert_eq!(audio(&segment).len() as u64, 2 * step);
+        end += step;
+    }
+    panic!("exceeded the Mac worker's input budget");
 }
