@@ -296,6 +296,44 @@ private struct ComputerKey {
     if !units.isEmpty { try keyboard(0, text: units) }
   }
 
+  // Games and canvases often expect discrete wheel notches. Scroll views
+  // also support precise two-axis pixels. Give hover targeting a display
+  // frame before either gesture and recheck the foreground between events.
+  private func scroll(_ action: Obj, at pt: CGPoint, discrete: Bool) async throws {
+    let dx: Int, dy: Int, steps: Int
+    if discrete {
+      let ticks = try integer(action["ticks"])
+      guard (-24...24).contains(ticks), ticks != 0 else { throw Issue("无效的滚轮格数") }
+      dx = 0
+      dy = ticks
+      steps = abs(ticks)
+    } else {
+      dx = try integer(action["dx"])
+      dy = try integer(action["dy"])
+      guard Int32(exactly: dx) != nil, Int32(exactly: dy) != nil, dx != 0 || dy != 0
+      else { throw Issue("无效的滚动距离") }
+      steps = min(32, (max(abs(dx), abs(dy)) + 47) / 48)
+    }
+    try clearPanel(at: pt)
+    try check()
+    send(try mouse(.mouseMoved, pt))
+    try await wait(24 * pace)
+    for i in 1...steps {
+      if i > 1 { try await wait((discrete ? 42 : 12) * pace) }
+      // Subtract successive cumulative positions to preserve the exact total.
+      func delta(_ n: Int) -> Int32 {
+        Int32(n * (i - 1) / steps - n * i / steps)
+      }
+      guard let event = CGEvent(
+        scrollWheelEvent2Source: nil, units: discrete ? .line : .pixel,
+        wheelCount: dx == 0 ? 1 : 2, wheel1: delta(dy), wheel2: delta(dx), wheel3: 0)
+      else { throw Issue("无法生成滚轮事件") }
+      event.location = pt
+      event.flags = []
+      send(event)
+    }
+  }
+
   func run(_ action: Obj) async throws {
     try check()
     switch action["op"] as? String {
@@ -306,31 +344,18 @@ private struct ComputerKey {
       try keyboard(key.code, flags: key.flags)
     case "type":
       try await typeText(action["text"] as? String ?? "")
-    case "move", "click", "right", "double", "scroll":
+    case "scroll", "wheel":
       let pt = try screen.point(action["x"], action["y"])
-      let op = action["op"] as? String
-      if op != "move" && op != "scroll" {
-        try await click(at: pt, right: op == "right", twice: op == "double")
-        return
-      }
+      try await scroll(action, at: pt, discrete: action["op"] as? String == "wheel")
+    case "move":
+      let pt = try screen.point(action["x"], action["y"])
       try clearPanel(at: pt)
       try check()
-      let move = try mouse(.mouseMoved, pt)
-      if op == "move" {
-        send(move)
-      } else {
-        guard let dx = Int32(exactly: try integer(action["dx"])),
-          let dy = Int32(exactly: try integer(action["dy"])),
-          dx != .min, dy != .min, dx != 0 || dy != 0,
-          let scroll = CGEvent(
-            scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: -dy, wheel2: -dx,
-            wheel3: 0)
-        else { throw Issue("无效的滚动距离") }
-        scroll.location = pt
-        scroll.flags = []
-        send(move)
-        send(scroll)
-      }
+      send(try mouse(.mouseMoved, pt))
+    case "click", "right", "double":
+      let pt = try screen.point(action["x"], action["y"])
+      let op = action["op"] as? String
+      try await click(at: pt, right: op == "right", twice: op == "double")
     default: throw Issue("未知的电脑动作")
     }
   }

@@ -39,7 +39,6 @@ var instance: Int32 = -1
       mic.stop()
       recorder.stop { _ in }
       composer.dismiss()
-      recorder.endText()
       emit(["event": "modelsUnavailable"])
       panel.setPermissionBlocked(true)
     } else {
@@ -165,14 +164,14 @@ let permissions: PermissionController = MainActor.assumeIsolated {
       if repairingModels { return }
       if !state.canUseText {
         composer.dismiss()
-        recorder.endText()
+        if recorder.textActive { recorder.stop { _ in } }
         cancelComputerInput()
       }
       panel.setPermissionBlocked(!state.canUseText)
     #else
       panel.setPermissionBlocked(!state.ready)
     #endif
-    if wasReady && !state.ready {
+    if wasReady && !state.ready && !recorder.textActive {
       cancelComputerInput()
       mic.stop()
       recorder.stop { _ in }
@@ -245,14 +244,6 @@ var monitor: Any?
     case "openText":
       guard !repairingModels, permissions.canUseText, !openingModels, modelWindow?.isVisible != true else { return }
       composer.present(below: panel)
-      return
-    case "textBegin":
-      guard !repairingModels, permissions.canUseText else { emit(["event":"stop"]); return }
-      composer.clear()
-      recorder.beginText()
-      return
-    case "textEnd":
-      recorder.endText()
       return
     #endif
     case "status":
@@ -348,9 +339,16 @@ var monitor: Any?
       }
     case "open" where quiet: try launch(r["appID"] as? String ?? "", answer: reply)
     case "recordStart":
-      guard quiet || permissions.refresh().ready else { throw Issue("Terra 权限不足") }
+      let textOnly = r["textOnly"] as? Bool == true
+      guard quiet || (textOnly ? permissions.refresh().canUseText : permissions.refresh().ready)
+      else { throw Issue("Terra 权限不足") }
       guard let directory = r["directory"] as? String else { throw Issue("录屏路径缺失") }
-      recorder.start(directory: directory, completion: reply)
+      recorder.start(directory: directory, textOnly: textOnly) { result in
+        #if TERRA_APP
+          if textOnly && result["error"] == nil { composer.clear() }
+        #endif
+        reply(result)
+      }
     case "recordStop":
       recorder.stop(completion: reply)
     case "listen":

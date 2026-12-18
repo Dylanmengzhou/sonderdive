@@ -449,8 +449,8 @@ impl Computer {
             t.voice_end = e["voiceEndLagMs"].as_i64().map(|lag| ms - lag);
             if e["provider"] != "text" {
                 t.log(json!({"event":"speech_final","voiceEndSample":e["voiceEndSample"],"voiceEndLagMs":e["voiceEndLagMs"],"voiceEndMs":t.voice_end,"speechLeadMs":t.first.zip(t.voice_end).map(|(a,b)|b-a),"text":text,"provider":e["provider"],"early":t.activity.len(),"firstDispatchMs":t.first,"leadMs":t.first.map(|a|ms-a)}));
+                t.log(json!({"event":"utterance","text":text,"contextTurns":self.dialog.turns-1,"provider":e["provider"]}));
             }
-            t.log(json!({"event":"utterance","text":text,"contextTurns":self.dialog.turns-1,"provider":e["provider"]}));
             if let Some(summary) = summary {
                 let (id, tx) = (t.id, self.tx.clone());
                 tokio::spawn(async move {
@@ -714,7 +714,7 @@ impl Computer {
                     Ok(r) if r["ok"] == true => {
                         if matches!(
                             op.as_str(),
-                            Some("key" | "click" | "right" | "double" | "type")
+                            Some("key" | "click" | "right" | "double" | "type" | "scroll" | "wheel")
                         ) {
                             j.last_focus = Some(after(SETTLE));
                         }

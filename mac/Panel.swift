@@ -204,7 +204,7 @@ private final class PanelSurface: NSView {
   private var anchor: Anchor = .center
   private enum Anchor { case left, center, right }
   private var captureStatus: String {
-    if textTask { return "文字指令 · 正在使用屏幕" }
+    if textTask { return "文字指令 · 正在本机录屏，不开麦" }
     if recording { return listening ? "正在录音和录屏" : "正在保存本机回放" }
     return listening ? "正在准备麦克风及录屏" : "麦克风及录制已关"
   }
@@ -543,7 +543,7 @@ private final class PanelSurface: NSView {
       add(updateAvailable ? "软件更新 · 有新版本…" : "软件更新…", "updates")
     #endif
     add("打开日志文件夹", "logs")
-    if !permissionBlocked { add("回放日志", "replay", enabled: !recording && !busy) }
+    if !permissionBlocked { add("回放日志", "replay", enabled: !recording && !busy && phase != .saving) }
     menu.addItem(.separator())
     add("退出 Terra", "quit")
     return menu

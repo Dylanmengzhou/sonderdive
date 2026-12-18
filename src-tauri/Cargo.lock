@@ -3823,7 +3823,7 @@ dependencies = [
 
 [[package]]
 name = "terra-desktop"
-version = "2.0.7"
+version = "2.0.8"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

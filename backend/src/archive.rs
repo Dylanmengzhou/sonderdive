@@ -302,8 +302,10 @@ enum Record {
     Start(Archive),
     Event(Value),
     Audio(Vec<u8>, i64),
-    Finish(u64, oneshot::Sender<Result<PathBuf>>),
-    FinishText,
+    Finish {
+        mic_request: Option<u64>,
+        result: oneshot::Sender<Result<PathBuf>>,
+    },
     Flush(oneshot::Sender<()>),
 }
 #[derive(Clone)]
@@ -347,19 +349,13 @@ impl Log {
                             Some(a) => a.audio(&data, at),
                             None => Ok(()),
                         },
-                        Record::FinishText => {
-                            // All prior frames and events have been written. No synthetic mic_stop.
-                            let result = w.archive.take()
-                                .ok_or_else(|| anyhow::anyhow!("没有文字轨迹"))
-                                .and_then(Archive::finish);
-                            if result.is_err() {
-                                let _ = errors.send("无法生成文字轨迹，请检查磁盘空间".into());
-                            }
-                            Ok(())
-                        }
-                        Record::Finish(id, ch) => {
-                            let bytes=w.archive.as_ref().map_or(0,|a|a.bytes);
-                            let logged=w.event(json!({"event":"mic_stop","request":id,"at":Utc::now().timestamp_millis(),"bytes":bytes,"durationMs":bytes as f64/32.0}));
+                        Record::Finish { mic_request, result: ch } => {
+                            let logged = if let Some(id) = mic_request {
+                                let bytes = w.archive.as_ref().map_or(0, |a| a.bytes);
+                                w.event(json!({"event":"mic_stop","request":id,"at":Utc::now().timestamp_millis(),"bytes":bytes,"durationMs":bytes as f64/32.0}))
+                            } else {
+                                Ok(())
+                            };
                             let result = w
                                 .archive
                                 .take()
@@ -436,13 +432,18 @@ impl Log {
         let _ = self.writer.send(Record::Event(e));
     }
     pub fn finish(&self) -> oneshot::Receiver<Result<PathBuf>> {
-        let (tx, rx) = oneshot::channel();
-        let _ = self.writer.send(Record::Finish(self.request(), tx));
-        rx
+        self.finish_archive(Some(self.request()))
     }
-    pub(crate) fn finish_text(&self) {
-        // Enqueue synchronously, before any subsequent start (including a switch to voice).
-        let _ = self.writer.send(Record::FinishText);
+    pub(crate) fn finish_text(&self) -> oneshot::Receiver<Result<PathBuf>> {
+        self.finish_archive(None)
+    }
+    fn finish_archive(&self, mic_request: Option<u64>) -> oneshot::Receiver<Result<PathBuf>> {
+        let (result, rx) = oneshot::channel();
+        let _ = self.writer.send(Record::Finish {
+            mic_request,
+            result,
+        });
+        rx
     }
     pub async fn flush(&self) {
         let (tx, rx) = oneshot::channel();

@@ -5,31 +5,12 @@ import ScreenCaptureKit
 final class Recorder {
   var onFailure: ((String) -> Void)?
   private var session: RecordingSession?
-  // A typed command needs screen observations but never creates a recording.
-  private var textGeneration = 0
   private(set) var textActive = false
-  @available(macOS 15, *)
-  private var textFeed: ScreenFeed?
-
-  func beginText() {
-    guard session == nil else { return }
-    textGeneration &+= 1
-    textActive = true
-  }
-
-  func endText() {
-    textGeneration &+= 1
-    textActive = false
-    if #available(macOS 15, *) {
-      textFeed?.stop {}
-      textFeed = nil
-    }
-  }
 
   private var lastResult: Obj = ["displays": []]
 
-  func start(directory: String, completion: @escaping (Obj) -> Void) {
-    guard !textActive, session == nil else {
+  func start(directory: String, textOnly: Bool = false, completion: @escaping (Obj) -> Void) {
+    guard session == nil else {
       completion(["error": "上一段录屏尚未结束"])
       return
     }
@@ -50,8 +31,10 @@ final class Recorder {
       return
     }
     let group = CaptureGroup()
+    textActive = textOnly
     session = group
     group.closed = { [weak self] result in
+      self?.textActive = false
       self?.lastResult = result
       self?.session = nil
     }
@@ -76,7 +59,9 @@ final class Recorder {
   }
 
   func replySnapshotProvider() -> @MainActor () async -> ReplySnapshot? {
-    if #available(macOS 15, *), let textFeed { return textFeed.finalSnapshotProvider() }
+    if #available(macOS 15, *), textActive, let group = session as? CaptureGroup {
+      return group.finalSnapshotProvider()
+    }
     return {
       guard #available(macOS 15, *), let group = self.session as? CaptureGroup else { return nil }
       return await group.replySnapshot()
@@ -84,22 +69,6 @@ final class Recorder {
   }
 
   func computerFrame(_ request: Obj, completion: @escaping (Obj) -> Void) {
-    if #available(macOS 15, *), textActive {
-      if let textFeed { textFeed.read(request, completion: completion); return }
-      let generation = textGeneration
-      Task { @MainActor in
-        do {
-          let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-          guard textActive, generation == textGeneration else {
-            completion(["error": "文字指令已取消"])
-            return
-          }
-          if textFeed == nil { textFeed = ScreenFeed(content) }
-          textFeed?.read(request, completion: completion)
-        } catch { completion(["error": "无法读取屏幕，请检查录屏权限"]) }
-      }
-      return
-    }
     guard #available(macOS 15, *), let group = session as? CaptureGroup else {
       completion(["error": "录屏未启动"])
       return
@@ -118,6 +87,7 @@ private func epochMs() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
 @available(macOS 15, *)
 @MainActor
 private final class DisplayTrack {
+  static let targetFPS: Int32 = 60
   let id: CGDirectDisplayID
   let url: URL
   let stream: SCStream
@@ -143,7 +113,7 @@ private final class DisplayTrack {
     height = max(2, Int(Double(display.height) * scale) / 2 * 2)
     config.width = width
     config.height = height
-    config.minimumFrameInterval = CMTime(value: 1, timescale: 24)
+    config.minimumFrameInterval = CMTime(value: 1, timescale: Self.targetFPS)
     config.queueDepth = 4
     config.showsCursor = true
     config.showMouseClicks = true
@@ -161,7 +131,7 @@ private final class DisplayTrack {
 
   func stats() -> Obj {
     var result: Obj = [
-      "id": id, "filename": url.lastPathComponent, "width": width, "height": height,
+      "id": id, "filename": url.lastPathComponent, "targetFPS": Self.targetFPS, "width": width, "height": height,
     ]
     if let startedAt { result["startedAt"] = startedAt }
     if finalized {
@@ -192,6 +162,10 @@ private final class CaptureGroup: NSObject, RecordingSession, SCStreamDelegate,
   private var screen: ScreenFeed?
   private var videoStopped = false
   private var screenStopped = false
+
+  func finalSnapshotProvider() -> @MainActor () async -> ReplySnapshot? {
+    screen?.finalSnapshotProvider() ?? { nil }
+  }
 
   func replySnapshot() async -> ReplySnapshot? {
     guard phase == .live else { return nil }

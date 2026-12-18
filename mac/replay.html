@@ -38,7 +38,8 @@ aside{border-left:1px solid var(--line);padding-left:18px}#list{overflow:auto;ma
   const $ = (id) => document.getElementById(id)
   const events = JSON.parse($('events').textContent)
   const typed = events.find((e) => e.event === 'utterance' && e.provider === 'text')
-  const rec = events.find((e) => e.event === 'recording')
+  const finished = events.find((e) => e.event === 'recording_end')
+  const rec = events.find((e) => e.event === 'recording') || finished
   const mic = events.find((e) => e.event === 'mic_start')
   const positive = (n) => Number.isFinite(n) && n > 0
   const fileOK = (name, ext) =>
@@ -56,21 +57,28 @@ aside{border-left:1px solid var(--line);padding-left:18px}#list{overflow:auto;ma
   const audio = $('audio'),
     video = $('video'),
     slider = $('seek')
-  // Typed turns have sampled observations, never a continuous video or microphone track.
+  // Older typed turns only have model observations. Keep them as a fallback for missing media.
   const scenes = []
   if (typed) {
     document.title = document.querySelector('h1').textContent = 'Terra · 文字轨迹'
     $('inputTitle').textContent = '文字指令'
     $('inputFilter').textContent = '指令'
     $('mute').parentElement.hidden = true
-    video.hidden = true
-    video.before($('frame'))
-    $('frame').className = 'scene'
     let last = events.find((e) => fileOK(e.preview, '.jpg'))?.preview
     for (const event of events) {
       if (fileOK(event.preview, '.jpg')) last = event.preview
       scenes.push(last)
     }
+  }
+  const detail = $('frame').parentElement
+  function showScenes(fallback) {
+    if (!typed) return
+    video.hidden = fallback
+    const image = $('frame')
+    image.classList.toggle('scene', fallback)
+    if (fallback) video.before(image)
+    else detail.insertBefore(image, $('detail'))
+    if (selected >= 0) select(selected)
   }
   const starts = [events[0]?.at, mic?.at, ...displays.map((d) => d.start)].filter(positive)
   const origin = starts.length ? Math.min(...starts) : 0
@@ -232,6 +240,9 @@ aside{border-left:1px solid var(--line);padding-left:18px}#list{overflow:auto;ma
       Number.isInteger(e.attempts) ? '采样 ' + e.attempts + ' 次' : '',
       e.app,
       e.op || a.op || (typeof a === 'string' ? a : ''),
+      a.op === 'wheel' ? (a.ticks > 0 ? '向下' : '向上') + Math.abs(a.ticks) + ' 格' : '',
+      a.op === 'scroll' ? [a.dx && (a.dx > 0 ? '向右' : '向左') + Math.abs(a.dx) + ' px',
+        a.dy && (a.dy > 0 ? '向下' : '向上') + Math.abs(a.dy) + ' px'].filter(Boolean).join(' ') : '',
       a.name,
       a.key,
       Number.isFinite(a.x) ? '(' + a.x + ', ' + a.y + ')' : '',
@@ -267,7 +278,7 @@ aside{border-left:1px solid var(--line);padding-left:18px}#list{overflow:auto;ma
     rows[selected]?.classList.remove('selected')
     selected = i
     rows[i]?.classList.add('selected')
-    const preview = typed ? scenes[i] : events[i]?.preview
+    const preview = typed && video.hidden ? scenes[i] : events[i]?.preview
     $('frame').hidden = !fileOK(preview, '.jpg')
     if (!$('frame').hidden && $('frame').getAttribute('src') !== './' + preview) {
       $('frame').src = './' + preview
@@ -346,7 +357,7 @@ aside{border-left:1px solid var(--line);padding-left:18px}#list{overflow:auto;ma
     if (force || (!media.seeking && Math.abs(media.currentTime - target) > 0.22 && inside)) {
       media.currentTime = Math.min(Math.max(0, target), media.duration)
     }
-    media.playbackRate = rate
+    if (media.playbackRate !== rate) media.playbackRate = rate
     if (inside && running && media.paused && !media.ended) {
       media.play().catch((err) => {
         if (err.name !== 'AbortError') $('notice').textContent = '媒体播放受限，请暂停后再播放'
@@ -385,12 +396,14 @@ aside{border-left:1px solid var(--line);padding-left:18px}#list{overflow:auto;ma
   }
   function load(media, file, start) {
     media.pause()
+    if (media === video) showScenes(false)
     media.onloadedmetadata = () => {
       if (Number.isFinite(media.duration)) end = Math.max(end, start + media.duration * 1000)
       update(true)
     }
     media.onerror = () => {
-      $(media.id + 'Status').textContent = '无法读取 ' + file
+      if (media === video) showScenes(true)
+      $(media.id + 'Status').textContent = '无法读取 ' + file + (typed && scenes[0] ? '，已切换到关键帧' : '')
     }
     $(media.id + 'Status').textContent = ''
     media.src = './' + file
@@ -402,6 +415,7 @@ aside{border-left:1px solid var(--line);padding-left:18px}#list{overflow:auto;ma
   }
   if (displays.length) $('display').onchange()
   else {
+    showScenes(true)
     $('display').hidden = true
     $('videoStatus').textContent = typed
       ? (scenes[0] ? '' : '本次未保存屏幕截图，可查看操作时间线')

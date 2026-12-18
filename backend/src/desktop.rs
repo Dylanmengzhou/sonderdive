@@ -32,6 +32,8 @@ enum Update {
     Permissions(Value),
     Configured(Result<Profile>),
     Typed(String, Result<Profile>),
+    TextRecording(String, Value),
+    TextSaved(Option<String>),
     Recording(Value),
     MicOpen,
     Ready(Value, tokio::sync::oneshot::Receiver<bool>),
@@ -112,13 +114,13 @@ impl Desktop {
     }
     fn status(&self, phase: &str, text: &str, caption: &str) -> Value {
         let notice = if self.phase == Phase::Text {
-            "文字指令 · 本机保存操作轨迹和屏幕关键帧"
+            "文字指令 · 本机录屏，不使用麦克风"
         } else if self.volc.is_some() {
             "火山识别 · 指令和屏幕信息交给所选模型 · 本机录音录屏"
         } else {
             "本机识别 · 指令和屏幕信息交给所选模型 · 本机录音录屏"
         };
-        json!({"op":"status","text":text,"phase":phase,"caption":caption,"notice":notice,"turns":self.computer.dialog.turns,"listening":self.listening(),"typingTask":self.phase == Phase::Text,"recording":self.archive.is_some() && self.phase != Phase::Text})
+        json!({"op":"status","text":text,"phase":phase,"caption":caption,"notice":notice,"turns":self.computer.dialog.turns,"listening":self.listening(),"typingTask":self.phase == Phase::Text,"recording":self.archive.is_some()})
     }
     fn show(&self, phase: &str, text: &str, caption: &str) {
         self.bridge.send(self.status(phase, text, caption));
@@ -160,8 +162,7 @@ impl Desktop {
         }
     }
     // A typed turn uses the same planner and dialogue, but never starts ASR,
-    // the microphone, or the session recorder. The native screen feed is scoped
-    // to the turn and is released on success, cancellation and failure.
+    // or the microphone. Its silent recording lasts exactly one task.
     fn start_text(&mut self, input: &str) {
         let text = input.trim();
         if self.phase != Phase::Idle
@@ -182,22 +183,26 @@ impl Desktop {
         self.post(async move { Ok(Update::Typed(text, profile.await.and_then(Profile::parse))) });
     }
 
-    fn finish_text(&mut self) {
+    fn finish_text(&mut self, message: Option<String>) {
         if self.phase != Phase::Text {
             return;
         }
         self.generation += 1;
-        self.phase = Phase::Idle;
         let idle = Computer::idle(self.bridge.clone(), self.log.clone());
+        let interrupted = self.computer.active();
         self.computer.dialog = std::mem::replace(&mut self.computer, idle).close();
-        if self.archive.take().is_some() {
-            self.log.finish_text();
+        if self.archive.is_some() {
+            let notice = message.or_else(|| (!interrupted).then(|| "已完成".into()));
+            self.save_recording(true, notice);
+        } else {
+            // Cancelled during profile lookup, before capture was requested.
+            self.phase = Phase::Idle;
+            self.show("paused", message.as_deref().unwrap_or("已暂停"), "");
         }
-        self.bridge.send(json!({"op":"textEnd"}));
     }
 
     fn compose(&mut self) {
-        self.finish_text();
+        self.finish_text(None);
         if self.phase == Phase::Idle {
             self.show("paused", "等待文字指令", "");
             self.bridge.send(json!({"op":"openText"}));
@@ -345,15 +350,13 @@ impl Desktop {
             if let Some(reason) = &message {
                 self.log.event(json!({"event":"failure","reason":reason}));
             }
-            self.finish_text();
-            self.show("paused", message.as_deref().unwrap_or("已暂停"), "");
+            self.finish_text(message);
             return;
         }
         if self.phase == Phase::Saving {
             return;
         }
         self.generation += 1;
-        self.phase = Phase::Saving;
         self.release = None;
         self.speech = None;
         self.startup_audio.0.clear();
@@ -362,9 +365,15 @@ impl Desktop {
         let idle = Computer::idle(self.bridge.clone(), self.log.clone());
         let previous = std::mem::replace(&mut self.computer, idle);
         self.computer.dialog = previous.close();
-        self.show("saving", "正在保存本机回放…", "");
         self.log.event(json!({"event":"pause","reason":message.as_deref().unwrap_or("已暂停 · 保留会话，点击继续语音")}));
-        let mute = self.bridge.request("mute", json!({}));
+        self.save_recording(false, message);
+    }
+    // Keep the archive open through the native MP4 finalization callback.
+    // Saving gates the next recording, editor, settings window and application exit.
+    fn save_recording(&mut self, typed: bool, message: Option<String>) {
+        self.phase = Phase::Saving;
+        self.show("saving", "正在保存本机回放…", "");
+        let mute = (!typed).then(|| self.bridge.request("mute", json!({})));
         let stop = self
             .archive
             .as_ref()
@@ -372,7 +381,9 @@ impl Desktop {
         let log = self.log.clone();
         self.post(async move {
             let mut outcome = message;
-            let _ = mute.await;
+            if let Some(mute) = mute {
+                let _ = mute.await;
+            }
             if let Some(stop) = stop {
                 match stop.await {
                     Ok(mut e) => {
@@ -384,11 +395,20 @@ impl Desktop {
                         outcome = Some(format!("录屏保存异常 · {e}"));
                     }
                 }
-                if !matches!(log.finish().await, Ok(Ok(_))) {
+                let saved = if typed {
+                    log.finish_text()
+                } else {
+                    log.finish()
+                };
+                if !matches!(saved.await, Ok(Ok(_))) {
                     outcome = Some("无法生成本机回放".into());
                 }
             }
-            Ok(Update::Saved(outcome))
+            Ok(if typed {
+                Update::TextSaved(outcome)
+            } else {
+                Update::Saved(outcome)
+            })
         });
     }
     fn transcript(&mut self, e: Value) {
@@ -483,15 +503,30 @@ impl Desktop {
                     .event(json!({"event":"starting","mode":"computer","input":"text",
                     "planner":profile.public(),"contextTurns":self.computer.dialog.turns}));
                 self.computer.configure(profile);
-                self.bridge.send(json!({"op":"textBegin"}));
                 self.computer.begin(request);
+                // Keep the prompt even if the user interrupts during capture startup.
+                self.log
+                    .event(json!({"event":"utterance","provider":"text","text":text,
+                    "contextTurns":self.computer.dialog.turns}));
+                let start = self.bridge.request(
+                    "recordStart",
+                    json!({
+                        "directory":self.archive,"textOnly":true
+                    }),
+                );
+                self.post(async move { Ok(Update::TextRecording(text, start.await?)) });
+            }
+            Update::TextRecording(text, mut stats) => {
+                stats["event"] = json!("recording");
+                self.log.event(stats);
+                self.show("working", "正在执行文字指令", "");
                 self.computer.transcript(
                     &json!({"event":"final","provider":"text","text":text}),
                     None,
                 );
             }
             Update::Typed(_, Err(error)) => {
-                self.finish_text();
+                self.finish_text(None);
                 self.show("notice", "请检查模型设置", "");
                 self.bridge
                     .send(json!({"op":"openModels","message":error.to_string()}));
@@ -537,7 +572,7 @@ impl Desktop {
             Update::Speech(e) => self.transcript(e),
             Update::Notice(msg) if !self.ignored => self.show("notice", &msg, ""),
             Update::Error(msg) => self.pause(Some(msg)),
-            Update::Saved(message) => {
+            Update::Saved(message) | Update::TextSaved(message) => {
                 self.archive = None;
                 self.phase = Phase::Idle;
                 if std::mem::take(&mut self.models_pending) {
@@ -578,7 +613,7 @@ impl Desktop {
             }
             "models" => {
                 self.compose_pending = false;
-                self.finish_text();
+                self.finish_text(None);
                 if self.phase == Phase::Idle {
                     self.bridge.send(json!({"op":"openModels"}));
                 } else {
@@ -590,7 +625,7 @@ impl Desktop {
             }
             "modelsUnavailable" => {
                 self.compose_pending = false;
-                self.finish_text();
+                self.finish_text(None);
                 self.decoder = None;
                 self.release = None;
                 if self.listening() {
@@ -604,11 +639,14 @@ impl Desktop {
             }
             "toggle" if !self.listening() => self.start(),
             "stop" | "toggle" if self.listening() => self.pause(None),
+            "recordError" if self.phase == Phase::Text => {
+                self.pause(Some(event["message"].as_str().unwrap_or("录屏中断").into()))
+            }
             "micError" | "recordError" if self.listening() => {
                 self.pause(Some(event["message"].as_str().unwrap_or("录制中断").into()))
             }
             "reset" => {
-                self.finish_text();
+                self.finish_text(None);
                 self.computer.cancel("reset");
                 self.computer.dialog = Dialog::default();
                 self.log.event(json!({"event":"reset"}));
@@ -647,13 +685,8 @@ impl Desktop {
                 }
             }
             "replay" if self.phase == Phase::Idle => {
-                let log = self.log.clone();
-                let empty = self.status("notice", "暂无回放，完成文字任务或暂停语音后可查看", "");
-                let bridge = self.bridge.clone();
-                tokio::spawn(async move {
-                    // Text completion is queued on the writer. Never open the previous turn.
-                    log.flush().await;
-                    if let Some(path) = log.latest() {
+                if let Some(path) = self.log.latest() {
+                    tokio::spawn(async move {
                         #[cfg(unix)]
                         let mut open = Command::new("/usr/bin/open");
                         #[cfg(windows)]
@@ -664,10 +697,10 @@ impl Desktop {
                             .join("explorer.exe"),
                         );
                         let _ = open.arg(path).status().await;
-                    } else {
-                        bridge.send(empty);
-                    }
-                });
+                    });
+                } else {
+                    self.show("notice", "暂无回放，完成文字任务或暂停语音后可查看", "");
+                }
             }
             _ => {}
         }
@@ -748,12 +781,13 @@ pub async fn run(bridge: Bridge, mut native: mpsc::Receiver<Native>, root: PathB
                 }
             }
             result=app.computer.step()=>if let Some(reply)=result{
-                // Let the host freeze its last frame for placement before textEnd.
+                // Freeze the current observation for placement before stopping capture.
                 let mut status=app.status("result",&reply.text,"");
                 status["typingTask"]=json!(false);
+                if app.phase == Phase::Text { status["recording"]=json!(false); }
                 status["layout"]=reply.layout;
                 app.bridge.send(status);
-                app.finish_text();
+                app.finish_text(None);
             },
             Some(msg)=failures.recv()=>{
                 if app.listening() || app.phase == Phase::Text {
@@ -775,7 +809,7 @@ pub async fn run(bridge: Bridge, mut native: mpsc::Receiver<Native>, root: PathB
             }
         }
         if exiting {
-            app.finish_text();
+            app.finish_text(None);
             if app.phase == Phase::Idle {
                 break;
             }
@@ -1116,25 +1150,44 @@ mod tests {
     #[tokio::test]
     async fn interrupted_text_turns_save_separate_replays_without_audio() {
         let tmp = tempfile::tempdir().unwrap();
-        let (mut app, _rx, _ops) = setup(&tmp, json!({}));
+        let (mut app, mut rx, ops) = setup(&tmp, json!({}));
         let mut dirs = vec![];
         for event in ["stop", "takeover", "modelsUnavailable"] {
             let profile = Profile::parse(json!({
                 "provider":"chat","model":"mock","baseUrl":"http://127.0.0.1:1/v1"
             }))
             .unwrap();
-            app.start_text(event);
+            app.phase = Phase::Text;
             app.update(app.generation, Update::Typed(event.into(), Ok(profile)))
                 .unwrap();
-            assert_eq!(app.status("working", "", "")["recording"], false);
+            assert_eq!(app.status("working", "", "")["recording"], true);
+            let (id, start) = rx.recv().await.unwrap();
+            if event != "stop" {
+                app.update(id, start).unwrap();
+            }
             let dir = app.archive.clone().unwrap();
             app.log.event(json!({"event":"model_input","image":"YWJj"}));
             app.control(json!({"event":event}));
+            assert_eq!(app.phase, Phase::Saving);
+            // An old capture callback must never launch a task after cancellation.
+            app.update(id, Update::TextRecording("stale".into(), json!({})))
+                .unwrap();
+            let (id, saved) = rx.recv().await.unwrap();
+            assert!(matches!(saved, Update::TextSaved(_)));
+            app.update(id, saved).unwrap();
             assert_eq!(app.phase, Phase::Idle);
             assert!(app.archive.is_none());
             dirs.push((dir, event));
         }
-        app.log.flush().await;
+        let ops = ops.lock().unwrap();
+        assert_eq!(
+            ops.iter()
+                .filter(|e| e["op"] == "recordStart" && e["textOnly"] == true)
+                .count(),
+            3
+        );
+        assert_eq!(ops.iter().filter(|e| e["op"] == "recordStop").count(), 3);
+        assert!(!ops.iter().any(|e| e["op"] == "listen" || e["op"] == "mute"));
         for (dir, event) in dirs {
             let html = std::fs::read_to_string(dir.join("replay.html")).unwrap();
             let data = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
@@ -1149,7 +1202,12 @@ mod tests {
                 .collect();
             assert_eq!(prompts.len(), 1);
             assert_eq!(prompts[0]["text"], event);
-            assert_eq!(events.last().unwrap()["event"], "interrupted");
+            assert!(events.iter().any(|e| e["event"] == "interrupted"));
+            assert_eq!(events.last().unwrap()["event"], "recording_end");
+            assert_eq!(
+                events.iter().filter(|e| e["event"] == "recording").count(),
+                usize::from(event != "stop")
+            );
             assert!(!data.contains("mic_stop") && !data.contains("speech_final"));
             assert!(!dir.join("mic.wav").exists());
             let frame = events.iter().find_map(|e| e["preview"].as_str()).unwrap();
@@ -1191,10 +1249,9 @@ mod tests {
                 .iter()
                 .any(|e| e["op"] == "modelProfile" && e["textOnly"] == true)
         );
-        assert!(calls.iter().any(|e| e["op"] == "textEnd"));
         assert!(!calls.iter().any(|e| matches!(
             e["op"].as_str(),
-            Some("listen" | "recordStart" | "textBegin" | "openModels")
+            Some("listen" | "recordStart" | "openModels")
         )));
     }
 

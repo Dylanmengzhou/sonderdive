@@ -54,8 +54,8 @@ fn previews_filter_auxiliary_audio_metadata_and_only_omit_unused_replies() {
         names,
         if cfg!(target_os = "macos") {
             vec![
-                "click", "double", "right", "move", "drag", "scroll", "type", "key", "wait",
-                "recall",
+                "click", "double", "right", "move", "drag", "scroll", "wheel", "type", "key",
+                "wait", "recall",
             ]
         } else {
             vec![
@@ -80,7 +80,7 @@ fn previews_filter_auxiliary_audio_metadata_and_only_omit_unused_replies() {
         let variants = expected["properties"]["actions"]["items"]["anyOf"]
             .as_array_mut()
             .unwrap();
-        assert_eq!(variants.len(), 13);
+        assert_eq!(variants.len(), 14);
         variants.retain(|v| {
             !matches!(
                 v["properties"]["op"]["enum"][0].as_str(),
@@ -325,6 +325,18 @@ fn streamed_paths_and_unicode_are_atomic_and_not_repeated() {
     assert_eq!(seen.lock().unwrap().len(), 4);
     s.finish(&text).unwrap();
     assert_eq!(json!(*seen.lock().unwrap()), batch["actions"]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn wheel_accepts_only_in_frame_bounded_whole_notches() {
+    for ticks in [-24, -1, 1, 24] {
+        assert!(shape().validate(&mut json!({"op":"wheel","x":12,"y":9,"ticks":ticks})));
+    }
+    for ticks in [json!(0), json!(25), json!(-25), json!(0.5), json!("1")] {
+        assert!(!shape().validate(&mut json!({"op":"wheel","x":12,"y":9,"ticks":ticks})));
+    }
+    assert!(!shape().validate(&mut json!({"op":"wheel","x":1440,"y":9,"ticks":1})));
 }
 
 #[test]

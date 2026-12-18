@@ -14,6 +14,7 @@ struct Issue: Error {
 @MainActor private var onPress: (() -> Void)?
 @MainActor private var cleared = [CGPoint]()
 @MainActor private var pid: pid_t = 32
+@MainActor private var onWheel: (() -> Void)?
 @MainActor private var onDrag: (() -> Void)?
 struct FakeApplication { let processIdentifier: pid_t }
 @MainActor func foreground() throws -> FakeApplication { FakeApplication(processIdentifier: pid) }
@@ -26,6 +27,11 @@ func AXIsProcessTrusted() -> Bool { true }
   guard let event else { fatalError("invalid event") }
   posted.append(event)
   times.append(ProcessInfo.processInfo.systemUptime)
+  if event.type == .scrollWheel {
+    let once = onWheel
+    onWheel = nil
+    once?()
+  }
   if event.type == .leftMouseDown {
     let once = onPress
     onPress = nil
@@ -141,6 +147,24 @@ func AXIsProcessTrusted() -> Bool { true }
     precondition(wheel.type == .scrollWheel && wheel.location == CGPoint(x: -200, y: -20))
     precondition(wheel.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) == 20)
     precondition(wheel.getIntegerValueField(.scrollWheelEventPointDeltaAxis2) == -30)
+
+    _ = try await replay(["op": "wheel", "x": 50, "y": 40, "ticks": 3])
+    precondition(posted.map(\.type) == [.mouseMoved, .scrollWheel, .scrollWheel, .scrollWheel])
+    precondition(times[1] - times[0] >= 0.023)
+    precondition(posted.dropFirst().allSatisfy {
+      $0.location == CGPoint(x: -1500, y: -20)
+        && $0.getIntegerValueField(.scrollWheelEventDeltaAxis1) == -1
+        && $0.getIntegerValueField(.scrollWheelEventIsContinuous) == 0
+    })
+    _ = try await replay(["op": "scroll", "x": 400, "y": 113, "dx": -259, "dy": 503])
+    precondition(posted.count > 2)
+    precondition(posted.dropFirst().reduce(0) { $0 + $1.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) } == -503)
+    precondition(posted.dropFirst().reduce(0) { $0 + $1.getIntegerValueField(.scrollWheelEventPointDeltaAxis2) } == 259)
+    for n in [0, 25, -25] { await rejected(["op": "wheel", "x": 50, "y": 40, "ticks": n]) }
+    onWheel = { cancelComputerInput() }
+    let interrupted = try await replay(["op": "wheel", "x": 50, "y": 40, "ticks": -4])
+    precondition(interrupted["ok"] as? Bool == false && posted.count == 2)
+    precondition(posted.last!.getIntegerValueField(.scrollWheelEventDeltaAxis1) == 1)
 
     _ = try await replay(["op": "key", "key": "cmd+shift+t"])
     precondition(posted.map(\.type) == [.keyDown, .keyUp])

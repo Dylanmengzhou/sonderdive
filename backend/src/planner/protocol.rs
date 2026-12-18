@@ -13,6 +13,8 @@ const OPS: &[(&str, &[&str])] = &[
     ("move", XY),
     ("drag", &["points"]),
     ("scroll", &["x", "y", "dx", "dy"]),
+    #[cfg(target_os = "macos")]
+    ("wheel", &["x", "y", "ticks"]),
     ("type", &["text"]),
     ("key", &["key"]),
     ("wait", &[]),
@@ -151,6 +153,9 @@ impl RequestShape {
                                 .is_some_and(|p| p.len() == 2 && inside(&p[0], &p[1]))
                         })
                 }),
+                "ticks" => x
+                    .as_i64()
+                    .is_some_and(|n| n != 0 && (-24..=24).contains(&n)),
                 "index" => safe(x) && x.is_u64(),
                 _ => safe(x),
             };
@@ -299,7 +304,10 @@ pub(super) fn configured_request(args: &Value, shape: RequestShape, profile: &Pr
         guide
     };
     #[cfg(target_os = "macos")]
-    bubbles::instruct(&mut instructions, partial, profile.text_only());
+    {
+        instructions.push_str("\nUse wheel at x,y for physical mouse wheel input, especially on canvases, maps, games and zoom controls. ticks is a signed integer: +1 rolls down one notch, -1 up one notch, maximum 24 in either direction. Start with 1 to 3 ticks and observe the effect. For ordinary pages and lists use scroll at a point inside the intended pane, dx,dy in pixels (positive right/down, zero for the unused axis). Observe the updated screen before targeting moved content.");
+        bubbles::instruct(&mut instructions, partial, profile.text_only());
+    }
     #[cfg(windows)]
     {
         instructions = instructions
