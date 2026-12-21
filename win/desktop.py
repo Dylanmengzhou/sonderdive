@@ -81,6 +81,55 @@ def front():
     return dict(pid=pid,app=app_name(pid))
 
 
+def workspace():
+    # IVirtualDesktopManager is optional. Keep unknown membership distinct from false.
+    from uuid import UUID
+    ole = c.WinDLL('ole32')
+    manager = c.c_void_p()
+    initialized = ole.CoInitializeEx(None, 2) >= 0
+    windows = []
+    release = query = None
+    try:
+        clsid = UUID('AA509086-5CA9-4C25-8F95-589D3C07B48A').bytes_le
+        iid = UUID('A5CD92FF-29BE-454C-8D04-D82879FB3F1B').bytes_le
+        if ole.CoCreateInstance(clsid, None, 1, iid, c.byref(manager)) == 0:
+            methods = c.cast(manager, c.POINTER(c.POINTER(c.c_void_p))).contents
+            release = c.WINFUNCTYPE(w.ULONG, c.c_void_p)(methods[2])
+            query = c.WINFUNCTYPE(c.c_long, c.c_void_p, w.HWND, c.POINTER(w.BOOL))(methods[3])
+        user.IsWindowVisible.argtypes = [w.HWND]
+        user.IsIconic.argtypes = [w.HWND]
+        user.GetWindowTextW.argtypes = [w.HWND, w.LPWSTR, c.c_int]
+        names = {}
+
+        @c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
+        def visit(hwnd, _):
+            pid = w.DWORD()
+            if not user.IsWindowVisible(hwnd) or not user.GetWindowThreadProcessId(hwnd, c.byref(pid)):
+                return True
+            if pid.value in (os.getpid(), os.getppid()):
+                return True
+            title = c.create_unicode_buffer(128)
+            if not user.GetWindowTextW(hwnd, title, len(title)):
+                return True
+            if pid.value not in names:
+                names[pid.value] = app_name(pid.value)
+            item = dict(app=names[pid.value], pid=pid.value, title=title.value,
+                        minimized=bool(user.IsIconic(hwnd)))
+            current = w.BOOL()
+            if query and query(manager, hwnd, c.byref(current)) == 0:
+                item['currentDesktop'] = bool(current.value)
+            windows.append(item)
+            return len(windows) < 96
+
+        user.EnumWindows(visit, 0)
+        return windows
+    finally:
+        if release:
+            release(manager)
+        if initialized:
+            ole.CoUninitialize()
+
+
 def frame(preview):
     initial=target()
     hwnd,pid,monitor,rect=initial
@@ -92,9 +141,10 @@ def frame(preview):
     im.thumbnail((size,size), Image.Resampling.BILINEAR)
     out=io.BytesIO()
     im.save(out,format='JPEG',quality=75 if preview else 88)
+    inventory=workspace()
     if initial!=target():
         raise ValueError('截图过程中前台已切换')
-    result=dict(app=app_name(pid),pid=pid,displayID=monitor,token=str(initial),seq=seq,at=at,
+    result=dict(app=app_name(pid),pid=pid,workspace=inventory,displayID=monitor,token=str(initial),seq=seq,at=at,
                 width=im.width,height=im.height,jpeg=base64.b64encode(out.getvalue()).decode())
     pt=w.POINT()
     if user.GetCursorPos(c.byref(pt)) and x<=pt.x<r and y<=pt.y<b:

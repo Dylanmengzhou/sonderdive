@@ -29,6 +29,27 @@ fn delta(text: &str) -> Value {
 }
 
 #[test]
+fn multi_display_geometry_survives_preview_and_final_observations() {
+    let mut input = args();
+    input["workspace"] = json!([{"pid": 876, "app":"Notes","windows":[{"title":"Trips", "onScreen":false}]}]);
+    input["displays"] = json!([
+        {"id": 28, "image": [4, 0, 720, 900], "desktop": [-1440, -300, 1440, 1800], "focused": false},
+        {"id": 15, "image": [730, 4, 700, 440], "desktop": [0, 0, 1400, 880], "focused": true}
+    ]);
+    input["cursor"] = json!({"x": 1120, "y": 246});
+    for partial in [true, false] {
+        input["partial"] = json!(partial);
+        let body = protocol::request(&input, RequestShape::from_args(&input));
+        let obs: Value = serde_json::from_str(
+            body["input"][0]["content"][0]["text"].as_str().unwrap(),
+        ).unwrap();
+        assert_eq!(obs["workspace"], input["workspace"]);
+        assert_eq!(obs["displays"], input["displays"]);
+        assert_eq!(obs["cursor"], input["cursor"]);
+    }
+}
+
+#[test]
 fn previews_filter_auxiliary_audio_metadata_and_only_omit_unused_replies() {
     let mut a = args();
     a["audiovisual"] = json!({"summary":"页面可见","frames":3,"samples":1000,"pcm":"secret"});
@@ -54,7 +75,7 @@ fn previews_filter_auxiliary_audio_metadata_and_only_omit_unused_replies() {
         names,
         if cfg!(target_os = "macos") {
             vec![
-                "click", "double", "right", "move", "drag", "scroll", "wheel", "type", "key",
+                "click", "double", "right", "move", "drag", "scroll", "wheel", "dock", "type", "key",
                 "wait", "recall",
             ]
         } else {
@@ -80,7 +101,7 @@ fn previews_filter_auxiliary_audio_metadata_and_only_omit_unused_replies() {
         let variants = expected["properties"]["actions"]["items"]["anyOf"]
             .as_array_mut()
             .unwrap();
-        assert_eq!(variants.len(), 14);
+        assert_eq!(variants.len(), 15);
         variants.retain(|v| {
             !matches!(
                 v["properties"]["op"]["enum"][0].as_str(),

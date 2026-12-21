@@ -126,6 +126,7 @@ final class MacSession: NSObject {
         class_addMethod(type(of: delegate), selector, imp_implementationWithBlock(menu), "@@:@")
       }
     }
+    hud.dockPosition = { ComputerWorkspace.ownDockCenter() }
     hud.showPanel()
     permissions.start()
     DispatchQueue.main.async { self.restoreTarget() }
@@ -146,6 +147,11 @@ final class MacSession: NSObject {
   @objc func recordings() {
     let folder = logRoot.appendingPathComponent("recordings")
     NSWorkspace.shared.open(FileManager.default.fileExists(atPath: folder.path) ? folder : logRoot)
+  }
+  func toggleFromDock() {
+    guard !closing && !finished else { return }
+    hud.toggleFromDock()
+    DispatchQueue.main.async { self.restoreTarget() }
   }
   @objc func reveal() {
     guard !closing && !finished else { return }

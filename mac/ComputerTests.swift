@@ -18,9 +18,10 @@ struct Issue: Error {
 @MainActor private var onDrag: (() -> Void)?
 struct FakeApplication { let processIdentifier: pid_t }
 @MainActor func foreground() throws -> FakeApplication { FakeApplication(processIdentifier: pid) }
-func CGDisplayIsActive(_ display: CGDirectDisplayID) -> Int32 { display == 19 ? 1 : 0 }
+func CGDisplayIsActive(_ display: CGDirectDisplayID) -> Int32 { display == 19 || display == 27 ? 1 : 0 }
 func CGDisplayBounds(_ display: CGDirectDisplayID) -> CGRect {
-  CGRect(x: -1600, y: -100, width: 1600, height: 900)
+  if display == 27 { return CGRect(x: -80, y: -1600, width: 900, height: 1600) }
+  return CGRect(x: -1600, y: -100, width: 1600, height: 900)
 }
 func AXIsProcessTrusted() -> Bool { true }
 @MainActor func post(_ event: CGEvent?) {
@@ -128,6 +129,30 @@ func AXIsProcessTrusted() -> Bool { true }
   }
 
   static func main() async throws {
+    let upper = try DisplayTile(["id": 27, "image": [550, 120, 450, 800],
+      "desktop": [-80, -1600, 900, 1600]])
+    precondition(upper.convert(CGPoint(x: 575, y: 150)) == CGPoint(x: -30, y: -1540))
+    precondition(upper.convert(CGPoint(x: 549, y: 200)) == nil)
+    precondition(upper.convert(CGPoint(x: 1000, y: 200)) == nil)
+    let left: Obj = ["id":19, "image":[0,0,500,280], "desktop":[-1600,-100,1600,900]]
+    var second: Obj = ["id":27, "image":[550,120,450,800], "desktop":[-80,-1600,900,1600]]
+    var frame: Obj = ["pid":32, "displayID":19, "width":1000, "height":960,
+      "displays":[left,second], "action":["op":"click","x":575,"y":150]]
+    _ = try await computerInput(frame)
+    precondition(posted.count == 3 && posted.allSatisfy { $0.location == CGPoint(x: -30, y: -1540) })
+    posted.removeAll()
+    frame["action"] = ["op":"move","x":540,"y":200]
+    do {
+      _ = try await computerInput(frame)
+      fatalError("accepted a gap")
+    } catch { precondition(posted.isEmpty) }
+    second["desktop"] = [0,-1600,900,1600]
+    frame["displays"] = [left,second]
+    frame["action"] = ["op":"move","x":575,"y":150]
+    do {
+      _ = try await computerInput(frame)
+      fatalError("accepted a stale display")
+    } catch { precondition(posted.isEmpty) }
     try await compactPath()
     try await timing()
     _ = try await replay(["op": "double", "x": 125, "y": 100])

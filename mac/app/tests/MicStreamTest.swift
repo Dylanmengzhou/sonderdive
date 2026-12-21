@@ -22,7 +22,7 @@ enum MicStreamTest {
   }
 
   @MainActor
-  private static func capture(_ rate: Int, channels: AVAudioChannelCount, split: Bool) async throws
+  private static func capture(_ rate: Int, channels: AVAudioChannelCount, split: Bool, muted: Bool = false) async throws
     -> [Int16]
   {
     let source = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: channels)!
@@ -30,6 +30,9 @@ enum MicStreamTest {
     var failed = false
     var stream = MicStream(from: source, pipe: pipe.fileHandleForWriting) { failed = true }
     precondition(stream != nil)
+    var readings = [SIMD3<Double>]()
+    stream?.onLevel = { readings.append($0) }
+    stream?.setMuted(muted)
     let frames = rate / 50
     let sizes = split ? [1, 17, 127, frames - 145] : [frames]
     var offset = 0
@@ -62,6 +65,7 @@ enum MicStreamTest {
     for _ in 0..<200 where !released() { try await Task.sleep(for: .milliseconds(5)) }
     await Task.yield()
     precondition(released() && !failed)
+    precondition(muted ? readings.isEmpty : readings.contains { $0.max() > 0.1 })
     try pipe.fileHandleForWriting.close()
     let trailing = try pipe.fileHandleForReading.readToEnd()
     precondition(trailing?.isEmpty != false, "Got PCM after cancelling the stream")
@@ -88,6 +92,12 @@ enum MicStreamTest {
   }
 
   @MainActor static func main() async throws {
+    for (band, hz) in [100.0, 800.0, 4100.0].enumerated() {
+      var meter = VoiceBands()
+      let sine = (0..<1600).map { Int16(600 * sin(2 * .pi * hz * Double($0) / 16000)) }
+      let levels = meter.measure(sine.withUnsafeBytes { Data($0) })
+      precondition(levels[band] == levels.max() && levels[band] > 0.01, "Unexpected response: \(levels)")
+    }
     for (rate, channels) in [(48000, 1), (48000, 2), (44100, 1), (44100, 2), (16000, 1)] {
       let regular = try await capture(rate, channels: AVAudioChannelCount(channels), split: false)
       let short = try await capture(rate, channels: AVAudioChannelCount(channels), split: true)
@@ -98,6 +108,8 @@ enum MicStreamTest {
       precondition(abs(amplitude(regular, 437.5) - 0.5) < 0.01)
       precondition(abs(amplitude(regular, 975) - 0.15) < 0.01)
     }
+    let silence = try await capture(48000, channels: 2, split: true, muted: true)
+    precondition(silence.count == blocks * samplesPerBlock && silence.allSatisfy { $0 == 0 })
     print("MicStreamTest passed")
   }
 }

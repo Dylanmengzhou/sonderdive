@@ -187,6 +187,64 @@ final class ScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate {
     return ReplySnapshot(displayID: current.display.displayID, token: current.token, image: image)
   }
 
+  // Keep the video/placement stream on the foreground display. For planning,
+  // capture every other visible desktop only when a new observation is requested.
+  private func desktops(_ target: Target, frame: ScreenSample, preview: Bool) async throws -> Obj {
+    let screens = displays.filter {
+      CGDisplayIsActive($0.displayID) != 0 && CGDisplayMirrorsDisplay($0.displayID) == kCGNullDirectDisplay
+    }.sorted { $0.displayID < $1.displayID }
+    let rects = screens.map { CGDisplayBounds($0.displayID) }
+    guard !screens.isEmpty, rects.allSatisfy({ !$0.isEmpty }) else { throw Issue("显示器布局已变化") }
+    let cols = Int(ceil(sqrt(Double(screens.count))))
+    let rows = (screens.count + cols - 1) / cols
+    let tileWidth = min(1280, 3072 / cols)
+    let tileHeight = min(1000, 2400 / rows)
+    let pointer = CGEvent(source: nil)?.location
+    let started = DispatchTime.now().uptimeNanoseconds / 1000
+    var tiles = [Obj]()
+    var cursor: Obj?
+    let width = cols * tileWidth, height = rows * tileHeight
+    guard let image = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { throw Issue("无法创建多屏画面") }
+    for (index, display) in screens.enumerated() {
+      let area = rects[index]
+      let scale = min(CGFloat(tileWidth - 8) / area.width, CGFloat(tileHeight - 8) / area.height)
+      let w = Int(area.width * scale), h = Int(area.height * scale)
+      let x = index % cols * tileWidth + (tileWidth - w) / 2
+      let y = index / cols * tileHeight + (tileHeight - h) / 2
+      let focused = display.displayID == target.display.displayID
+      let pixels: CGImage
+      if focused {
+        guard let current = await frame.placementImage() else { throw Issue("无法读取前台屏幕") }
+        pixels = current
+      } else {
+        let filter = SCContentFilter(display: display, excludingApplications: excluded, exceptingWindows: [])
+        filter.includeMenuBar = true
+        let config = Self.configuration(for: area)
+        config.width = w
+        config.height = h
+        pixels = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+      }
+      guard stream != nil, CGDisplayBounds(display.displayID) == area else { throw Issue("显示器布局已变化") }
+      image.draw(pixels, in: CGRect(x: x, y: height - y - h, width: w, height: h))
+      tiles.append(["id": display.displayID, "image": [x,y,w,h], "focused": focused,
+        "desktop": [area.minX,area.minY,area.width,area.height]])
+      if let point = pointer, area.contains(point) {
+        cursor = ["x": x + Int((point.x-area.minX)*CGFloat(w)/area.width),
+                  "y": y + Int((point.y-area.minY)*CGFloat(h)/area.height)]
+      }
+    }
+    guard let composite = image.makeImage(),
+      let data = NSBitmapImageRep(cgImage: composite).representation(using: .jpeg,
+        properties: [.compressionFactor: preview ? 0.78 : 0.86])
+    else { throw Issue("无法编码多屏画面") }
+    var result: Obj = ["width":width,"height":height,"displays":tiles,"seq":started,
+      "jpeg":data.base64EncodedString(),"at":frame.at]
+    result["cursor"] = cursor
+    return result
+  }
+
   func read(_ request: Obj, completion: @escaping (Obj) -> Void) {
     do {
       let active = try target()
@@ -206,6 +264,19 @@ final class ScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate {
           guard self.stream === stream, let frame = source,
             frame.pid == active.app.processIdentifier
           else { throw Issue("未取得当前应用的屏幕帧") }
+          if displays.count > 1 {
+            var result = try await desktops(active, frame: frame, preview: preview)
+            guard self.stream === stream, try target().token == active.token else {
+              throw Issue("多屏采集期间前台已变化")
+            }
+            result["app"] = active.app.localizedName ?? ""
+            result["bundle"] = active.app.bundleIdentifier ?? ""
+            result["pid"] = Int(frame.pid)
+            result["displayID"] = active.display.displayID
+            result["token"] = active.token
+            completion(result)
+            return
+          }
           let encoded = try await frame.encoded(preview)
           guard self.stream === stream, source?.pid == frame.pid,
             try target().token == active.token

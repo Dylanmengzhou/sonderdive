@@ -73,6 +73,10 @@ private let screenTextQueue = DispatchQueue(label: "local.terra.screen-text", qo
 }
 
 @MainActor func panelAction(_ event: String) {
+  if event == "mute" || event == "unmute" {
+    mic.setMuted(event == "mute")
+    return
+  }
   #if TERRA_APP
     if repairingModels && (event == "toggle" || event == "compose") {
       postToDesktop("revealDownloads")
@@ -200,7 +204,8 @@ let permissions: PermissionController = MainActor.assumeIsolated {
   }
   @MainActor func reopen() {
     if modelWindow?.isVisible == true { modelWindow?.reveal() }
-    else { lifecycle.reveal() }
+    else if permissions.window?.isVisible == true { permissions.window?.reveal() }
+    else { lifecycle.toggleFromDock() }
   }
 #endif
 
@@ -314,7 +319,12 @@ var monitor: Any?
       ])
     case "computerFrame":
       guard quiet || permissions.ready || (recorder.textActive && permissions.canUseText) else { throw Issue("Terra 权限不足") }
-      recorder.computerFrame(r, completion: reply)
+      let workspace = ComputerWorkspace.inventory()
+      recorder.computerFrame(r) { frame in
+        var result = frame
+        if frame["jpeg"] != nil { result["workspace"] = workspace }
+        reply(result)
+      }
     case "cancelComputer":
       cancelComputerInput()
       reply([:])
@@ -430,6 +440,9 @@ var monitor: Any?
   }
   MainActor.assumeIsolated {
     recorder.onFailure = { message in emit(["event": "recordError", "message": message]) }
+  }
+  MainActor.assumeIsolated {
+    mic.onLevel = { bands in panel.audioLevel(bands) }
   }
   mic.onFailure = { message in emit(["event": "micError", "message": message]) }
   DispatchQueue.global(qos: .userInitiated).async {

@@ -9,6 +9,14 @@ final class Mic {
   init(output: FileHandle = FileHandle(fileDescriptor: 3, closeOnDealloc: false)) {
     self.output = output
   }
+  private var muted = false
+  var onLevel: ((SIMD3<Double>) -> Void)?
+  func setMuted(_ value: Bool) {
+    dispatchPrecondition(condition: .onQueue(.main))
+    muted = value
+    stream?.setMuted(value)
+  }
+
   private var engine: AVAudioEngine?
   private var stream: MicStream?
   private var observer: NSObjectProtocol?
@@ -93,6 +101,11 @@ final class Mic {
       fail("没有可用的麦克风或音频格式不受支持")
       return
     }
+    output.setMuted(muted)
+    output.onLevel = { [weak self] level in
+      guard let self, self.generation == id, !self.muted else { return }
+      self.onLevel?(level)
+    }
     stream = output
     engine = device
     let frames = AVAudioFrameCount(max(1, format.sampleRate * 0.020))
@@ -138,8 +151,26 @@ final class MicStream {
   private let pipe: FileHandle
   private let queue = DispatchQueue(label: "terra.mic.write", qos: .userInitiated)
   private let slots = DispatchSemaphore(value: 6)
+  // Filter the converted 16 kHz mono stream on the writer queue, never on the audio tap.
+  private var meter = VoiceBands()
   private let lock = NSLock()
   private var cancelled = false
+  private var muted = false
+  private var muteRevision = 0
+  var onLevel: ((SIMD3<Double>) -> Void)?
+
+  func setMuted(_ value: Bool) {
+    lock.lock()
+    if muted != value { muteRevision &+= 1 }
+    muted = value
+    lock.unlock()
+  }
+
+  private var gate: (muted: Bool, revision: Int) {
+    lock.lock()
+    defer { lock.unlock() }
+    return (muted, muteRevision)
+  }
   private let failure: () -> Void
 
   init?(from input: AVAudioFormat, pipe: FileHandle, failure: @escaping () -> Void) {
@@ -177,6 +208,13 @@ final class MicStream {
 
   func consume(_ input: AVAudioPCMBuffer) {
     guard active, input.frameLength > 0 else { return }
+    let initial = gate
+    // Keep the PCM clock running. Do not feed muted samples into the resampler.
+    if initial.muted {
+      for channel in UnsafeMutableAudioBufferListPointer(input.mutableAudioBufferList) {
+        if let bytes = channel.mData { memset(bytes, 0, Int(channel.mDataByteSize)) }
+      }
+    }
     let count = ceil(Double(input.frameLength) * 16000 / input.format.sampleRate)
     guard
       let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(count) + 32)
@@ -209,7 +247,57 @@ final class MicStream {
     queue.async { [self] in
       defer { slots.signal() }
       guard active else { return }
+      let current = gate
+      if initial.muted || current.muted || initial.revision != current.revision {
+        meter = VoiceBands()
+        do { try pipe.write(contentsOf: Data(count: data.count)) } catch { failed() }
+        return
+      }
+      if let onLevel {
+        let bands = meter.measure(data)
+        DispatchQueue.main.async { onLevel(bands) }
+      }
       do { try pipe.write(contentsOf: data) } catch { failed() }
+    }
+  }
+}
+
+// Three overlapping voice bands. Keep filter history across variable-length PCM packets.
+struct VoiceBands {
+  private struct LowPass {
+    let b, a1, a2: Double
+    var z1 = 0.0, z2 = 0.0
+    init(_ hz: Double) {
+      let k = tan(.pi * hz / 16000)
+      let norm = 1 / (1 + sqrt(2.0) * k + k*k)
+      b = k*k * norm
+      a1 = 2 * (k*k - 1) * norm
+      a2 = (1 - sqrt(2.0) * k + k*k) * norm
+    }
+    mutating func sample(_ x: Double) -> Double {
+      let y = b*x + z1
+      z1 = 2*b*x + z2 - a1*y
+      z2 = b*x - a2*y
+      return y
+    }
+  }
+  private var low = LowPass(340), mid = LowPass(1800)
+  private var previous = 0.0, dcFree = 0.0
+  mutating func measure(_ data: Data) -> SIMD3<Double> {
+    data.withUnsafeBytes { bytes in
+      let samples = bytes.bindMemory(to: Int16.self)
+      guard !samples.isEmpty else { return .zero }
+      var power = SIMD3<Double>.zero
+      for value in samples {
+        let x = Double(value) / 32768
+        dcFree = x - previous + 0.975 * dcFree
+        previous = x
+        let bass = low.sample(dcFree)
+        let body = mid.sample(dcFree - bass)
+        let bands = SIMD3(bass, body, dcFree - bass - body)
+        power += bands * bands
+      }
+      return (power / Double(samples.count)).squareRoot()
     }
   }
 }

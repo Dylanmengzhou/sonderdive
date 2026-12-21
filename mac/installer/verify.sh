@@ -8,7 +8,7 @@ app="$root/Terra.app"
 test ! -L "$app"
 test "$(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist")" = local.terra.desktop
 test "$(plutil -extract LSMinimumSystemVersion raw "$app/Contents/Info.plist")" = 26.0
-lipo -verify_arch arm64 "$app/Contents/MacOS/Terra"
+lipo "$app/Contents/MacOS/Terra" -verify_arch arm64
 test -x "$app/Contents/MacOS/Terra"
 test -x "$app/Contents/Helpers/terra-backend"
 test -x "$app/Contents/Helpers/terra-omni"

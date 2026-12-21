@@ -7,67 +7,8 @@ private enum PanelPhase: String {
   case boot, ready, starting, listening, speaking, working, result, paused, saving, notice
 }
 
-private final class CapsuleGlass: NSView {
-  let content = NSView()
-  private let material: NSView
-  private let rim = CALayer()
-  private let rimOverlay = NSView()
-
-  override init(frame: NSRect) {
-    if #available(macOS 26, *) {
-      let glass = NSGlassEffectView()
-      glass.style = .regular
-      glass.contentView = content
-      material = glass
-    } else {
-      let blur = NSVisualEffectView()
-      blur.blendingMode = .behindWindow
-      blur.material = .hudWindow
-      blur.state = .active
-      blur.wantsLayer = true
-      blur.layer?.masksToBounds = true
-      blur.addSubview(content)
-      material = blur
-    }
-    super.init(frame: frame)
-    wantsLayer = true
-    layer?.masksToBounds = false
-    layer?.shadowColor = NSColor.black.cgColor
-    layer?.shadowRadius = 6
-    layer?.shadowOpacity = 0.2
-    layer?.shadowOffset = CGSize(width: 0, height: -2)
-    addSubview(material)
-    rim.borderColor = NSColor.white.withAlphaComponent(0.24).cgColor
-    rim.borderWidth = 0.75
-    addSubview(rimOverlay)
-    rimOverlay.wantsLayer = true
-    rimOverlay.layer?.addSublayer(rim)
-    setAccessibilityElement(false)
-  }
-  required init?(coder: NSCoder) { nil }
-  override func layout() {
-    super.layout()
-    material.frame = bounds
-    content.frame = bounds
-    if #available(macOS 26, *), let glass = material as? NSGlassEffectView {
-      glass.cornerRadius = bounds.height / 2
-    } else {
-      material.layer?.cornerRadius = bounds.height / 2
-    }
-    CATransaction.begin()
-    CATransaction.setDisableActions(true)
-    layer?.shadowPath = CGPath(
-      roundedRect: bounds, cornerWidth: bounds.height / 2, cornerHeight: bounds.height / 2,
-      transform: nil)
-    rimOverlay.frame = bounds
-    rim.frame = bounds
-    rim.cornerRadius = bounds.height / 2
-    CATransaction.commit()
-  }
-}
-
 private final class CapsuleButton: NSButton {
-  enum Symbol { case play, stop, lock, collapse, keyboard }
+  enum Symbol { case microphone, muted, lock, collapse, keyboard }
   var symbol: Symbol { didSet { if oldValue != symbol { needsDisplay = true } } }
   private var pressSymbol: Symbol?
   var hot = false { didSet { if oldValue != hot { needsDisplay = true } } }
@@ -85,7 +26,7 @@ private final class CapsuleButton: NSButton {
   required init?(coder: NSCoder) { nil }
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
   // A grant or an asynchronous pause while the mouse is down must not turn
-  // a click on the lock or stop control into a new recording.
+  // a click on the lock or microphone control into a new recording.
   override func mouseDown(with event: NSEvent) {
     pressSymbol = symbol
     defer { pressSymbol = nil }
@@ -102,40 +43,21 @@ private final class CapsuleButton: NSButton {
   override func draw(_ dirtyRect: NSRect) {
     let c = CGPoint(x: bounds.midX, y: bounds.midY)
     let scale: CGFloat = isHighlighted ? 0.87 : hot ? 1.04 : 1
-    let ink = NSColor.labelColor.withAlphaComponent(isEnabled ? 0.97 : 0.4)
+    let ink = (symbol == .collapse ? NSColor.white : NSColor.labelColor).withAlphaComponent(isEnabled ? 0.97 : 0.4)
     func square(_ d: CGFloat) -> NSRect {
       let edge = d * scale
       return NSRect(x: c.x - edge / 2, y: c.y - edge / 2, width: edge, height: edge)
     }
     let close = symbol == .collapse
     if hot || isHighlighted || close {
-      let fill: NSColor = close ? .windowBackgroundColor : .labelColor
-      fill.withAlphaComponent(close ? (hot ? 1 : 0.91) : isHighlighted ? 0.22 : 0.12).setFill()
+      let fill: NSColor = close ? .black : .labelColor
+      fill.withAlphaComponent(close ? (hot ? 0.88 : 0.68) : isHighlighted ? 0.22 : 0.12).setFill()
       NSBezierPath(ovalIn: square(close ? 17 : 21)).fill()
     }
     let name: String
     switch symbol {
-    case .stop, .play:
-      // Punch out the glyph so the glass shows through in either appearance.
-      let circle = NSBezierPath(ovalIn: square(16))
-      if symbol == .stop {
-        circle.append(NSBezierPath(roundedRect: square(6), xRadius: 1.4, yRadius: 1.4))
-      } else {
-        func pt(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
-          NSPoint(x: c.x + x * scale, y: c.y + y * scale)
-        }
-        circle.move(to: pt(-2.4, -2.9))
-        circle.curve(to: pt(-1.2, -3.6), controlPoint1: pt(-2.4, -3.7), controlPoint2: pt(-1.9, -4))
-        circle.line(to: pt(3.5, -0.7))
-        circle.curve(to: pt(3.5, 0.7), controlPoint1: pt(4.2, -0.3), controlPoint2: pt(4.2, 0.3))
-        circle.line(to: pt(-1.2, 3.6))
-        circle.curve(to: pt(-2.4, 2.9), controlPoint1: pt(-1.9, 4), controlPoint2: pt(-2.4, 3.7))
-        circle.close()
-      }
-      circle.windingRule = .evenOdd
-      ink.setFill()
-      circle.fill()
-      return
+    case .microphone: name = "mic"
+    case .muted: name = "mic.slash"
     case .keyboard: name = "keyboard"
     case .lock: name = "lock.fill"
     case .collapse: name = "xmark"
@@ -181,10 +103,19 @@ private final class PanelSurface: NSView {
 
 @MainActor final class VoicePanel: NSPanel {
   private let surface = PanelSurface()
-  private let bubble = CapsuleGlass(frame: .zero)
-  private let orb = PanelOrb(frame: .zero)
+  private let controls = NSView()
+  let orb = PanelOrb(frame: .zero)
   private let label = NSTextField(labelWithString: "")
-  private let action = CapsuleButton(.play, label: "开始语音")
+  private let microphone = CapsuleButton(.microphone, label: "静音")
+  private(set) var muted = false
+  private var intent: String? {
+    if permissionBlocked { return "permissions" }
+    if phase == .saving { return nil }
+    return busy ? "stop" : "toggle"
+  }
+  func audioLevel(_ bands: SIMD3<Double>) {
+    if listening && !muted && isVisible { orb.audioLevel(bands) }
+  }
   private let keyboard = CapsuleButton(.keyboard, label: "文字输入")
   private let supportsText: Bool
   private var textTask = false
@@ -199,19 +130,20 @@ private final class PanelSurface: NSView {
   let reply = ReplyCard()
   var updateAvailable = false
   private var item: NSStatusItem?
-  private var trackingStart: (mouse: NSPoint, origin: NSPoint, intent: CapsuleButton.Symbol?)?
+  private var trackingStart: (mouse: NSPoint, origin: NSPoint, intent: String?)?
   private var moved = false
   private var anchor: Anchor = .center
   private enum Anchor { case left, center, right }
   private var captureStatus: String {
     if textTask { return "文字指令 · 正在本机录屏，不开麦" }
+    if muted && listening { return "麦克风已静音 · 录屏继续" }
     if recording { return listening ? "正在录音和录屏" : "正在保存本机回放" }
     return listening ? "正在准备麦克风及录屏" : "麦克风及录制已关"
   }
   private var reduced: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
   private var primaryFrame: NSRect = .zero
   private var historyTitle: String { turns > 0 ? "继续语音" : "开始语音" }
-  private var allButtons: [CapsuleButton] { [action, closeControl, keyboard] }
+  private var allButtons: [CapsuleButton] { [microphone, closeControl, keyboard] }
   private var currentScreen: NSScreen? { screen ?? NSScreen.main }
 
   init(supportsText: Bool = false, sink: @escaping (String) -> Void) {
@@ -233,23 +165,33 @@ private final class PanelSurface: NSView {
     collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
     contentView = surface
     surface.owner = self
+    orb.onPress = { [weak self] in
+      guard let self, let event = self.intent else { return }
+      self.sink(event)
+    }
     surface.wantsLayer = true
-    for element in [bubble, orb, closeControl] as [NSView] {
+    for element in [controls, orb, closeControl] as [NSView] {
       surface.addSubview(element)
     }
-    bubble.content.addSubview(label)
-    bubble.content.addSubview(action)
-    bubble.content.addSubview(keyboard)
+    controls.addSubview(label)
+    controls.addSubview(microphone)
+    controls.addSubview(keyboard)
     keyboard.toolTip = "文字输入 · ⌃⌥T"
     label.font = .systemFont(ofSize: 11.5, weight: .medium)
     label.alignment = .center
-    label.textColor = .labelColor
+    label.textColor = .white
     label.maximumNumberOfLines = 1
     label.isSelectable = false
     label.isEditable = false
     label.wantsLayer = true
     label.cell?.usesSingleLineMode = true
     label.layer?.masksToBounds = true
+    controls.appearance = NSAppearance(named: .darkAqua)
+    controls.wantsLayer = true
+    controls.layer?.shadowColor = NSColor.black.cgColor
+    controls.layer?.shadowOpacity = 0.88
+    controls.layer?.shadowRadius = 2
+    controls.layer?.shadowOffset = CGSize(width: 0, height: -1)
     for button in allButtons {
       button.target = self
       button.action = #selector(pressed(_:))
@@ -310,7 +252,74 @@ private final class PanelSurface: NSView {
     }
   }
 
+  var dockPosition: (() -> NSPoint?)?
+  private var flight: Task<Void, Never>?
+  private lazy var flightImage = Bundle.main.image(forResource: "TerraOrb")
+  private lazy var openIcon = Bundle.main.image(forResource: "TerraExpanded")
+  private lazy var closedIcon = Bundle.main.url(forResource: "Terra", withExtension: "icns").flatMap { NSImage(contentsOf: $0) }
+  private var orbCenter: NSPoint {
+    convertPoint(toScreen: surface.convert(NSPoint(x: orb.frame.midX, y: orb.frame.midY), to: nil))
+  }
+
+  func toggleFromDock() {
+    if isVisible { collapse() } else { showPanel() }
+  }
+
+  private func transition(expanding: Bool) {
+    flight?.cancel()
+    flight = nil
+    alphaValue = 1
+    guard let icon = expanding ? openIcon : closedIcon else { return }
+    guard !reduced, let image = flightImage, let screen = currentScreen else {
+      NSApp.applicationIconImage = icon
+      return
+    }
+    let dock = dockPosition?() ?? NSPoint(x: screen.visibleFrame.midX, y: screen.frame.minY + 32)
+    let top = orbCenter
+    let from = expanding ? dock : top, to = expanding ? top : dock
+    let sprite = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 48, height: 48),
+      styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    sprite.isOpaque = false
+    sprite.backgroundColor = .clear
+    sprite.level = .statusBar
+    sprite.ignoresMouseEvents = true
+    sprite.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+    sprite.hasShadow = false
+    sprite.hidesOnDeactivate = false
+    // The Dock stays empty until the sphere lands.
+    if expanding {
+      alphaValue = 0
+      NSApp.applicationIconImage = icon
+    }
+    flight = Task { @MainActor [weak self] in
+      defer { sprite.orderOut(nil) }
+      let view = NSImageView(image: image)
+      view.imageScaling = .scaleProportionallyUpOrDown
+      sprite.contentView = view
+      let start = CACurrentMediaTime()
+      while !Task.isCancelled, let self {
+        let t = min(1, (CACurrentMediaTime() - start) / 0.46)
+        let u = t * t * (3 - 2 * t)
+        let x = from.x + (to.x - from.x) * u
+        let y = from.y + (to.y - from.y) * u + sin(.pi * u) * 28
+        let size: CGFloat = 86
+        sprite.setFrame(NSRect(x: x-size/2, y: y-size/2, width: size, height: size), display: true)
+        let blend = max(0, (t - 0.75) * 4)
+        sprite.alphaValue = 0.78 * (expanding ? 1 - blend : 1)
+        if !sprite.isVisible { sprite.orderFrontRegardless() }
+        if expanding { self.alphaValue = blend }
+        if t >= 1 {
+          if !expanding { NSApp.applicationIconImage = icon }
+          self.flight = nil
+          break
+        }
+        try? await Task.sleep(for: .milliseconds(12))
+      }
+    }
+  }
+
   func showPanel() {
+    let opening = !isVisible
     if let item {
       NSStatusBar.system.removeStatusItem(item)
       self.item = nil
@@ -318,6 +327,7 @@ private final class PanelSurface: NSView {
     hot = false
     orderFrontRegardless()
     render()
+    if opening { transition(expanding: true) }
   }
   func setPermissionBlocked(_ blocked: Bool) {
     guard permissionBlocked != blocked else { return }
@@ -329,7 +339,7 @@ private final class PanelSurface: NSView {
     caption = ""
     statusText = ""
     phase = .ready
-    bubble.alphaValue = blocked ? 0.86 : 1
+    controls.alphaValue = blocked ? 0.86 : 1
     if blocked && item != nil { showPanel() }
     render()
   }
@@ -349,6 +359,7 @@ private final class PanelSurface: NSView {
 
   private var stateTitle: String {
     if permissionBlocked { return "待授权" }
+    if muted && listening && [.listening, .speaking, .result].contains(phase) { return "已静音" }
     switch phase {
     case .boot, .ready: return "开始聆听"
     case .starting: return "正在准备…"
@@ -369,12 +380,11 @@ private final class PanelSurface: NSView {
     defer { CATransaction.commit() }
     label.stringValue = stateTitle.components(separatedBy: .newlines).joined(separator: " ")
     label.lineBreakMode = phase == .speaking ? .byTruncatingHead : .byTruncatingTail
-    let inset: CGFloat = 10
     keyboard.isHidden = !supportsText || phase == .saving
-    let trailing: CGFloat = phase == .saving ? inset : keyboard.isHidden ? 32 : 60
-    let w = min(336, max(96, ceil(label.intrinsicContentSize.width) + inset + trailing + 8))
+    let inset: CGFloat = phase == .saving ? 4 : 32
+    let w = min(336, max(46, ceil(label.intrinsicContentSize.width) + 4) + 2 * inset)
     let cx = centerX(w)
-    let dst = NSRect(x: cx - w / 2, y: 53, width: w, height: 28)
+    let dst = NSRect(x: cx - w / 2, y: 60, width: w, height: 35)
     primaryFrame = dst
     let info =
       permissionBlocked
@@ -389,30 +399,28 @@ private final class PanelSurface: NSView {
     label.setAccessibilityHelp(info.joined(separator: "。"))
     orb.isHidden = !isVisible
     updateOrb()
-    action.symbol = permissionBlocked ? .lock : busy ? .stop : .play
-    action.isHidden = phase == .saving
-    action.isEnabled = !action.isHidden
-    let title = permissionBlocked ? "打开权限设置" : busy ? "停止 Esc" : historyTitle
-    action.setAccessibilityLabel(title)
-    action.toolTip = permissionBlocked ? title :
-      busy ? "停止操作并暂停语音 · Esc" : title + " · ⌃⌥空格\n" + notice
+    microphone.symbol = permissionBlocked ? .lock : muted ? .muted : .microphone
+    microphone.isHidden = phase == .saving
+    let title = permissionBlocked ? "打开权限设置" : muted ? "取消静音" : "静音"
+    microphone.setAccessibilityLabel(title)
+    microphone.toolTip = title
+    orb.setAccessibilityLabel(permissionBlocked ? title : busy ? "停止操作并暂停语音" : historyTitle)
     closeControl.isHidden = permissionBlocked || !hot
 
     let lineHeight = ceil(label.intrinsicContentSize.height)
-    bubble.frame = dst
-    bubble.layoutSubtreeIfNeeded()
+    controls.frame = dst
     label.frame = NSRect(
-      x: inset, y: 14 - lineHeight / 2, width: w - inset - trailing, height: lineHeight)
-    keyboard.frame = NSRect(x: w - 56, y: 0, width: 28, height: 28)
-    action.frame = NSRect(x: w - 28, y: 0, width: 28, height: 28)
+      x: inset, y: 16 - lineHeight / 2, width: w - 2 * inset, height: lineHeight)
+    keyboard.frame = NSRect(x: 0, y: 2, width: 28, height: 28)
+    microphone.frame = NSRect(x: w - 28, y: 2, width: 28, height: 28)
     orb.frame = NSRect(x: cx - 29, y: 3, width: 58, height: 58)
-    closeControl.frame = NSRect(x: dst.minX - 14, y: dst.minY - 10, width: 22, height: 22)
+    closeControl.frame = NSRect(x: orb.frame.minX - 3, y: orb.frame.minY - 2, width: 22, height: 22)
     updateItem()
   }
 
   private func updateOrb() {
     orb.setState(
-      listening: isVisible && listening, speaking: phase == .speaking, working: phase == .working,
+      listening: isVisible && listening, working: textTask,
       hovered: hot, blocked: permissionBlocked)
   }
 
@@ -434,14 +442,14 @@ private final class PanelSurface: NSView {
       b.hot = p.map { b.bounds.contains(b.convert($0, from: surface)) } ?? false
     }
     let on =
-      p.map { inside($0) || (hot && primaryFrame.insetBy(dx: -17, dy: -12).contains($0)) } ?? false
+      p.map { inside($0) || (hot && closeControl.frame.insetBy(dx: -3, dy: -3).contains($0)) || (hot && primaryFrame.insetBy(dx: -17, dy: -12).contains($0)) } ?? false
     if on == hot { return }
     hot = on
     closeControl.isHidden = permissionBlocked || !hot
     updateOrb()
   }
   fileprivate func beginDrag(with event: NSEvent) {
-    trackingStart = (NSEvent.mouseLocation, frame.origin, action.isEnabled ? action.symbol : nil)
+    trackingStart = (NSEvent.mouseLocation, frame.origin, intent)
     moved = false
   }
   fileprivate func dragPanel() {
@@ -463,8 +471,8 @@ private final class PanelSurface: NSView {
       hover(nil)
       place(on: display, animated: true)
       render()
-    } else if start.intent == action.symbol {
-      pressed(action)
+    } else if let event = start.intent, event == intent {
+      sink(event)
     }
   }
   @objc private func pressed(_ sender: NSButton) {
@@ -472,8 +480,11 @@ private final class PanelSurface: NSView {
       sink("compose")
     } else if sender === closeControl {
       collapse()
-    } else if sender === action && action.isEnabled {
-      sink(permissionBlocked ? "permissions" : busy ? "stop" : "toggle")
+    } else if sender === microphone && !microphone.isHidden {
+      if permissionBlocked { sink("permissions"); return }
+      muted.toggle()
+      sink(muted ? "mute" : "unmute")
+      render()
     }
   }
   private func collapse() {
@@ -490,6 +501,7 @@ private final class PanelSurface: NSView {
     item = tray
     updateItem()
     hover(nil)
+    transition(expanding: false)
     orb.isHidden = true
     orderOut(nil)
   }
@@ -498,7 +510,7 @@ private final class PanelSurface: NSView {
     b.image = NSImage(
       systemSymbolName: recording ? "mic.fill" : "waveform", accessibilityDescription: "显示 Terra")
     b.contentTintColor = recording ? .systemRed : nil
-    b.toolTip = recording ? "Terra 正在录音和录屏 · 点击展开" : "展开 Terra"
+    b.toolTip = muted && listening ? captureStatus : recording ? "Terra 正在录音和录屏 · 点击展开" : "展开 Terra"
   }
   @objc private func trayClicked() {
     if NSApp.currentEvent?.type == .rightMouseUp, let b = item?.button, let window = b.window {

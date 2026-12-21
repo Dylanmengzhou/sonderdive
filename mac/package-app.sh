@@ -51,6 +51,7 @@ swiftc -swift-version 5 -parse-as-library mac/Mic.swift \
 plutil -lint mac/app/Info.plist
 cp mac/app/Info.plist "$contents/Info.plist"
 swift mac/app/Icon.swift mac/app/Terra.png "$work/Terra.iconset"
+install -m 644 "$work/TerraExpanded.png" mac/app/TerraOrb.png "$contents/Resources/"
 iconutil -c icns "$work/Terra.iconset" -o "$contents/Resources/Terra.icns"
 
 cargo build --locked --release --manifest-path backend/Cargo.toml --target-dir backend/target

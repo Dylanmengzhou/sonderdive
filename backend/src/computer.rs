@@ -114,6 +114,10 @@ impl ComputerReply {
             layout: Value::Null,
         };
         if let Some(frame) = job.frame.as_deref() {
+            if frame["displays"].is_array() {
+                // Composite coordinates cannot anchor a single-display reply.
+                return reply;
+            }
             let width = frame["width"].as_u64().unwrap_or_default();
             let height = frame["height"].as_u64().unwrap_or_default();
             let focus = crate::planner::reply_focus(&job.status["focus"], width, height);
@@ -147,6 +151,24 @@ enum Signal {
     Returned(Tag, Reply),
     Summary(u64, Value),
 }
+fn switches_workspace(action: &Value) -> bool {
+    if action["op"] == "dock" {
+        return true;
+    }
+    if action["op"] != "key" {
+        return false;
+    }
+    let chord = action["key"].as_str().unwrap_or_default().to_ascii_lowercase();
+    let keys: Vec<_> = chord.split('+').map(str::trim).collect();
+    let control = keys.contains(&"ctrl") || keys.contains(&"control");
+    let system = keys.contains(&"win") || keys.contains(&"meta") || keys.contains(&"cmd") || keys.contains(&"command");
+    match keys.last().copied() {
+        Some("tab") => system || keys.contains(&"alt"),
+        Some("up" | "down" | "left" | "right") => control && (cfg!(target_os = "macos") || system),
+        _ => false,
+    }
+}
+
 struct Job {
     tag: Tag,
     lane: usize,
@@ -167,6 +189,7 @@ struct Job {
     last_focus: Option<Instant>,
     error: Option<String>,
     unknown: bool,
+    switching: bool,
 }
 impl Drop for Job {
     fn drop(&mut self) {
@@ -520,6 +543,7 @@ impl Computer {
             last_focus: None,
             error: None,
             unknown: false,
+            switching: false,
         };
         if let Some(frame) = t.jobs.values().next().and_then(|j| j.frame.clone()) {
             self.plan(t, &mut job, frame, Value::Null, true);
@@ -590,7 +614,7 @@ impl Computer {
         if !superseded.is_empty() && !j.partial {
             t.log(json!({"event":"reconcile","turn":tag.1,"superseded":superseded,"hasBaseline":baseline.is_some()}));
         }
-        let mut args = json!({"computer":true,"goal":j.goal,"partial":j.partial,"visual":visual,"localHint":t.hint,"context":&*t.context,"history":&t.history[t.history.len().saturating_sub(40)..],"audiovisual":t.audiovisual,"image":frame["jpeg"],"width":frame["width"],"height":frame["height"],"app":frame["app"],"cursor":frame["cursor"]});
+        let mut args = json!({"computer":true,"goal":j.goal,"partial":j.partial,"visual":visual,"localHint":t.hint,"context":&*t.context,"history":&t.history[t.history.len().saturating_sub(40)..],"audiovisual":t.audiovisual,"image":frame["jpeg"],"width":frame["width"],"height":frame["height"],"app":frame["app"],"cursor":frame["cursor"],"displays":frame["displays"],"workspace":frame["workspace"]});
         if let Some(a) = baseline {
             args["initial"] = a["jpeg"].clone();
         }
@@ -688,6 +712,7 @@ impl Computer {
                 t.log(merge(json!({"event":"visual_assessment"}), entry.clone()));
                 t.history.push(entry);
             }
+            Signal::Piece(_, _) if j.switching => {}
             Signal::Piece(_, a) => {
                 let mut event = json!({"event":"decision","turn":tag.1,"op":a["op"],"index":j.seen,"action":a,"partial":j.partial});
                 if j.seen == 0 {
@@ -821,6 +846,18 @@ impl Computer {
             }
         }
         let frame = j.frame.as_ref().unwrap();
+        if action["op"] == "dock" && !frame["workspace"].as_array().is_some_and(|apps| {
+            apps.iter().any(|app| app["pid"] == action["pid"])
+        }) {
+            j.error = Some("应用不在本次桌面清单中，请重新查看".into());
+            j.actions.clear();
+            return;
+        }
+        if switches_workspace(&action) {
+            j.switching = true;
+            j.actions.clear();
+            j.status = Value::Null;
+        }
         let early = !t.is_final;
         let mut record = if action["op"] == "drag" {
             let path = action["points"].as_array().unwrap();
@@ -844,7 +881,7 @@ impl Computer {
         let (tag, index) = (j.tag, j.posted);
         j.posted += 1;
         let pace = t.memory.pace();
-        let request = json!({"pid":frame["pid"],"displayID":frame["displayID"],"width":frame["width"],"height":frame["height"],"action":action,"inputPace":pace});
+        let request = json!({"pid":frame["pid"],"displayID":frame["displayID"],"width":frame["width"],"height":frame["height"],"action":action,"inputPace":pace,"displays":frame["displays"]});
         // A provisional transcript can still be corrected after a reversible
         // gesture. Only a committed plan for the final goal can retire a report.
         #[cfg(target_os = "macos")]
@@ -858,7 +895,7 @@ impl Computer {
         let ms = t.elapsed();
         t.first.get_or_insert(ms);
         self.dialog.sync(t);
-        t.log(json!({"event":"dispatch","turn":turn,"index":index,"app":app,"op":action["op"],"action":action,"inputPace":pace,"duringSpeech":early,"speechLeadMs":t.voice_end.map(|end|end-ms)}));
+        t.log(json!({"event":"dispatch","turn":turn,"index":index,"app":app,"op":action["op"],"action":action,"inputPace":pace,"displays":request["displays"],"duringSpeech":early,"speechLeadMs":t.voice_end.map(|end|end-ms)}));
         self.posting = Some(tag);
         let reply = self.bridge.request("computer", request);
         let tx = self.tx.clone();
@@ -918,7 +955,7 @@ impl Computer {
         t.failures = 0;
         if j.posted > 0 {
             if !j.partial || j.version != t.version || !t.memory.needs_change() {
-                t.schedule(SETTLE);
+                t.schedule(if j.switching { 550 } else { SETTLE });
             }
         } else if j.version != t.version {
             t.schedule(0);

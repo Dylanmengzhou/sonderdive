@@ -9,7 +9,106 @@ private func integer(_ value: Any?) throws -> Int {
   return number
 }
 
+@MainActor enum ComputerWorkspace {
+  static func inventory() -> [Obj] {
+    let windows = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [Obj] ?? []
+    var groups: [pid_t: [Obj]] = [:]
+    for window in windows {
+      guard window[kCGWindowLayer as String] as? Int == 0,
+        let pid = window[kCGWindowOwnerPID as String] as? pid_t,
+        let rect = window[kCGWindowBounds as String] as? [String: NSNumber],
+        let width = rect["Width"], let height = rect["Height"],
+        width.intValue >= 40, height.intValue >= 30 else { continue }
+      let title = window[kCGWindowName as String] as? String ?? ""
+      groups[pid, default: []].append([
+        "title": String(title.prefix(100)),
+        "onScreen": window[kCGWindowIsOnscreen as String] as? Bool ?? false
+      ])
+    }
+    return NSWorkspace.shared.runningApplications.filter {
+      $0.activationPolicy == .regular && !$0.isTerminated && $0.processIdentifier != getpid()
+    }.prefix(80).map { app in
+      ["pid": app.processIdentifier, "app": app.localizedName ?? "", "hidden": app.isHidden,
+       "windows": Array((groups[app.processIdentifier] ?? []).prefix(12))]
+    }
+  }
+
+  static func dockIcon(_ pid: pid_t) throws -> AXUIElement {
+    guard let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy == .regular,
+      let url = app.bundleURL, !app.isTerminated,
+      let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first
+    else { throw Issue("应用已退出或程序坞不可用，请重新查看桌面") }
+    let root = AXUIElementCreateApplication(dock.processIdentifier)
+    AXUIElementSetMessagingTimeout(root, 0.25)
+    func attribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+      var value: CFTypeRef?
+      guard AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success else { return nil }
+      return value
+    }
+    let deadline = ProcessInfo.processInfo.systemUptime + 0.7
+    for list in attribute(root, kAXChildrenAttribute) as? [AXUIElement] ?? [] {
+      for icon in attribute(list, kAXChildrenAttribute) as? [AXUIElement] ?? [] {
+        if ProcessInfo.processInfo.systemUptime > deadline { throw Issue("程序坞响应超时") }
+        guard let link = attribute(icon, kAXURLAttribute) as? URL,
+          link.standardizedFileURL.path == url.standardizedFileURL.path,
+          !app.isTerminated else { continue }
+        return icon
+      }
+    }
+    throw Issue("未找到对应的程序坞图标，请使用调度中心或应用切换器")
+  }
+  static func pressDock(_ pid: pid_t) throws {
+    let icon = try dockIcon(pid)
+    guard AXUIElementPerformAction(icon, kAXPressAction as CFString) == .success else {
+      throw Issue("程序坞未确认切换，请检查窗口或使用调度中心")
+    }
+  }
+
+  static func ownDockCenter() -> NSPoint? {
+    guard AXIsProcessTrusted(), let icon = try? dockIcon(getpid()),
+      let primary = NSScreen.screens.first else { return nil }
+    func value(_ key: String) -> AXValue? {
+      var result: CFTypeRef?
+      guard AXUIElementCopyAttributeValue(icon, key as CFString, &result) == .success,
+        let result, CFGetTypeID(result) == AXValueGetTypeID() else { return nil }
+      return (result as! AXValue)
+    }
+    var p = CGPoint.zero, size = CGSize.zero
+    guard let position = value(kAXPositionAttribute), let extent = value(kAXSizeAttribute),
+      AXValueGetValue(position, .cgPoint, &p), AXValueGetValue(extent, .cgSize, &size),
+      size.width > 0, size.height > 0 else { return nil }
+    return NSPoint(x: p.x + size.width / 2, y: primary.frame.maxY - p.y - size.height / 2)
+  }
+
+}
+
+struct DisplayTile {
+  let id: CGDirectDisplayID
+  let image: CGRect
+  let desktop: CGRect
+
+  init(_ item: Obj) throws {
+    guard let display = CGDirectDisplayID(exactly: try integer(item["id"])),
+      let pixels = item["image"] as? [NSNumber], pixels.count == 4,
+      let bounds = item["desktop"] as? [NSNumber], bounds.count == 4
+    else { throw Issue("无效的多屏布局") }
+    id = display
+    image = CGRect(x: pixels[0].doubleValue, y: pixels[1].doubleValue,
+      width: pixels[2].doubleValue, height: pixels[3].doubleValue)
+    desktop = CGRect(x: bounds[0].doubleValue, y: bounds[1].doubleValue,
+      width: bounds[2].doubleValue, height: bounds[3].doubleValue)
+    guard image.width > 0, image.height > 0, desktop.width > 0, desktop.height > 0
+    else { throw Issue("无效的屏幕尺寸") }
+  }
+  func convert(_ point: CGPoint) -> CGPoint? {
+    guard image.contains(point) else { return nil }
+    return CGPoint(x: desktop.minX + (point.x - image.minX) * desktop.width / image.width,
+                   y: desktop.minY + (point.y - image.minY) * desktop.height / image.height)
+  }
+}
+
 private struct ComputerScreen {
+  let tiles: [DisplayTile]
   let id: CGDirectDisplayID
   let bounds: CGRect
   let width, height: Int
@@ -19,6 +118,12 @@ private struct ComputerScreen {
     guard let display = CGDirectDisplayID(exactly: try integer(request["displayID"])),
       CGDisplayIsActive(display) != 0
     else { throw Issue("显示器已断开") }
+    if let raw = request["displays"], !(raw is NSNull) {
+      guard let layout = raw as? [Obj], !layout.isEmpty else { throw Issue("缺少多屏坐标") }
+      tiles = try layout.map(DisplayTile.init)
+    } else {
+      tiles = []
+    }
     id = display
     bounds = CGDisplayBounds(display)
     width = try integer(request["width"])
@@ -35,6 +140,12 @@ private struct ComputerScreen {
     guard (0..<width).contains(x), (0..<height).contains(y) else {
       throw Issue("鼠标坐标超出画面")
     }
+    if !tiles.isEmpty {
+      for tile in tiles {
+        if let point = tile.convert(CGPoint(x: x, y: y)) { return point }
+      }
+      throw Issue("落点在屏幕间隙，请重新观察")
+    }
     let location = CGPoint(
       x: bounds.minX + CGFloat(x) * bounds.width / CGFloat(width),
       y: bounds.minY + CGFloat(y) * bounds.height / CGFloat(height))
@@ -43,7 +154,8 @@ private struct ComputerScreen {
   }
 
   @MainActor func check() throws {
-    guard CGDisplayIsActive(id) != 0, CGDisplayBounds(id) == bounds,
+    guard tiles.allSatisfy({ CGDisplayIsActive($0.id) != 0 && CGDisplayBounds($0.id) == $0.desktop }),
+      CGDisplayIsActive(id) != 0, CGDisplayBounds(id) == bounds,
       Int(try foreground().processIdentifier) == pid
     else { throw Issue("显示器或前台应用已切换，请重新观察") }
   }
@@ -337,6 +449,10 @@ private struct ComputerKey {
   func run(_ action: Obj) async throws {
     try check()
     switch action["op"] as? String {
+    case "dock":
+      guard let pid = pid_t(exactly: try integer(action["pid"])), pid > 0 else { throw Issue("无效应用") }
+      try ComputerWorkspace.pressDock(pid)
+      events += 1
     case "drag":
       try await drag(action)
     case "key":
