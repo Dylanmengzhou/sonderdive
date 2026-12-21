@@ -7,7 +7,8 @@ use serde::{
     de::{self, MapAccess, Visitor},
 };
 use serde_json::{Map, Value, json};
-use std::{collections::HashMap, fmt};
+use std::{collections::HashMap, fmt, time::Duration};
+use tokio::{sync::watch, time::Instant};
 
 const MAX_BYTES: usize = 1024 * 1024;
 
@@ -159,6 +160,8 @@ type Emit<'a> = dyn Fn(Value) + Send + Sync + 'a;
 pub(super) struct Stream<'a> {
     emit: &'a Emit<'a>,
     started: std::time::Instant,
+    last_output: watch::Sender<Instant>,
+    reasoning_sequence: Option<u64>,
     pub(super) first_text_ms: Option<u128>,
     decoder: Decoder,
     sequences: HashMap<u64, String>,
@@ -172,6 +175,8 @@ impl<'a> Stream<'a> {
             emit,
             decoder: Decoder::new(shape),
             started: std::time::Instant::now(),
+            last_output: watch::Sender::new(Instant::now()),
+            reasoning_sequence: None,
             first_text_ms: None,
             sequences: HashMap::new(),
             sent: Vec::new(),
@@ -179,10 +184,41 @@ impl<'a> Stream<'a> {
         }
     }
     pub fn restart(&mut self) {
-        // Count time spent on a failed transport, but discard its uncommitted output.
-        let started = self.started;
-        *self = Self::new(self.decoder.shape, self.emit);
-        self.started = started;
+        // A transport retry discards uncommitted output but preserves both clocks.
+        *self = Self {
+            started: self.started,
+            last_output: self.last_output.clone(),
+            ..Self::new(self.decoder.shape, self.emit)
+        };
+    }
+
+    // One timer per request. Read the latest timestamp when it wakes instead
+    // of allocating a timer for every token. Pings and SSE comments don't count.
+    pub fn idle_timeout(&self, budget: Duration) -> impl Future<Output = ()> + use<> {
+        let last = self.last_output.subscribe();
+        async move {
+            loop {
+                let deadline = *last.borrow() + budget;
+                if Instant::now() >= deadline {
+                    return;
+                }
+                tokio::time::sleep_until(deadline).await;
+            }
+        }
+    }
+
+    // Track liveness without retaining, emitting or interpreting reasoning.
+    pub fn reasoning_delta(&mut self, text: &Value, sequence: Option<u64>) {
+        if text.as_str().is_none_or(|s| s.trim().is_empty()) {
+            return;
+        }
+        if let Some(seq) = sequence {
+            if self.reasoning_sequence.is_some_and(|last| seq <= last) {
+                return;
+            }
+            self.reasoning_sequence = Some(seq);
+        }
+        self.last_output.send_replace(Instant::now());
     }
 
     pub fn committed(&self) -> bool {
@@ -206,6 +242,9 @@ impl<'a> Stream<'a> {
         }
         if self.first_text_ms.is_none() && !delta.is_empty() {
             self.first_text_ms = Some(self.started.elapsed().as_millis());
+        }
+        if !delta.trim().is_empty() {
+            self.last_output.send_replace(Instant::now());
         }
         self.decoder.push(delta, |item, terminal| {
             if terminal {

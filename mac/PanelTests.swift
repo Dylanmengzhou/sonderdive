@@ -17,7 +17,10 @@ enum PanelTests {
 
   private static func checkPanel() async {
     var events = [String]()
-    let panel = VoicePanel(supportsText: true) { events.append($0) }
+    let suite = "terra.panel.tests.\(UUID().uuidString)"
+    let defaults = UserDefaults(suiteName: suite)!
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let panel = VoicePanel(supportsText: true, defaults: defaults) { events.append($0) }
     let surface = panel.contentView!
     func update(_ phase: String, _ text: String = "", live: Bool = true, caption: String = "") {
       panel.update([
@@ -87,12 +90,14 @@ enum PanelTests {
     precondition(events.isEmpty)
     update("ready", live: false)
     await settle("ready")
-    func checkMagnification() {
+    @discardableResult func checkMagnification() -> CALayer? {
       let orb = panel.orb
-      guard let lens = orb.layer?.sublayers?.first(where: { $0.name == "TerraWaterLens" }) else {
+      let lenses = orb.layer?.sublayers?.filter { $0.name == "TerraWaterLens" } ?? []
+      guard let lens = lenses.first else {
         precondition(!CommandLine.arguments.contains("--require-lens"), "Missing system lens")
-        return
+        return nil
       }
+      precondition(lenses.count == 1 && orb.alphaValue == 1)
       precondition(lens.position == NSPoint(x: orb.bounds.midX, y: orb.bounds.midY))
       precondition(!lens.isHidden && lens.cornerRadius == lens.bounds.width / 2)
       let filter = lens.filters!.first as! NSObject
@@ -101,14 +106,37 @@ enum PanelTests {
       let mid = mask.width / 2
       let left = pixels.colorAt(x: mid - 12, y: mid)!
       let right = pixels.colorAt(x: mid + 12, y: mid)!
+      let top = pixels.colorAt(x: mid, y: mid - 12)!
+      let bottom = pixels.colorAt(x: mid, y: mid + 12)!
       let edge = pixels.colorAt(x: mask.width - 1, y: mid)!
       let amount = filter.value(forKey: "inputAmount") as! NSNumber
-      precondition(amount.doubleValue < 0 && left.redComponent < 0.5 && right.redComponent > 0.5)
+      let strength = -amount.doubleValue / lens.bounds.width
+      let x = (right.redComponent - left.redComponent) * CGFloat(mask.width) / 24
+      let y = (top.greenComponent - bottom.greenComponent) * CGFloat(mask.height) / 24
+      for slope in [x, y] {
+        precondition((1.86...2.14).contains(1 / (1 - strength * slope)), "Expected 2× central lens")
+      }
       precondition(left.blueComponent > 0.95 && edge.blueComponent < 0.12)
+      return lens
+    }
+    func changeSpace() {
+      let old = checkMagnification()
+      NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+      let current = checkMagnification()
+      if let old {
+        precondition(current != nil && current !== old && old.superlayer == nil,
+          "Space change left a stale backdrop")
+      }
     }
     checkMagnification()
     let renderer = panel.orb.subviews.compactMap { $0 as? WKWebView }.first!
-    let rendered = try? await renderer.evaluateJavaScript("typeof window.waterState === 'function' && gl.getError() === 0")
+    // WebKit's GPU process may start after the panel has finished animating.
+    let deadline = ContinuousClock.now + .seconds(5)
+    while (try? await renderer.evaluateJavaScript("typeof window.waterState === 'function'")) as? Bool != true {
+      precondition(ContinuousClock.now < deadline, "water renderer did not initialize")
+      try? await Task.sleep(for: .milliseconds(50))
+    }
+    let rendered = try? await renderer.evaluateJavaScript("gl.getError() === 0")
     precondition(rendered as? Bool == true, "water shader failed")
     precondition(panel.isVisible && !panel.canBecomeKey && !panel.canBecomeMain)
     precondition(textFields(surface).map(\.stringValue) == ["开始聆听"])
@@ -140,7 +168,7 @@ enum PanelTests {
     }
     // The live desktop must remain visible through the shader on every frame.
     for _ in 0..<2 {
-      NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
+      changeSpace()
       let before = await uniform("t") as! Double
       try? await Task.sleep(for:.milliseconds(180))
       let after = await uniform("t") as! Double
@@ -151,11 +179,11 @@ enum PanelTests {
           const rgba=new Uint8Array(32*32*4);
           gl.readPixels(80,80,32,32,gl.RGBA,gl.UNSIGNED_BYTE,rgba);
           let count=0;
-          for(let i=3;i<rgba.length;i+=4)if(rgba[i]>0 && rgba[i]<128)count++;
+          for(let i=3;i<rgba.length;i+=4)if(rgba[i]<26)count++;
           return count;
         })()
         """) as! Int
-      precondition(transmitting > 750, "Water obscures the desktop")
+      precondition(transmitting > 950, "Water obscures the desktop")
     }
     for _ in 0..<8 {
       panel.audioLevel(SIMD3(0.018, 0.006, 0.002))
@@ -223,7 +251,7 @@ enum PanelTests {
     precondition(events == ["stop"])
     precondition(panel.reply.isVisible)
     await settle("paused")
-    checkMagnification()
+    changeSpace()
     let frozen = await uniform("t") as! Double
     panel.audioLevel(SIMD3(repeating: 0.2))
     try? await Task.sleep(for: .milliseconds(220))
@@ -238,7 +266,7 @@ enum PanelTests {
         return pixel[3];
       })()
       """)
-    precondition((48...85).contains(alpha as? Int ?? -1), "resting sphere needs contrast and transmission")
+    precondition((0...10).contains(alpha as? Int ?? -1), "resting sphere needs a clear centre")
     let menu = panel.options()
     let size = menu.size
     precondition(menu.items.first?.title.contains("已记住") == true)
@@ -266,7 +294,76 @@ enum PanelTests {
     for action in ["models", "logs", "replay", "reset", "quit"] { select(action) }
     precondition(events == ["stop", "toggle", "models", "logs", "replay", "reset", "quit"])
     precondition(!panel.reply.hasHistory && !menuItem("replies").isEnabled)
+    let beforeDrag = events
+    let visible = panel.screen!.visibleFrame
+    func drag(to target: NSPoint, byLabel: Bool = false) {
+      let from = panel.orbCenter
+      let label = textFields(surface).first!
+      let handle = byLabel ? label.convert(label.bounds, to: surface) : panel.orb.frame
+      let down = event(.leftMouseDown, x: handle.midX, y: handle.midY)
+      precondition(surface.hitTest(down.locationInWindow) === surface)
+      let start = panel.convertPoint(toScreen: down.locationInWindow)
+      surface.mouseDown(with: down)
+      func step(_ type: NSEvent.EventType, _ fraction: CGFloat) -> NSEvent {
+        let point = NSPoint(x: start.x + fraction * (target.x - from.x),
+                            y: start.y + fraction * (target.y - from.y))
+        let local = panel.convertPoint(fromScreen: point)
+        return event(type, x: local.x, y: surface.bounds.height - local.y)
+      }
+      surface.mouseDragged(with: step(.leftMouseDragged, 0.5))
+      surface.mouseDragged(with: step(.leftMouseDragged, 1))
+      surface.mouseUp(with: step(.leftMouseUp, 1))
+      precondition(events == beforeDrag && !panel.isKeyWindow)
+    }
+    let middle = NSPoint(x: round(visible.midX - 79), y: round(visible.midY + 54))
+    drag(to: middle)
+    precondition(panel.orbCenter == middle)
+    update("working", caption: sentence)
+    precondition(panel.orbCenter == middle)
+    panel.toggleFromDock()
+    panel.toggleFromDock()
+    changeSpace()
+    precondition(panel.orbCenter == middle)
+    precondition(panel.makeRoom(at: middle) && !panel.frame.contains(middle))
+    update("result", live: false)
+    precondition(panel.orbCenter == middle)
+    update("working")
+    precondition(panel.makeRoom(at: middle))
+    let low = NSPoint(x: round(visible.midX + 85), y: visible.minY + 120)
+    drag(to: low, byLabel: true)
+    update("paused", live: false)
+    precondition(panel.orbCenter == low)
+    for edge in [visible.minX + 1, visible.maxX - 1] {
+      drag(to: NSPoint(x: edge, y: visible.minY + 1))
+      let center = panel.orbCenter
+      precondition(abs(center.x - edge) <= 32 && panel.frame.minY == visible.minY)
+      update("working", caption: sentence)
+      let controls = textFields(surface).first!.superview!
+      precondition(visible.contains(panel.frame) && surface.bounds.contains(controls.frame))
+      precondition(panel.orbCenter == center)
+      for button in controls.subviews.compactMap({ $0 as? NSButton }) {
+        let rect = button.convert(button.bounds, to: surface)
+        precondition(surface.hitTest(event(.leftMouseDown, x: rect.midX, y: rect.midY).locationInWindow) === button)
+      }
+      update("paused", live: false)
+      precondition(panel.orbCenter == center)
+    }
+    let saved = panel.orbCenter
+    NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: NSApp)
+    precondition(panel.orbCenter == saved && panel.makeRoom(at: saved))
+    let reopened = VoicePanel(defaults: defaults) { _ in preconditionFailure() }
+    precondition(reopened.orbCenter == saved, "Automatic avoidance overwrote the user's placement")
+    reopened.orderOut(nil)
+    for bounds in [NSRect(x: -1440, y: -218, width: 1440, height: 800),
+                   NSRect(x: 300, y: 1100, width: 1200, height: 710)] {
+      let chosen = NSPoint(x: bounds.minX + 57, y: bounds.midY + 18)
+      let location = PanelPosition(center: chosen, in: bounds)
+      let layout = location.layout(in: bounds)
+      precondition(layout.origin.x + layout.orbX == chosen.x && layout.origin.y + 68 == chosen.y)
+      let fallback = location.layout(in: visible)
+      precondition(visible.contains(NSRect(origin: fallback.origin, size: PanelPosition.size)))
+    }
     panel.orderOut(nil)
-    print("Panel passed: orb and status in all states, voice actions, permissions, menus, collapse and restore")
+    print("Panel passed: orb, controls, free drag, edges, screen changes, avoidance and restoration")
   }
 }

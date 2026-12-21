@@ -48,8 +48,6 @@ struct Snapshot {
     pixels: Arc<Vec<u8>>,
     jpeg: Arc<str>,
     turn: u64,
-    attempts: Vec<Value>,
-    departure: Option<Value>,
 }
 fn decode(encoded: &str, full: Rect) -> Option<Vec<u8>> {
     let bytes = STANDARD.decode(encoded).ok()?;
@@ -230,7 +228,7 @@ pub struct Memory {
     region: Option<Rect>,
     reason: Value,
     returns: u32,
-    fresh: u32,
+    undecoded: Option<(Value, Arc<str>)>,
     feedback: Value,
     pace: f64,
 }
@@ -249,16 +247,6 @@ impl Memory {
     pub fn needs_change(&self) -> bool {
         self.feedback["needsChange"] == true
     }
-    pub fn stalled(&self) -> bool {
-        self.needs_change() && self.returns >= 2
-    }
-    pub fn repeats(&self, action: &Value) -> bool {
-        self.stalled()
-            && self
-                .current
-                .as_ref()
-                .is_some_and(|s| s.attempts.iter().filter(|a| *a == action).count() >= 2)
-    }
     pub fn observe(&mut self, frame: &Value, inputs: &[Value], turn: u64) -> Observation {
         let view = json!([
             frame["pid"],
@@ -275,7 +263,15 @@ impl Memory {
         };
         let jpeg = frame["jpeg"].as_str().unwrap_or("");
         let previous = self.current.take().filter(|s| s.view == view);
-        let changed = previous.as_ref().is_none_or(|s| &*s.jpeg != jpeg);
+        let changed = previous.as_ref().map_or_else(
+            || {
+                !self
+                    .undecoded
+                    .as_ref()
+                    .is_some_and(|(v, last)| *v == view && &**last == jpeg)
+            },
+            |s| &*s.jpeg != jpeg,
+        );
         let fallback = Observation {
             changed,
             progress: changed,
@@ -287,19 +283,21 @@ impl Memory {
             .map(|s| s.pixels.clone())
             .or_else(|| decode(jpeg, full).map(Arc::new));
         let Some(pixels) = pixels else {
-            *self = Self::default();
+            // An unsupported image can still be byte-for-byte identical.
+            *self = Self {
+                undecoded: Some((view, jpeg.into())),
+                ..Default::default()
+            };
             return fallback;
         };
-        let mut next = Snapshot {
+        let next = Snapshot {
             view,
             pixels,
             full,
             jpeg: jpeg.into(),
             turn,
-            departure: None,
-            attempts: vec![],
         };
-        let Some(mut before) = previous else {
+        let Some(before) = previous else {
             *self = Self {
                 current: Some(next.clone()),
                 best: Some(next),
@@ -309,18 +307,21 @@ impl Memory {
         };
         let pair = Compare::between(&before, &next);
         if inputs.is_empty() {
-            if changed
-                && !self.feedback.is_null()
-                && let diff = pair.diff(self.region.unwrap_or(full))
-                && diff.bounds.is_some()
-            {
-                self.feedback["currentTurn"] = json!(turn);
-                self.feedback["changed"] = json!(true);
-                self.feedback["changedPixels"] = json!(diff.count);
-                self.feedback["needsChange"] = json!(false);
-                self.feedback["returnedTo"] = Value::Null;
-            } else {
-                next.attempts = before.attempts;
+            // Ignore timestamp changes, JPEG noise and blinking outside the
+            // working area. A loaded page or other new evidence ends a wait.
+            let diff = changed.then(|| pair.diff(self.region.unwrap_or(full)));
+            let visible = diff.as_ref().is_some_and(|d| d.bounds.is_some());
+            if visible {
+                self.returns = 0;
+                self.alternative = None;
+                if !self.feedback.is_null() {
+                    self.feedback["currentTurn"] = json!(turn);
+                    self.feedback["changed"] = json!(true);
+                    self.feedback["changedPixels"] = json!(diff.unwrap().count);
+                    self.feedback["needsChange"] = json!(false);
+                    self.feedback["returnedTo"] = Value::Null;
+                    self.feedback["repeats"] = json!(0);
+                }
             }
             self.current = Some(if changed {
                 next
@@ -330,7 +331,11 @@ impl Memory {
                     ..next
                 }
             });
-            return fallback;
+            return Observation {
+                changed: visible,
+                progress: visible,
+                feedback: Value::Null,
+            };
         }
         let paths = pair.paths(inputs);
         let region = if let Some((r, ..)) = paths {
@@ -350,7 +355,6 @@ impl Memory {
             }
         };
         let diff = pair.diff(region);
-        before.departure = Some(inputs[0].clone());
         let changed = diff.bounds.is_some();
         let prior = if !changed {
             Some(&before)
@@ -361,23 +365,15 @@ impl Memory {
             })
         };
         let returned = prior.map(|s| s.turn);
-        if let Some(prior) = prior {
-            next.attempts = prior.attempts.clone();
-            next.attempts.extend(prior.departure.clone());
-            if next.attempts.len() > 6 {
-                next.attempts.remove(0);
-            }
+        if returned.is_some() {
             self.returns += 1;
-            self.fresh = 0;
             if changed {
                 self.alternative = Some(before.clone());
             }
         } else {
-            self.fresh += 1;
-            if self.fresh >= 3 {
-                self.returns = 0;
-                self.alternative = None;
-            }
+            // One genuinely new result is sufficient, even after an undo.
+            self.returns = 0;
+            self.alternative = None;
         }
         self.feedback = json!({"region":region,"changed":changed,"changedPixels":diff.count,"previousTurn":before.turn,"referenceTurn":self.best.as_ref().map(|b|b.turn),"currentTurn":turn,"returnedTo":returned,"repeats":self.returns,"needsChange":returned.is_some(),"retained":self.reason});
         if let Some((_, hit, weak, count)) = paths {
@@ -403,7 +399,7 @@ impl Memory {
         self.current = Some(next);
         Observation {
             changed,
-            progress: changed && self.returns == 0,
+            progress: changed && returned.is_none(),
             feedback: self.feedback.clone(),
         }
     }
@@ -467,8 +463,11 @@ mod tests {
         assert_ne!(e["detail"]["jpeg"], e["reference"]["jpeg"]);
         m.observe(&panel(100, 1), std::slice::from_ref(&drag), 4);
         m.observe(&panel(34, 1), &[key], 5);
-        assert!(m.repeats(&drag));
-        m.observe(&panel(34, 2), &[], 6);
-        assert!(m.evidence().is_null() && !m.repeats(&drag));
+        assert!(m.needs_change());
+        let novel = m.observe(&panel(80, 1), &[drag], 6);
+        assert!(novel.progress && !m.needs_change());
+        assert_eq!(novel.feedback["repeats"], 0);
+        m.observe(&panel(34, 2), &[], 7);
+        assert!(m.evidence().is_null() && !m.needs_change());
     }
 }

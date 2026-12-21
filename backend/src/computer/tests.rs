@@ -41,6 +41,13 @@ fn rig(
     plan: impl Fn(usize, &Value) -> Vec<Value> + Send + Sync + 'static,
     native: impl Fn(&Value) -> Value + Send + 'static,
 ) -> Rig {
+    rig_with_frames(plan, native, frame)
+}
+fn rig_with_frames(
+    plan: impl Fn(usize, &Value) -> Vec<Value> + Send + Sync + 'static,
+    native: impl Fn(&Value) -> Value + Send + 'static,
+    capture: impl Fn(u64) -> Value + Send + 'static,
+) -> Rig {
     let dir = tempfile::tempdir().unwrap();
     let log = Log::new(dir.path().into(), vec![], mpsc::unbounded_channel().0).unwrap();
     let calls = Records::default();
@@ -57,15 +64,18 @@ fn rig(
     let bridge = Bridge::mock({
         let requests = requests.clone();
         let seq = std::cell::Cell::new(0);
+        let target = std::cell::Cell::new(None);
         move |request| {
             requests.lock().unwrap().push(request.clone());
             match request["op"].as_str().unwrap() {
                 "computerFrame" => {
                     seq.set(seq.get() + 1);
-                    frame(seq.get())
+                    let result = capture(seq.get());
+                    target.set(result["pid"].as_u64());
+                    result
                 }
                 "computer" => {
-                    assert_eq!(request["pid"], 14);
+                    assert_eq!(request["pid"].as_u64(), Some(target.get().unwrap()));
                     assert_eq!(request["displayID"], 1);
                     native(&request)
                 }
@@ -126,6 +136,16 @@ impl Rig {
         job.task.take().unwrap().abort();
         job.tag
     }
+    // Advance only a suspended planner. Frame preparation uses blocking
+    // workers and should not race the runtime's automatic timer advancement.
+    async fn pending_for(&mut self, seconds: u64) {
+        assert!(self.c.deadline().is_none());
+        tokio::time::pause();
+        let step = timeout(Duration::from_secs(seconds), self.c.step()).await;
+        tokio::time::resume();
+        assert!(step.is_err(), "a pending planner was interrupted: {step:?}");
+        assert!(self.c.active());
+    }
     fn emit(&self, s: Signal) {
         self.c.tx.send(s).unwrap();
     }
@@ -154,6 +174,16 @@ impl Rig {
             .iter()
             .filter(|v| v["op"] == "computer")
             .map(|v| v["action"].clone())
+            .collect()
+    }
+    #[cfg(target_os = "macos")]
+    fn focus_requests(&self) -> Vec<Value> {
+        self.native
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|v| v["op"] == "computerFrame")
+            .map(|v| v["focus"].clone())
             .collect()
     }
     #[cfg(target_os = "macos")]
@@ -418,6 +448,160 @@ async fn manual_takeover_disarms_pending_keys_but_keeps_next_context() {
     assert_eq!(plans[1]["context"][1]["boundary"], "manual");
 }
 
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn desktop_uses_confirmed_dock_target_then_fresh_finder_observation() {
+    let mut r = rig_with_frames(
+        |_, _| vec![done()],
+        ack,
+        |seq| {
+            if seq == 1 {
+                merge(frame(seq), json!({"workspace":[{"pid":751,"app":"访达"}]}))
+            } else {
+                merge(
+                    frame(seq),
+                    json!({"pid":751,"app":"访达","bundle":"com.apple.finder"}),
+                )
+            }
+        },
+    );
+    r.partial("查看桌面文件");
+    let tag = r.hold(1).await;
+    let dock = json!({"op":"dock","pid":751});
+    r.emit(Signal::Piece(tag, dock.clone()));
+    r.emit(Signal::Piece(tag, key()));
+    r.until(|c| c.current.as_ref().unwrap().pending_focus.is_some())
+        .await;
+    assert_eq!(
+        r.c.current.as_ref().unwrap().frame_options(),
+        json!({"focus":{"kind":"dock","pid":751,"partial":true}})
+    );
+    r.confirm("查看桌面文件");
+    r.close_stream(tag);
+    let tag = r.hold(2).await;
+    let open_desktop = json!({"op":"key","key":"shift+cmd+d"});
+    r.emit(Signal::Piece(tag, open_desktop.clone()));
+    r.emit(Signal::Piece(tag, key()));
+    r.close_stream(tag);
+    assert_eq!(r.finish().await, "已核对结果");
+    assert_eq!(r.actions(), vec![dock, open_desktop]);
+    assert_eq!(
+        r.focus_requests(),
+        vec![
+            Value::Null,
+            json!({"kind":"dock","pid":751}),
+            json!({"kind":"desktop"}),
+        ]
+    );
+    assert_eq!(r.plans()[0]["app"], "访达");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn only_workspace_shortcuts_end_a_keyboard_batch() {
+    let change = |chord| workspace_change(&json!({"op":"key","key":chord}), &frame(1));
+    for key in ["F11", "cmd+f3"] {
+        assert_eq!(change(key), Some(json!({"kind":"desktop"})));
+    }
+    for key in ["cmd+tab", "ctrl+left"] {
+        assert_eq!(change(key), Some(json!({"kind":"switch"})));
+    }
+    for key in ["q", "cmd+shift+q", "cmd+shift+d", "alt+f11"] {
+        assert_eq!(change(key), None);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn quit_retries_only_observation_and_never_quits_the_next_app() {
+    let quit = json!({"op":"key","key":"Command + Q"});
+    let expected = quit.clone();
+    let mut r = rig_with_frames(
+        move |n, _| match n {
+            0 => vec![quit.clone(), key()],
+            1 => vec![json!({"op":"wait"})],
+            2 => vec![quit.clone()],
+            _ => vec![done()],
+        },
+        ack,
+        |seq| match seq {
+            1 => frame(seq),
+            2 => json!({"error":"请先切到目标应用"}),
+            3 => merge(frame(seq), json!({"quitTargetRunning":true})),
+            4 => merge(
+                frame(seq),
+                json!({"pid":751,"app":"访达","quitTargetRunning":false}),
+            ),
+            _ => merge(frame(seq), json!({"pid":751,"app":"访达"})),
+        },
+    );
+    r.confirm("退出 Demo");
+    assert_eq!(r.finish().await, "已核对结果");
+    assert_eq!(r.actions(), vec![expected]);
+    assert_eq!(
+        r.focus_requests(),
+        vec![
+            json!({"kind":"resume"}),
+            json!({"kind":"quit","pid":14}),
+            json!({"kind":"quit","pid":14}),
+            json!({"kind":"quit","pid":14}),
+            json!({"kind":"resume"}),
+        ]
+    );
+    let plans = r.plans();
+    assert_eq!(plans[1]["app"], "Demo");
+    assert_eq!(
+        plans[1]["history"].as_array().unwrap().last().unwrap()["quitTargetRunning"],
+        true
+    );
+    assert_eq!(plans[2]["app"], "访达");
+    assert!(
+        plans[2]["history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["observed"] == true
+                && e["quitPid"] == 14
+                && e["quitTargetRunning"] == false)
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn failed_switch_receipt_does_not_authorize_reactivation() {
+    let mut r = rig(
+        |n, _| {
+            if n == 0 {
+                vec![json!({"op":"key","key":"cmd+q"})]
+            } else {
+                vec![done()]
+            }
+        },
+        |_| json!({"ok":false,"posted":false,"reason":"前台应用已变化"}),
+    );
+    r.confirm("退出 Demo");
+    r.finish().await;
+    assert_eq!(r.focus_requests(), vec![json!({"kind":"resume"}); 2]);
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn cancelling_an_observation_stops_focus_recovery_before_the_next_task() {
+    let mut r = rig(|_, _| vec![done()], ack);
+    r.confirm("切到访达");
+    r.until(|c| !c.current.as_ref().unwrap().jobs.is_empty())
+        .await;
+    r.c.cancel("manual");
+    r.c.begin(2);
+    r.confirm("继续");
+    r.finish().await;
+    let requests = r.native.lock().unwrap();
+    assert_eq!(requests[0]["op"], "computerFrame");
+    assert_eq!(requests[1]["op"], "cancelComputer");
+    assert_eq!(requests[2]["op"], "computerFrame");
+    assert_eq!(requests.len(), 3);
+}
+
 #[tokio::test]
 async fn false_speech_alarm_resumes_old_goal_and_discards_late_batch() {
     let mut r = rig(|_, _| vec![done()], ack);
@@ -441,7 +625,7 @@ async fn false_speech_alarm_resumes_old_goal_and_discards_late_batch() {
 async fn unknown_native_result_is_never_replayed() {
     let mut r = rig(
         |_, _| vec![drag(), key()],
-        |_| json!({"error":"Mac 操作超时"}),
+        |_| json!({"error":"本机操作超时"}),
     );
     r.confirm("移动");
     assert!(r.finish().await.starts_with("已停下"));
@@ -649,12 +833,235 @@ async fn uncorrected_visual_error_requires_fresh_evidence_before_done() {
 }
 
 #[tokio::test]
-async fn no_progress_expires_a_hung_planner_and_rejects_late_actions() {
+async fn ordinary_and_deep_planners_outlive_the_old_progress_deadlines() {
+    for (effort, seconds) in [("medium", 36), ("high", 126)] {
+        let mut r = rig(|_, _| vec![done()], ack);
+        let profile = Arc::new(
+            Profile::parse(json!({
+                "provider":"openai","baseUrl":"https://fixture.invalid/v1",
+                "model":"mock","apiKey":"fixture","effort":effort
+            }))
+            .unwrap(),
+        );
+        for planner in &mut r.c.planners {
+            planner.profile = profile.clone();
+        }
+        r.confirm("继续编辑");
+        let tag = r.hold(1).await;
+        r.pending_for(seconds).await;
+        r.emit(Signal::Piece(tag, key()));
+        r.until(|c| c.posting.is_none() && !c.current.as_ref().unwrap().activity.is_empty())
+            .await;
+        // A native receipt can arrive before the planner finishes streaming.
+        r.pending_for(seconds).await;
+        r.close_stream(tag);
+        assert_eq!(r.finish().await, "已核对结果");
+        assert_eq!(r.actions(), vec![key()]);
+        assert_eq!(r.plans().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_long_task_can_undo_a_change_and_complete_with_a_new_strategy() {
+    let mut r = rig_with_frames(
+        |_, _| vec![done()],
+        ack,
+        |seq| frame(if seq == 3 { 1 } else { seq }),
+    );
+    let undo = json!({"op":"key","key":"cmd+z"});
+    let alternative = json!({"op":"click","x":18,"y":28});
+    r.confirm("调整图形，不合适就撤销再换一种方法");
+    let actions = [drag(), undo, alternative];
+    for (index, action) in actions.iter().enumerate() {
+        let tag = r.hold(index as u64 + 1).await;
+        r.pending_for(2400).await;
+        if index > 0 {
+            r.emit(Signal::Piece(
+                tag,
+                json!({"assessment":{
+                    "alignment":"consistent","better":"reference","evidence":"重新调整",
+                    "approach":if index == 1 { "restore" } else { "change" }
+                }}),
+            ));
+        }
+        r.emit(Signal::Piece(tag, action.clone()));
+        r.close_stream(tag);
+    }
+    assert_eq!(r.finish().await, "已核对结果");
+    assert_eq!(r.actions(), actions);
+    let plans = r.plans();
+    let history = plans.last().unwrap()["history"].as_array().unwrap();
+    assert!(history.iter().any(|e| e["returnedTo"] == 1));
+    assert!(history.iter().all(|e| e["recovery"].is_null()));
+}
+
+fn has_recovery(plan: &Value) -> bool {
+    plan["history"].as_array().unwrap().iter().any(|e| {
+        e["recovery"]
+            .as_str()
+            .is_some_and(|text| !text.trim().is_empty())
+    })
+}
+
+#[tokio::test]
+async fn repeated_static_input_gets_replanning_opportunities_without_more_input() {
+    for decodable in [true, false] {
+        let mut r = rig_with_frames(
+            |n, _| if n < 6 { vec![key()] } else { vec![done()] },
+            ack,
+            move |seq| {
+                let mut image = frame(1);
+                image["seq"] = json!(seq);
+                if !decodable {
+                    image["jpeg"] = json!("invalid-jpeg");
+                }
+                image
+            },
+        );
+        r.confirm("继续处理");
+        let result = r.response().await;
+        assert_eq!(result.kind, "failed", "decodable={decodable}");
+        assert!(result.text.starts_with("已停下"));
+        assert_eq!(r.actions(), vec![key(), key()]);
+        let plans = r.plans();
+        assert_eq!(plans.len(), 5);
+        assert!(!has_recovery(&plans[1]));
+        assert!(has_recovery(&plans[2]));
+    }
+}
+
+#[tokio::test]
+async fn a_different_batch_with_the_same_prefix_can_make_progress_after_recovery() {
+    let mut r = rig_with_frames(
+        |n, _| match n {
+            0 | 1 | 3 => vec![key()],
+            2 => vec![
+                json!({"assessment":{"approach":"change","better":"current",
+                "alignment":"consistent","evidence":"改用鼠标"}}),
+                key(),
+                drag(),
+            ],
+            _ => vec![done()],
+        },
+        ack,
+        |seq| frame(seq.saturating_sub(2).max(1)),
+    );
+    r.confirm("继续处理");
+    assert_eq!(r.finish().await, "已核对结果");
+    assert_eq!(r.actions(), vec![key(), key(), key(), drag(), key()]);
+    assert!(has_recovery(&r.plans()[2]));
+}
+
+#[tokio::test]
+async fn repeated_switches_between_two_apps_are_a_cycle_after_two_round_trips() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let other = Arc::new(AtomicBool::new(false));
+    let foreground = other.clone();
+    let mut r = rig_with_frames(
+        |n, _| {
+            if n < 8 {
+                vec![json!({"op":"key","key":"cmd+tab"})]
+            } else {
+                vec![done()]
+            }
+        },
+        move |request| {
+            // Rejected proposals leave the foreground unchanged.
+            other.fetch_xor(true, Ordering::Relaxed);
+            ack(request)
+        },
+        move |_| {
+            if foreground.load(Ordering::Relaxed) {
+                merge(frame(2), json!({"pid":27,"token":"other","app":"Other"}))
+            } else {
+                frame(1)
+            }
+        },
+    );
+    r.confirm("切换到目标应用");
+    assert_eq!(r.response().await.kind, "failed");
+    assert_eq!(r.actions(), vec![json!({"op":"key","key":"cmd+tab"}); 4]);
+    let plans = r.plans();
+    assert_eq!(plans.len(), 7);
+    assert!(!plans[..4].iter().any(has_recovery));
+    assert!(has_recovery(&plans[4]));
+}
+
+#[tokio::test]
+async fn unchanged_wait_and_same_recall_are_bounded_but_allow_replanning() {
+    for op in [json!({"op":"wait"}), json!({"op":"recall","index":0})] {
+        let mut r = rig_with_frames(
+            move |n, _| {
+                if n < 7 {
+                    vec![op.clone()]
+                } else {
+                    vec![done()]
+                }
+            },
+            ack,
+            |_| frame(1),
+        );
+        r.c.dialog
+            .lines
+            .push(json!({"role":"user","text":"之前的要求"}));
+        r.confirm("继续处理");
+        let result = r.response().await;
+        assert_eq!(result.kind, "failed");
+        assert!(r.actions().is_empty());
+        let plans = r.plans();
+        assert_eq!(plans.len(), 6);
+        assert!(has_recovery(&plans[3]));
+    }
+}
+
+#[tokio::test]
+async fn changing_results_and_distinct_recalls_are_not_idle_loops() {
+    for recall in [false, true] {
+        let mut r = rig_with_frames(
+            move |n, _| {
+                if n >= 7 {
+                    vec![done()]
+                } else if recall {
+                    vec![json!({"op":"recall","index":n})]
+                } else {
+                    vec![json!({"op":"wait"})]
+                }
+            },
+            ack,
+            move |seq| frame(if recall { 1 } else { seq }),
+        );
+        r.c.dialog.lines = (0..7)
+            .map(|n| json!({"role":"user","text":format!("要求 {n}")}))
+            .collect();
+        r.confirm("汇总内容");
+        assert_eq!(r.finish().await, "已核对结果");
+        assert_eq!(r.plans().len(), 8);
+        assert!(!r.plans().iter().any(has_recovery));
+        assert!(r.actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn planner_transport_errors_still_have_a_finite_retry_limit() {
+    let mut r = rig(|_, _| vec![done()], ack);
+    r.confirm("继续");
+    for id in 1..=3 {
+        let tag = r.hold(id).await;
+        r.emit(Signal::End(tag, Err("模型动作流超时".into())));
+    }
+    assert!(r.finish().await.contains("模型动作流超时"));
+    assert!(r.plans().is_empty());
+    assert!(r.actions().is_empty());
+}
+
+#[tokio::test]
+async fn manual_takeover_while_waiting_for_the_planner_rejects_late_actions() {
     let mut r = rig(|_, _| vec![done()], ack);
     r.confirm("继续");
     let tag = r.hold(1).await;
-    r.c.current.as_mut().unwrap().progress = Instant::now() - Duration::from_secs(36);
-    assert!(r.finish().await.starts_with("已停下"));
+    r.pending_for(130).await;
+    r.c.cancel("manual");
+    assert!(!r.c.active());
     r.emit(Signal::Piece(tag, key()));
     r.close_stream(tag);
     r.c.begin(2);
@@ -791,4 +1198,42 @@ async fn text_and_voice_share_one_dialogue_and_planner() {
     assert_eq!(plans[1]["goal"], "总结里面的内容");
     assert_eq!(plans[2]["context"][2]["text"], "总结里面的内容");
     assert_eq!(r.c.dialog.turns, 3);
+}
+
+#[tokio::test]
+async fn recovery_discards_a_truncated_alternative_before_posting() {
+    let mut r = rig_with_frames(|_, _| vec![done()], ack, |_| frame(1));
+    r.confirm("尝试修改");
+    for i in 1..=2 {
+        let tag = r.hold(i).await;
+        r.emit(Signal::Piece(tag, key()));
+        r.close_stream(tag);
+    }
+    let tag = r.hold(3).await;
+    r.emit(Signal::Piece(tag, drag()));
+    r.emit(Signal::End(
+        tag,
+        Ok(json!({"incomplete":true,"reason":"模拟中断"})),
+    ));
+    assert_eq!(r.finish().await, "已核对结果");
+    assert_eq!(r.actions(), vec![key(), key()]);
+}
+
+#[tokio::test]
+async fn repeating_animation_cannot_keep_a_wait_loop_alive() {
+    let mut r = rig_with_frames(
+        |n, _| {
+            if n < 10 {
+                vec![json!({"op":"wait"})]
+            } else {
+                vec![done()]
+            }
+        },
+        ack,
+        |seq| frame(1 + seq % 2),
+    );
+    r.confirm("检查加载结果");
+    assert_eq!(r.response().await.kind, "failed");
+    assert!(r.actions().is_empty());
+    assert!(r.plans().iter().any(has_recovery));
 }

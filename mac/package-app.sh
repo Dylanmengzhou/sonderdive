@@ -33,6 +33,9 @@ esac
 swiftc -swift-version 5 -parse-as-library mac/app/ControlStream.swift \
   mac/app/tests/ControlStreamTest.swift -o "$work/test-control-stream"
 "$work/test-control-stream"
+swiftc -swift-version 5 -parse-as-library mac/app/FocusRecovery.swift \
+  mac/app/tests/FocusRecoveryTest.swift -o "$work/test-focus"
+"$work/test-focus"
 swiftc -swift-version 5 -parse-as-library mac/ReplyPlacement.swift \
   mac/app/tests/ReplyPlacementTest.swift -o "$work/test-reply-placement"
 "$work/test-reply-placement"

@@ -6,6 +6,10 @@ final class Recorder {
   var onFailure: ((String) -> Void)?
   private var session: RecordingSession?
   private(set) var textActive = false
+  var liveSession: ObjectIdentifier? {
+    guard #available(macOS 15, *), let group = session as? CaptureGroup, group.isLive else { return nil }
+    return ObjectIdentifier(group)
+  }
 
   private var lastResult: Obj = ["displays": []]
 
@@ -153,6 +157,7 @@ private final class CaptureGroup: NSObject, RecordingSession, SCStreamDelegate,
   var closed: ((Obj) -> Void)?
   var onFailure: ((String) -> Void)?
   private var phase: Phase = .starting
+  var isLive: Bool { phase == .live }
   private var tracks = [DisplayTrack]()
   private var startup: ((Obj) -> Void)?
   private var stops = [(Obj) -> Void]()

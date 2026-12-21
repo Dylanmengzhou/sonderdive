@@ -16,7 +16,7 @@ pub(crate) use protocol::reply_focus;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use stream::Stream;
-use tokio::{sync::Mutex, time::timeout};
+use tokio::sync::Mutex;
 use transport::Socket;
 
 pub const MODEL: &str = "gpt-6.2-sol";
@@ -216,14 +216,10 @@ impl Planner {
         } else {
             60
         };
-        let result = timeout(
-            Duration::from_secs(budget),
-            self.exchange(body, &mut stream),
-        )
-        .await;
-        let response = match result {
-            Ok(response) => response,
-            Err(_) => Err(anyhow::anyhow!("模型动作流超时")),
+        let idle = stream.idle_timeout(Duration::from_secs(budget));
+        let response = tokio::select! {
+            response = self.exchange(body, &mut stream) => response,
+            _ = idle => Err(anyhow::anyhow!("模型连续 {budget} 秒没有返回新内容")),
         };
         let mut result = completed(response, &mut stream)?;
         result["firstTextMs"] = json!(stream.first_text_ms);

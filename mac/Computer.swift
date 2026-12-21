@@ -10,6 +10,19 @@ private func integer(_ value: Any?) throws -> Int {
 }
 
 @MainActor enum ComputerWorkspace {
+  // Retain the actual running applications, not just reusable process IDs.
+  private(set) static var lastDockTarget: NSRunningApplication?
+  private(set) static var lastKeyTarget: NSRunningApplication?
+
+  static func clearTargets() {
+    lastDockTarget = nil
+    lastKeyTarget = nil
+  }
+
+  static func rememberKeyTarget(_ pid: pid_t) {
+    lastKeyTarget = NSRunningApplication(processIdentifier: pid)
+  }
+
   static func inventory() -> [Obj] {
     let windows = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [Obj] ?? []
     var groups: [pid_t: [Obj]] = [:]
@@ -58,10 +71,13 @@ private func integer(_ value: Any?) throws -> Int {
     throw Issue("未找到对应的程序坞图标，请使用调度中心或应用切换器")
   }
   static func pressDock(_ pid: pid_t) throws {
+    guard pid != getpid(), let target = NSRunningApplication(processIdentifier: pid)
+    else { throw Issue("程序坞目标已不可用") }
     let icon = try dockIcon(pid)
     guard AXUIElementPerformAction(icon, kAXPressAction as CFString) == .success else {
       throw Issue("程序坞未确认切换，请检查窗口或使用调度中心")
     }
+    lastDockTarget = target
   }
 
   static func ownDockCenter() -> NSPoint? {
@@ -448,6 +464,7 @@ private struct ComputerKey {
 
   func run(_ action: Obj) async throws {
     try check()
+    ComputerWorkspace.clearTargets()
     switch action["op"] as? String {
     case "dock":
       guard let pid = pid_t(exactly: try integer(action["pid"])), pid > 0 else { throw Issue("无效应用") }
@@ -457,6 +474,9 @@ private struct ComputerKey {
       try await drag(action)
     case "key":
       let key = try ComputerKey(action["key"] as? String ?? "")
+      if key.code == 12 && key.flags == .maskCommand {
+        ComputerWorkspace.rememberKeyTarget(pid_t(screen.pid))
+      }
       try keyboard(key.code, flags: key.flags)
     case "type":
       try await typeText(action["text"] as? String ?? "")

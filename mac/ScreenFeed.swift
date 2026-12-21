@@ -189,7 +189,7 @@ final class ScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate {
 
   // Keep the video/placement stream on the foreground display. For planning,
   // capture every other visible desktop only when a new observation is requested.
-  private func desktops(_ target: Target, frame: ScreenSample, preview: Bool) async throws -> Obj {
+  private func desktops(_ target: Target, frame: ScreenSample) async throws -> Obj {
     let screens = displays.filter {
       CGDisplayIsActive($0.displayID) != 0 && CGDisplayMirrorsDisplay($0.displayID) == kCGNullDirectDisplay
     }.sorted { $0.displayID < $1.displayID }
@@ -237,7 +237,7 @@ final class ScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     guard let composite = image.makeImage(),
       let data = NSBitmapImageRep(cgImage: composite).representation(using: .jpeg,
-        properties: [.compressionFactor: preview ? 0.78 : 0.86])
+        properties: [.compressionFactor: 0.86])
     else { throw Issue("无法编码多屏画面") }
     var result: Obj = ["width":width,"height":height,"displays":tiles,"seq":started,
       "jpeg":data.base64EncodedString(),"at":frame.at]
@@ -248,6 +248,9 @@ final class ScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate {
   func read(_ request: Obj, completion: @escaping (Obj) -> Void) {
     do {
       let active = try target()
+      // A Space switch may keep both PID and display unchanged. Restart once
+      // to obtain a real post-switch sample, even on a completely static desktop.
+      if request["freshFrame"] as? Bool == true { retire() }
       try bind(active)
       guard let stream else { throw Issue("屏幕视频流未启动") }
       let preview = request["preview"] as? Bool == true
@@ -264,8 +267,10 @@ final class ScreenFeed: NSObject, SCStreamOutput, SCStreamDelegate {
           guard self.stream === stream, let frame = source,
             frame.pid == active.app.processIdentifier
           else { throw Issue("未取得当前应用的屏幕帧") }
-          if displays.count > 1 {
-            var result = try await desktops(active, frame: frame, preview: preview)
+          // The local AV model accepts at most 1440 px per side. Only the
+          // planner needs the full-resolution multi-display coordinate map.
+          if !preview && displays.count > 1 {
+            var result = try await desktops(active, frame: frame)
             guard self.stream === stream, try target().token == active.token else {
               throw Issue("多屏采集期间前台已变化")
             }

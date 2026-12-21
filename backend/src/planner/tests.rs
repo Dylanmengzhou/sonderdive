@@ -3,6 +3,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use std::sync::Mutex as StdMutex;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, accept_async, client_async, tungstenite::Message,
 };
@@ -469,6 +470,62 @@ async fn pair() -> (Planner, WebSocketStream<TcpStream>) {
     let planner = Planner::new("local-fixture".into());
     *planner.socket.lock().await = Some(client);
     (planner, server)
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_clock_counts_only_new_content_across_transport_changes() {
+    let mut stream = Stream::new(shape(), &|_| panic!("unexpected action"));
+    let idle = stream.idle_timeout(Duration::from_secs(60));
+    tokio::pin!(idle);
+    let mut sse = Sse::default();
+    let thinking = json!({"type":"response.reasoning_summary_text.delta","sequence_number":3,"delta":"thinking"});
+    for item in [thinking, delta("{"), delta("\"actions\":[")] {
+        tokio::time::advance(Duration::from_secs(50)).await;
+        assert!(futures_util::poll!(&mut idle).is_pending());
+        sse.push(format!("data: {item}\n\n").as_bytes(), &mut stream)
+            .unwrap();
+    }
+    // 150 seconds of generation is fine. A retry and event noise cannot
+    // keep an unresponsive connection alive beyond the last real output.
+    tokio::time::advance(Duration::from_secs(35)).await;
+    stream.restart();
+    sse.push(b": keepalive\n\n", &mut stream).unwrap();
+    stream.push(" ", None).unwrap();
+    stream.push("", None).unwrap();
+    tokio::time::advance(Duration::from_secs(26)).await;
+    assert!(futures_util::poll!(&mut idle).is_ready());
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_sequence_numbers_do_not_renew_the_idle_clock() {
+    let mut stream = Stream::new(shape(), &|_| panic!("unexpected action"));
+    let idle = stream.idle_timeout(Duration::from_secs(120));
+    tokio::pin!(idle);
+    for _ in 0..2 {
+        stream.reasoning_delta(&json!("more"), Some(4));
+        stream.push("{", Some(&json!(5))).unwrap();
+        tokio::time::advance(Duration::from_secs(61)).await;
+    }
+    assert!(futures_util::poll!(&mut idle).is_ready());
+}
+
+#[tokio::test]
+async fn silence_after_one_action_discards_socket_without_replay() {
+    let (planner, mut server) = pair().await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let lane = planner.clone();
+    let task = tokio::spawn(async move { lane.plan(args(), move |v| tx.send(v).unwrap()).await });
+    let _request = server.next().await.unwrap().unwrap();
+    let event = delta(&format!("{{\"actions\":[{}", key()));
+    server.send(Message::text(event.to_string())).await.unwrap();
+    assert_eq!(rx.recv().await, Some(key()));
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let receipt = task.await.unwrap().unwrap();
+    assert_eq!(receipt["incomplete"], true);
+    assert!(receipt["reason"].as_str().unwrap().contains("60 秒"));
+    assert!(!planner.has_idle_socket() && planner.http.get().is_none());
+    assert!(rx.recv().await.is_none());
 }
 
 #[tokio::test]

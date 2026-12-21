@@ -1,6 +1,6 @@
 [package]
 name = "terra-desktop"
-version = "2.1.8"
+version = "2.1.11"
 edition = "2021"
 publish = false
 

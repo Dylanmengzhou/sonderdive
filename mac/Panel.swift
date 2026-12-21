@@ -97,8 +97,49 @@ private final class PanelSurface: NSView {
   override func mouseMoved(with e: NSEvent) { owner?.hover(convert(e.locationInWindow, from: nil)) }
   override func mouseExited(with e: NSEvent) { owner?.hover(nil) }
   override func mouseDown(with e: NSEvent) { owner?.beginDrag(with: e) }
-  override func mouseDragged(with e: NSEvent) { owner?.dragPanel() }
-  override func mouseUp(with e: NSEvent) { owner?.endDrag() }
+  override func mouseDragged(with e: NSEvent) { owner?.dragPanel(with: e) }
+  override func mouseUp(with e: NSEvent) { owner?.dragPanel(with: e) }
+}
+
+private extension NSScreen {
+  var panelBounds: NSRect {
+    let visible = visibleFrame
+    let top = min(visible.maxY, frame.maxY - safeAreaInsets.top)
+    return NSRect(x: visible.minX, y: visible.minY, width: visible.width, height: top - visible.minY)
+  }
+  var panelDisplayID: String? {
+    guard let id = deviceDescription[.init("NSScreenNumber")] as? CGDirectDisplayID,
+      let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue() else { return nil }
+    return CFUUIDCreateString(nil, uuid) as String?
+  }
+}
+
+// Remember the orb within the usable area of its display, independently of
+// the transparent window margins, changing caption width and display origin.
+struct PanelPosition: Codable {
+  static let size = NSSize(width: 396, height: 100)
+  private static let margin: CGFloat = 32 // orb centre to top and left of close button
+  var display: String?
+  private var x: CGFloat = 0.5
+  private var y: CGFloat = 1
+
+  init() {}
+  init(center: NSPoint, in visible: NSRect) {
+    let range = Self.travel(in: visible)
+    x = min(1, max(0, (center.x - range.minX) / max(1, range.width)))
+    y = min(1, max(0, (center.y - range.minY) / max(1, range.height)))
+  }
+  private static func travel(in visible: NSRect) -> NSRect {
+    NSRect(x: visible.minX + margin, y: visible.minY + size.height - margin,
+           width: max(0, visible.width - 2 * margin), height: max(0, visible.height - size.height))
+  }
+  func layout(in visible: NSRect) -> (origin: NSPoint, orbX: CGFloat) {
+    let range = Self.travel(in: visible)
+    let cx = round(range.minX + min(1, max(0, x)) * range.width)
+    let left = max(visible.minX, min(cx - Self.size.width / 2, visible.maxX - Self.size.width))
+    let bottom = round(visible.minY + min(1, max(0, y)) * range.height)
+    return (NSPoint(x: left, y: bottom), cx - left)
+  }
 }
 
 @MainActor final class VoicePanel: NSPanel {
@@ -130,10 +171,13 @@ private final class PanelSurface: NSView {
   let reply = ReplyCard()
   var updateAvailable = false
   private var item: NSStatusItem?
-  private var trackingStart: (mouse: NSPoint, origin: NSPoint, intent: String?)?
+  private var trackingStart: (mouse: NSPoint, center: NSPoint, intent: String?)?
   private var moved = false
-  private var anchor: Anchor = .center
-  private enum Anchor { case left, center, right }
+  private static let positionKey = "TerraVoicePanelPosition"
+  private let defaults: UserDefaults
+  private var position: PanelPosition
+  private var orbX = PanelPosition.size.width / 2
+  private var movedAside = false
   private var captureStatus: String {
     if textTask { return "文字指令 · 正在本机录屏，不开麦" }
     if muted && listening { return "麦克风已静音 · 录屏继续" }
@@ -146,11 +190,15 @@ private final class PanelSurface: NSView {
   private var allButtons: [CapsuleButton] { [microphone, closeControl, keyboard] }
   private var currentScreen: NSScreen? { screen ?? NSScreen.main }
 
-  init(supportsText: Bool = false, sink: @escaping (String) -> Void) {
+  init(supportsText: Bool = false, defaults: UserDefaults = .standard, sink: @escaping (String) -> Void) {
     self.supportsText = supportsText
     self.sink = sink
+    self.defaults = defaults
+    position = defaults.data(forKey: Self.positionKey).flatMap {
+      try? JSONDecoder().decode(PanelPosition.self, from: $0)
+    } ?? PanelPosition()
     super.init(
-      contentRect: NSRect(x: 0, y: 0, width: 396, height: 100),
+      contentRect: NSRect(origin: .zero, size: PanelPosition.size),
       styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
     title = "Terra"
     isFloatingPanel = true
@@ -198,58 +246,65 @@ private final class PanelSurface: NSView {
       button.menu = nil
     }
     closeControl.toolTip = "收起到菜单栏，不结束会话"
-    surface.setAccessibilityHelp("拖动到屏幕上方两角或居中。右键打开控制菜单。")
+    surface.setAccessibilityHelp("拖动水球或状态条可移动浮窗。右键打开控制菜单。")
     NotificationCenter.default.addObserver(
       self, selector: #selector(screensChanged),
       name: NSApplication.didChangeScreenParametersNotification, object: nil)
-    place(on: NSScreen.main, animated: false)
+    restorePosition()
     render()
   }
   override var canBecomeKey: Bool { false }
   override var canBecomeMain: Bool { false }
-  // Handle the orb, capsule and its buttons before AppKit tries to align a
-  // contextual menu with the pointer at the very top of the display.
+  // Include the orb when the menu needs to open above the controls.
   override func sendEvent(_ event: NSEvent) {
     if event.type == .rightMouseDown ||
       (event.type == .leftMouseDown && event.modifierFlags.contains(.control)),
       surface.hitTest(event.locationInWindow) != nil
     {
-      let capsule = convertToScreen(surface.convert(primaryFrame, to: nil))
-      showOptions(beside: capsule, on: currentScreen)
+      let content = convertToScreen(surface.convert(primaryFrame.union(orb.frame), to: nil))
+      showOptions(beside: content, on: currentScreen)
       return
     }
     super.sendEvent(event)
   }
   @objc private func screensChanged() {
     reply.dismiss()
-    place(on: currentScreen, animated: false)
+    guard trackingStart == nil else { return }
+    restorePosition()
+    render()
   }
-  private func place(on screen: NSScreen?, animated: Bool) {
-    guard let screen else { return }
-    let visible = screen.visibleFrame
-    let top = min(visible.maxY, screen.frame.maxY - screen.safeAreaInsets.top)
-    let x =
-      anchor == .left
-      ? visible.minX
-      : anchor == .right ? visible.maxX - frame.width : visible.midX - frame.width / 2
-    let dest = NSRect(
-      x: round(x), y: round(top - frame.height), width: frame.width, height: frame.height)
-    if animated && !reduced {
-      NSAnimationContext.runAnimationGroup { context in
-        context.duration = 0.21
-        context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-        animator().setFrame(dest, display: true)
+  private func restorePosition() {
+    let saved = position.display.flatMap { id in NSScreen.screens.first { $0.panelDisplayID == id } }
+    guard let display = saved ?? NSScreen.main ?? NSScreen.screens.first else { return }
+    movedAside = false
+    place(position, on: display)
+    reply.hudMoved(to: frame)
+  }
+  private func place(_ location: PanelPosition, on screen: NSScreen) {
+    let layout = location.layout(in: screen.panelBounds)
+    orbX = layout.orbX
+    setFrameOrigin(layout.origin)
+  }
+
+  // Automation may need the space beneath the panel. Only a user drag can
+  // change its saved position. Keep the stop control accessible in the meantime.
+  func makeRoom(at point: NSPoint) -> Bool {
+    guard isVisible, frame.insetBy(dx: -2, dy: -2).contains(point) else { return true }
+    // Some points inside the fixed-size window are completely transparent.
+    let local = surface.convert(convertPoint(fromScreen: point), from: nil)
+    guard target(local) != nil ||
+      NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0) == windowNumber
+    else { return true }
+    guard trackingStart == nil, let visible = currentScreen?.panelBounds else { return false }
+    for y in [visible.minY + 12, visible.maxY - frame.height - 12] {
+      let rect = NSRect(x: frame.minX, y: y, width: frame.width, height: frame.height)
+      if visible.contains(rect) && !rect.insetBy(dx: -2, dy: -2).contains(point) {
+        movedAside = true
+        setFrameOrigin(rect.origin)
+        return true
       }
-    } else {
-      setFrame(dest, display: true)
     }
-  }
-  private func centerX(_ width: CGFloat) -> CGFloat {
-    switch anchor {
-    case .left: return 30 + width / 2
-    case .right: return surface.bounds.width - 30 - width / 2
-    case .center: return surface.bounds.midX
-    }
+    return false
   }
 
   var dockPosition: (() -> NSPoint?)?
@@ -257,7 +312,7 @@ private final class PanelSurface: NSView {
   private lazy var flightImage = Bundle.main.image(forResource: "TerraOrb")
   private lazy var openIcon = Bundle.main.image(forResource: "TerraExpanded")
   private lazy var closedIcon = Bundle.main.url(forResource: "Terra", withExtension: "icns").flatMap { NSImage(contentsOf: $0) }
-  private var orbCenter: NSPoint {
+  var orbCenter: NSPoint {
     convertPoint(toScreen: surface.convert(NSPoint(x: orb.frame.midX, y: orb.frame.midY), to: nil))
   }
 
@@ -378,13 +433,17 @@ private final class PanelSurface: NSView {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     defer { CATransaction.commit() }
+    if movedAside && trackingStart == nil && phase != .working && phase != .speaking {
+      restorePosition()
+    }
     label.stringValue = stateTitle.components(separatedBy: .newlines).joined(separator: " ")
     label.lineBreakMode = phase == .speaking ? .byTruncatingHead : .byTruncatingTail
     keyboard.isHidden = !supportsText || phase == .saving
     let inset: CGFloat = phase == .saving ? 4 : 32
     let w = min(336, max(46, ceil(label.intrinsicContentSize.width) + 4) + 2 * inset)
-    let cx = centerX(w)
-    let dst = NSRect(x: cx - w / 2, y: 60, width: w, height: 35)
+    // At an edge let a long caption grow inward without moving the orb.
+    let left = min(max(3, orbX - w / 2), surface.bounds.width - w - 3)
+    let dst = NSRect(x: left, y: 60, width: w, height: 35)
     primaryFrame = dst
     let info =
       permissionBlocked
@@ -413,7 +472,7 @@ private final class PanelSurface: NSView {
       x: inset, y: 16 - lineHeight / 2, width: w - 2 * inset, height: lineHeight)
     keyboard.frame = NSRect(x: 0, y: 2, width: 28, height: 28)
     microphone.frame = NSRect(x: w - 28, y: 2, width: 28, height: 28)
-    orb.frame = NSRect(x: cx - 29, y: 3, width: 58, height: 58)
+    orb.frame = NSRect(x: orbX - 29, y: 3, width: 58, height: 58)
     closeControl.frame = NSRect(x: orb.frame.minX - 3, y: orb.frame.minY - 2, width: 22, height: 22)
     updateItem()
   }
@@ -449,30 +508,33 @@ private final class PanelSurface: NSView {
     updateOrb()
   }
   fileprivate func beginDrag(with event: NSEvent) {
-    trackingStart = (NSEvent.mouseLocation, frame.origin, intent)
+    trackingStart = (convertPoint(toScreen: event.locationInWindow), orbCenter, intent)
     moved = false
   }
-  fileprivate func dragPanel() {
+  fileprivate func dragPanel(with event: NSEvent) {
     guard let start = trackingStart else { return }
-    let dx = NSEvent.mouseLocation.x - start.mouse.x
-    let dy = NSEvent.mouseLocation.y - start.mouse.y
-    if hypot(dx, dy) > 3 { moved = true }
-    if moved { setFrameOrigin(NSPoint(x: start.origin.x + dx, y: start.origin.y + dy)) }
-  }
-  fileprivate func endDrag() {
-    guard let start = trackingStart else { return }
-    trackingStart = nil
-    if moved {
-      let p = NSEvent.mouseLocation
-      let display = NSScreen.screens.first(where: { $0.frame.contains(p) }) ?? currentScreen
-      if let f = display?.visibleFrame {
-        anchor = p.x < f.minX + f.width / 3 ? .left : p.x > f.maxX - f.width / 3 ? .right : .center
-      }
+    let p = convertPoint(toScreen: event.locationInWindow)
+    let dx = p.x - start.mouse.x, dy = p.y - start.mouse.y
+    let released = event.type == .leftMouseUp
+    if released { trackingStart = nil }
+    guard moved || hypot(dx, dy) > 3 else {
+      if released, let action = start.intent, action == intent { sink(action) }
+      return
+    }
+    moved = true
+    guard let display = NSScreen.screens.first(where: { $0.frame.contains(p) }) ?? currentScreen else { return }
+    let center = NSPoint(x: start.center.x + dx, y: start.center.y + dy)
+    var location = PanelPosition(center: center, in: display.panelBounds)
+    let previousX = orbX
+    movedAside = false
+    place(location, on: display)
+    if orbX != previousX { render() }
+    if released {
+      location.display = display.panelDisplayID
+      position = location
+      if let data = try? JSONEncoder().encode(position) { defaults.set(data, forKey: Self.positionKey) }
       hover(nil)
-      place(on: display, animated: true)
-      render()
-    } else if let event = start.intent, event == intent {
-      sink(event)
+      reply.hudMoved(to: frame)
     }
   }
   @objc private func pressed(_ sender: NSButton) {

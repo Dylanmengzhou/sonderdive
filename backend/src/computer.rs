@@ -1,11 +1,13 @@
 //! Single owner of action dispatch. Model streams and vision workers may overlap,
 //! but only the actor can authorize a native event for the current (request, turn).
+mod recovery;
 use crate::{
     Bridge,
     archive::Log,
     planner::{Planner, Profile},
     vision::{Memory, Observation},
 };
+use recovery::Recovery;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -151,21 +153,48 @@ enum Signal {
     Returned(Tag, Reply),
     Summary(u64, Value),
 }
-fn switches_workspace(action: &Value) -> bool {
+// A workspace change ends the current batch. A successful input receipt only
+// authorizes checking the new foreground, not assuming the switch succeeded.
+fn workspace_change(action: &Value, frame: &Value) -> Option<Value> {
     if action["op"] == "dock" {
-        return true;
+        return Some(json!({"kind":"dock","pid":action["pid"]}));
     }
     if action["op"] != "key" {
-        return false;
+        return None;
     }
-    let chord = action["key"].as_str().unwrap_or_default().to_ascii_lowercase();
-    let keys: Vec<_> = chord.split('+').map(str::trim).collect();
+    let mut chord = action["key"].as_str()?.to_ascii_lowercase();
+    // Match the native parser, which ignores spaces even inside key names.
+    chord.retain(|c| !c.is_whitespace());
+    let keys: Vec<_> = chord.split('+').collect();
     let control = keys.contains(&"ctrl") || keys.contains(&"control");
-    let system = keys.contains(&"win") || keys.contains(&"meta") || keys.contains(&"cmd") || keys.contains(&"command");
+    let command = keys.contains(&"meta") || keys.contains(&"cmd") || keys.contains(&"command");
+    let system = keys.contains(&"win") || command;
+    if cfg!(target_os = "macos") {
+        match keys.last().copied() {
+            Some("q") if command && keys.len() == 2 => {
+                return Some(json!({"kind":"quit","pid":frame["pid"]}));
+            }
+            Some("d")
+                if command
+                    && keys.len() == 3
+                    && keys.contains(&"shift")
+                    && frame["bundle"] == "com.apple.finder" =>
+            {
+                return Some(json!({"kind":"desktop"}));
+            }
+            Some("f11") if keys.len() == 1 => return Some(json!({"kind":"desktop"})),
+            Some("f3") if command && keys.len() == 2 => return Some(json!({"kind":"desktop"})),
+            _ => {}
+        }
+    }
     match keys.last().copied() {
-        Some("tab") => system || keys.contains(&"alt"),
-        Some("up" | "down" | "left" | "right") => control && (cfg!(target_os = "macos") || system),
-        _ => false,
+        Some("tab") if system || keys.contains(&"alt") => Some(json!({"kind":"switch"})),
+        Some("up" | "down" | "left" | "right")
+            if control && (cfg!(target_os = "macos") || system) =>
+        {
+            Some(json!({"kind":"switch"}))
+        }
+        _ => None,
     }
 }
 
@@ -189,7 +218,7 @@ struct Job {
     last_focus: Option<Instant>,
     error: Option<String>,
     unknown: bool,
-    switching: bool,
+    switching: Option<Value>,
 }
 impl Drop for Job {
     fn drop(&mut self) {
@@ -201,7 +230,7 @@ impl Drop for Job {
 struct Turn {
     id: u64,
     start: Instant,
-    progress: Instant,
+    recovery: Recovery,
     goal: String,
     stable: String,
     is_final: bool,
@@ -216,6 +245,8 @@ struct Turn {
     context: Arc<Vec<Value>>,
     activity: Vec<Value>,
     inputs: Vec<Value>,
+    #[cfg(target_os = "macos")]
+    pending_focus: Option<Value>,
     memory: Memory,
     had_frame: bool,
     initial: Option<Arc<Value>>,
@@ -235,7 +266,7 @@ impl Turn {
         Self {
             id,
             start: now,
-            progress: now,
+            recovery: Recovery::default(),
             goal: String::new(),
             stable: String::new(),
             is_final: false,
@@ -250,6 +281,8 @@ impl Turn {
             context: Arc::new(context),
             activity: vec![],
             inputs: vec![],
+            #[cfg(target_os = "macos")]
+            pending_focus: None,
             memory: Memory::default(),
             had_frame: false,
             initial: None,
@@ -270,6 +303,10 @@ impl Turn {
     fn log(&self, mut e: Value) {
         e["ms"] = json!(self.elapsed());
         self.log.at(self.id, e)
+    }
+    fn replan(&mut self, turn: u64, reason: &str) {
+        self.log(json!({"event":"strategy_change","turn":turn,"reason":reason}));
+        self.history.push(json!({"recovery":reason,"turn":turn}));
     }
     fn available(&self) -> Option<usize> {
         if self.flushing
@@ -297,6 +334,23 @@ impl Turn {
         if self.wake.is_none() && self.available().is_some() {
             self.wake = Some(after(ms));
         }
+    }
+    fn frame_options(&self) -> Value {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(mut focus) = self.pending_focus.clone() {
+                if !self.is_final {
+                    // Wait for a fresh observation, but never activate an app
+                    // while the user might still revise the spoken target.
+                    focus["partial"] = json!(true);
+                }
+                return json!({"focus":focus});
+            }
+            if self.is_final {
+                return json!({"focus":{"kind":"resume"}});
+            }
+        }
+        json!({})
     }
 }
 
@@ -365,7 +419,10 @@ impl Computer {
         let Some(j) = t.jobs.remove(&turn) else {
             return;
         };
-        if self.posting == Some(j.tag) {
+        // The only job allowed to acquire focus is the one still waiting
+        // for its first frame. Never cancel a different job's posted input.
+        let recovering = cfg!(target_os = "macos") && !j.partial && j.frame.is_none();
+        if self.posting == Some(j.tag) || (recovering && self.posting.is_none()) {
             self.bridge.send(json!({"op":"cancelComputer"}));
         }
         t.log(json!({"event":"stream_cancelled","turn":turn,"posted":j.posted,"reason":why}));
@@ -433,7 +490,6 @@ impl Computer {
         let old = self.suspended.take();
         self.cancel("empty_audio");
         if let Some(mut t) = old {
-            t.progress = Instant::now();
             t.schedule(0);
             self.current = Some(t);
         }
@@ -488,9 +544,11 @@ impl Computer {
         t.speculative = speculative;
         t.opening_only =
             !final_text && self.planners[0].profile.mac_sol() && opening_fragment(text);
+        if t.goal != text {
+            t.recovery = Recovery::default();
+        }
         t.goal = text.into();
         t.version += 1;
-        t.progress = Instant::now();
         let revised = t
             .jobs
             .values()
@@ -543,21 +601,19 @@ impl Computer {
             last_focus: None,
             error: None,
             unknown: false,
-            switching: false,
+            switching: None,
         };
         if let Some(frame) = t.jobs.values().next().and_then(|j| j.frame.clone()) {
             self.plan(t, &mut job, frame, Value::Null, true);
         } else {
             let mut memory = t.memory.clone();
-            let (inputs, tx, bridge, partial) = (
-                t.inputs.clone(),
-                self.tx.clone(),
-                self.bridge.clone(),
-                job.partial,
-            );
+            let (inputs, tx, partial) = (t.inputs.clone(), self.tx.clone(), job.partial);
+            // Enqueue before spawning so cancelComputer cannot overtake a
+            // frame request that may restore the foreground application.
+            let response = self.bridge.request("computerFrame", t.frame_options());
             job.task = Some(tokio::spawn(async move {
                 let prepare = async {
-                    let frame = bridge.ask("computerFrame", json!({})).await?;
+                    let frame = response.await?;
                     anyhow::ensure!(
                         frame["jpeg"].as_str().is_some_and(|s| !s.is_empty())
                             && ["width", "height", "displayID", "pid"]
@@ -684,8 +740,24 @@ impl Computer {
                     visual,
                 } = *p;
                 t.memory = memory;
+                let recovery = t.recovery.observe(&frame, &t.inputs, &report);
                 if t.had_frame {
                     let observed = json!({"observed":true,"changed":report.changed,"app":frame["app"],"returnedTo":report.feedback["returnedTo"],"pathCoverage":report.feedback["pathCoverage"]});
+                    #[cfg(target_os = "macos")]
+                    let observed =
+                        match (t.pending_focus.take(), frame["quitTargetRunning"].as_bool()) {
+                            (Some(focus), Some(running)) if focus["kind"] == "quit" => {
+                                let status =
+                                    json!({"quitPid":focus["pid"],"quitTargetRunning":running});
+                                // A slow quit may complete during a planner wait.
+                                // Keep checking the very same process until the next input.
+                                if running {
+                                    t.pending_focus = Some(focus);
+                                }
+                                merge(observed, status)
+                            }
+                            _ => observed,
+                        };
                     t.log(merge(
                         merge(
                             json!({"event":"observation","turn":tag.1}),
@@ -693,12 +765,12 @@ impl Computer {
                         ),
                         report.feedback,
                     ));
-                    if !t.inputs.is_empty() {
-                        if report.progress {
-                            t.progress = Instant::now();
-                        }
+                    if !t.inputs.is_empty() || observed["quitTargetRunning"] == false {
                         t.history.push(observed);
                     }
+                }
+                if let Some(reason) = recovery {
+                    t.replan(tag.1, reason);
                 }
                 t.had_frame = true;
                 t.inputs.clear();
@@ -712,7 +784,7 @@ impl Computer {
                 t.log(merge(json!({"event":"visual_assessment"}), entry.clone()));
                 t.history.push(entry);
             }
-            Signal::Piece(_, _) if j.switching => {}
+            Signal::Piece(_, _) if j.switching.is_some() => {}
             Signal::Piece(_, a) => {
                 let mut event = json!({"event":"decision","turn":tag.1,"op":a["op"],"index":j.seen,"action":a,"partial":j.partial});
                 if j.seen == 0 {
@@ -737,9 +809,15 @@ impl Computer {
                 let meta = json!({"turn":tag.1,"index":j.posted-1,"app":line["app"],"op":op,"duringSpeech":early});
                 match res {
                     Ok(r) if r["ok"] == true => {
+                        #[cfg(target_os = "macos")]
+                        {
+                            t.pending_focus = j.switching.clone();
+                        }
                         if matches!(
                             op.as_str(),
-                            Some("key" | "click" | "right" | "double" | "type" | "scroll" | "wheel")
+                            Some(
+                                "key" | "click" | "right" | "double" | "type" | "scroll" | "wheel"
+                            )
                         ) {
                             j.last_focus = Some(after(SETTLE));
                         }
@@ -753,7 +831,10 @@ impl Computer {
                         let (reason, posted) = match r {
                             Err(err) => {
                                 self.bridge.send(json!({"op":"cancelComputer"}));
-                                j.unknown = err == "Mac 操作超时" || err == "原生窗口已关闭";
+                                j.unknown = matches!(
+                                    err.as_str(),
+                                    "本机操作超时" | "Mac 操作超时" | "原生窗口已关闭"
+                                );
                                 (err, json!("unknown"))
                             }
                             Ok(v) => (
@@ -819,6 +900,30 @@ impl Computer {
             self.dismiss(t, other, "first_input");
         }
         let j = t.jobs.get_mut(&turn).unwrap();
+        // In recovery only, wait for the complete proposed batch before
+        // posting even its first gesture. Shared prefixes are not loops.
+        if j.posted == 0 && t.recovery.check_batch() {
+            if !matches!(&j.ended, Some(Ok(reply)) if reply["incomplete"] != true) {
+                j.error = Some("重新规划时响应中断，未执行不完整的操作。".into());
+            } else {
+                // Dispatch stops at the first workspace switch. A discarded
+                // suffix must not make a repeated switch look like a new plan.
+                if let Some(index) = j
+                    .actions
+                    .iter()
+                    .position(|a| workspace_change(a, j.frame.as_ref().unwrap()).is_some())
+                {
+                    j.actions.truncate(index + 1);
+                }
+                if t.recovery.rejects(&j.actions) {
+                    j.error = Some("重新规划后仍在重复同一组无效操作。".into());
+                }
+            }
+            if j.error.is_some() {
+                j.actions.clear();
+                return;
+            }
+        }
         let action = j.actions.pop_front().unwrap();
         // Keep presentation metadata out of native input, action comparison and
         // gesture history. It can only take effect at the dispatch boundary.
@@ -830,31 +935,31 @@ impl Computer {
                 .and_then(|obj| obj.shift_remove("policy"));
             (action, policy.is_some_and(|v| v == "keep"))
         };
-        if j.posted == 0 {
-            if t.memory.repeats(&action) {
-                j.error = Some(
-                    "重复操作已经两次回到相同画面。请换一种方式，或说明无法继续的原因。".into(),
-                );
-            } else if t.memory.stalled() && j.assessment["approach"] == "advance" {
-                j.error = Some(
-                    "画面已多次恢复原样。请改变方法，恢复效果更好的版本，或核对后结束。".into(),
-                );
-            }
-            if j.error.is_some() {
-                j.actions.clear();
-                return;
-            }
-        }
         let frame = j.frame.as_ref().unwrap();
-        if action["op"] == "dock" && !frame["workspace"].as_array().is_some_and(|apps| {
-            apps.iter().any(|app| app["pid"] == action["pid"])
-        }) {
+        if action["op"] == "dock"
+            && !frame["workspace"]
+                .as_array()
+                .is_some_and(|apps| apps.iter().any(|app| app["pid"] == action["pid"]))
+        {
             j.error = Some("应用不在本次桌面清单中，请重新查看".into());
             j.actions.clear();
             return;
         }
-        if switches_workspace(&action) {
-            j.switching = true;
+        j.switching = workspace_change(&action, frame);
+        // A second Cmd+Q would often land on whichever unrelated application
+        // inherited focus. An intentional multi-app quit must target it first.
+        let quit = j.switching.as_ref().is_some_and(|s| s["kind"] == "quit");
+        if quit
+            && t.activity
+                .last()
+                .is_some_and(|last| last["quitPid"].is_u64() && last["kind"] == "dispatched")
+        {
+            j.error =
+                Some("已发出退出指令，请核实结果。退出其他应用前请先单独切换到指定应用。".into());
+            j.actions.clear();
+            return;
+        }
+        if j.switching.is_some() {
             j.actions.clear();
             j.status = Value::Null;
         }
@@ -866,6 +971,9 @@ impl Computer {
             action.clone()
         };
         record["app"] = frame["app"].clone();
+        if quit {
+            record["quitPid"] = frame["pid"].clone();
+        }
         record["dispatched"] = json!(true);
         record["duringSpeech"] = json!(early);
         t.activity
@@ -952,14 +1060,25 @@ impl Computer {
             }
             return None;
         }
-        t.failures = 0;
         if j.posted > 0 {
+            t.failures = 0;
             if !j.partial || j.version != t.version || !t.memory.needs_change() {
-                t.schedule(if j.switching { 550 } else { SETTLE });
+                t.schedule(if j.switching.is_some() { 550 } else { SETTLE });
             }
         } else if j.version != t.version {
             t.schedule(0);
         } else if let Some(op) = j.status["op"].as_str() {
+            if !j.partial && matches!(op, "wait" | "recall") {
+                let entry = j.status["index"]
+                    .as_u64()
+                    .map(|i| i as usize)
+                    .filter(|&i| op == "recall" && i < t.context.len());
+                match t.recovery.passive(op == "wait", entry) {
+                    Ok(Some(reason)) => t.replan(turn, reason),
+                    Err(reason) => return Some(ComputerReply::failed(reason)),
+                    _ => {}
+                }
+            }
             if op == "recall" {
                 let index = j.status["index"].as_u64().unwrap_or(u64::MAX) as usize;
                 t.history
@@ -967,7 +1086,7 @@ impl Computer {
                 t.schedule(0);
             } else if !j.partial {
                 if op == "wait" {
-                    t.schedule(RETRY)
+                    t.schedule(t.recovery.wait_ms())
                 } else {
                     return Some(ComputerReply::from_job(op, &j));
                 }
@@ -978,33 +1097,27 @@ impl Computer {
     fn next_input(t: &Turn) -> Option<(u64, Instant)> {
         t.jobs
             .values()
-            .filter(|j| !j.actions.is_empty() && t.stable.starts_with(&j.goal))
+            .filter(|j| {
+                !j.actions.is_empty()
+                    && t.stable.starts_with(&j.goal)
+                    && (!t.recovery.check_batch() || j.ended.is_some())
+            })
             .map(|j| (j.tag.1, j.last_focus.unwrap_or(t.start)))
             .min_by_key(|p| p.1)
     }
-    fn progress_budget(&self) -> Duration {
-        // Let an explicitly deeper planning request finish within its own timeout.
-        Duration::from_secs(if self.planners[0].profile.deep_reasoning() {
-            125
-        } else {
-            35
-        })
-    }
+    // Wake only for real work. The planner and native bridge enforce their
+    // own I/O limits; reasoning, editing and undo have no task deadline.
     fn deadline(&self) -> Option<Instant> {
         let t = self.current.as_ref()?;
-        let stall = t.is_final.then(|| t.progress + self.progress_budget());
         if self.posting.is_some() {
-            return stall;
+            return None;
         }
-        [stall, t.wake, Self::next_input(t).map(|p| p.1)]
+        t.wake
             .into_iter()
-            .flatten()
+            .chain(Self::next_input(t).map(|p| p.1))
             .min()
     }
     fn drive(&mut self, t: &mut Turn) -> Option<ComputerReply> {
-        if t.is_final && t.progress.elapsed() >= self.progress_budget() {
-            return Some(ComputerReply::failed("持续没有观察到进展，请检查当前画面"));
-        }
         if self.posting.is_none() {
             if let Some((i, due)) = Self::next_input(t)
                 && due <= Instant::now()

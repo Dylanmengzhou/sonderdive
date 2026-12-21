@@ -50,11 +50,24 @@ enum TextComposerTest {
       key(36)
       precondition(!box.isVisible && messages == ["请看一下当前页面\n帮我总结三条重点。"])
       box.clear()
+      let visible = panel.screen!.visibleFrame
+      panel.setFrameOrigin(visible.origin)
       box.present(below: panel)
+      let bottom = box.frame.minY
+      precondition(visible.contains(box.frame) && bottom > panel.frame.maxY)
       type(String(repeating: "很长的一段话", count: 1500))
       key(36)
       precondition(messages.count == 1 && box.isVisible && box.frame.height <= 204)
+      precondition(visible.contains(box.frame) && box.frame.minY == bottom)
+      // A visible draft follows the panel without overlapping it or losing focus.
+      panel.setFrameOrigin(NSPoint(x: visible.maxX - panel.frame.width, y: visible.maxY - panel.frame.height))
+      try? await Task.sleep(for: .milliseconds(80))
+      precondition(box.isKeyWindow && box.firstResponder === editor && !editor.string.isEmpty)
+      precondition(visible.contains(box.frame) && box.frame.maxY < panel.frame.minY)
+      precondition(abs(box.frame.maxX - visible.maxX) <= 9)
+      let top = box.frame.maxY
       box.clear()
+      precondition(box.frame.maxY == top && box.frame.height == 94)
       box.dismiss()
       panel.orderOut(nil)
       print("Text composer passed")

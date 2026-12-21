@@ -83,7 +83,10 @@ final class MacSession: NSObject {
   private let hud: VoicePanel
   private var closing = false
   private var finished = false
-  private var previous: NSRunningApplication?
+  private(set) var previous: NSRunningApplication?
+  var canRestoreFocus: Bool {
+    !closing && !finished && NSApp.keyWindow == nil && NSApp.modalWindow == nil
+  }
   init(_ hud: VoicePanel, previous: NSRunningApplication?) {
     self.hud = hud
     self.previous = previous

@@ -214,21 +214,54 @@ let permissions: PermissionController = MainActor.assumeIsolated {
 @MainActor func clearPanel(at point: CGPoint) throws {
   guard panel.isVisible, let primary = NSScreen.screens.first else { return }
   let p = CGPoint(x: point.x, y: primary.frame.maxY - point.y)
-  let frame = panel.frame
-  guard frame.insetBy(dx: -2, dy: -2).contains(p) else { return }
-  guard let visible = panel.screen?.visibleFrame else { throw Issue("无法定位语音面板所在屏幕") }
-  let x = min(max(frame.minX, visible.minX), visible.maxX - frame.width)
-  let edges = [visible.minY + 12, visible.maxY - frame.height - 12]
-  let choices = edges.map { NSRect(origin: CGPoint(x: x, y: $0), size: frame.size) }
-  guard
-    let next = choices.first(where: {
-      visible.contains($0) && !$0.insetBy(dx: -2, dy: -2).contains(p)
-    })
-  else { throw Issue("请将语音面板移出目标区域") }
-  panel.setFrame(next, display: true, animate: false)
+  guard panel.makeRoom(at: p) else { throw Issue("请将语音面板移出目标区域") }
 }
 
 var monitor: Any?
+#if TERRA_APP
+  // Only a planner observation can restore focus. The guard is rechecked on
+  // every wake-up and again after capture, including Escape and manual takeover.
+  @MainActor private func focusedFrame(
+    _ request: Obj, recovery: FocusRecovery, reply: @escaping (Obj) -> Void
+  ) {
+    guard let session = recorder.liveSession else { reply(["error": "录屏未启动"]); return }
+    let epoch = computerInputEpoch
+    func allowed() -> Bool {
+      epoch == computerInputEpoch && recorder.liveSession == session && lifecycle.canRestoreFocus
+        && !repairingModels && !openingModels && modelWindow?.isVisible != true
+        && permissions.window?.isVisible != true && !composer.isVisible
+        && (recorder.textActive ? permissions.canUseText : permissions.ready)
+    }
+    Task { @MainActor in
+      var recovery = recovery
+      guard let pid = await recovery.settle(dock: ComputerWorkspace.lastDockTarget,
+                                             previous: lifecycle.previous, allowed: allowed)
+      else {
+        reply(["error": allowed() ? "暂时无法确认前台应用" : "任务已打断"])
+        return
+      }
+      guard allowed() else { reply(["error": "任务已打断"]); return }
+      var params = request
+      params["freshFrame"] = recovery.needsFreshFrame
+      recorder.computerFrame(params) { frame in
+        guard allowed() else { reply(["error": "任务已打断"]); return }
+        guard frame["jpeg"] != nil else { reply(frame); return }
+        guard FocusRecovery.matches(frame, expected: pid,
+          current: NSWorkspace.shared.frontmostApplication?.processIdentifier)
+        else { reply(["error": "采集期间前台已变化"]); return }
+        var result = frame
+        result["workspace"] = ComputerWorkspace.inventory()
+        if case .quit(let originalPID) = recovery.intent,
+          let original = ComputerWorkspace.lastKeyTarget, original.processIdentifier == originalPID
+        {
+          result["quitTargetRunning"] = !original.isTerminated
+        }
+        reply(result)
+      }
+    }
+  }
+#endif
+
 @MainActor func route(_ r: Obj) {
   let id = r["id"] as? Int ?? 0
   func reply(_ obj: Obj) {
@@ -319,10 +352,17 @@ var monitor: Any?
       ])
     case "computerFrame":
       guard quiet || permissions.ready || (recorder.textActive && permissions.canUseText) else { throw Issue("Terra 权限不足") }
-      let workspace = ComputerWorkspace.inventory()
+      #if TERRA_APP
+        if let recovery = FocusRecovery(r) {
+          focusedFrame(r, recovery: recovery, reply: reply)
+          return
+        }
+      #endif
       recorder.computerFrame(r) { frame in
         var result = frame
-        if frame["jpeg"] != nil { result["workspace"] = workspace }
+        if frame["jpeg"] != nil && r["preview"] as? Bool != true {
+          result["workspace"] = ComputerWorkspace.inventory()
+        }
         reply(result)
       }
     case "cancelComputer":
@@ -353,6 +393,7 @@ var monitor: Any?
       guard quiet || (textOnly ? permissions.refresh().canUseText : permissions.refresh().ready)
       else { throw Issue("Terra 权限不足") }
       guard let directory = r["directory"] as? String else { throw Issue("录屏路径缺失") }
+      ComputerWorkspace.clearTargets()
       recorder.start(directory: directory, textOnly: textOnly) { result in
         #if TERRA_APP
           if textOnly && result["error"] == nil { composer.clear() }
@@ -360,6 +401,7 @@ var monitor: Any?
         reply(result)
       }
     case "recordStop":
+      ComputerWorkspace.clearTargets()
       recorder.stop(completion: reply)
     case "listen":
       guard quiet || permissions.refresh().ready else { throw Issue("Terra 权限不足") }
@@ -411,6 +453,22 @@ var monitor: Any?
     if !quiet { permissions.start() }
   #endif
   if !quiet {
+    #if TERRA_APP
+      // The global monitor does not receive keystrokes delivered to Terra.
+      // Leave text editing and settings windows to their own key handlers.
+      _ = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
+        guard e.keyCode == 53, e.cgEvent?.getIntegerValueField(.eventSourceUserData) != marker
+        else { return e }
+        let stopped = MainActor.assumeIsolated {
+          guard lifecycle.canRestoreFocus, recorder.liveSession != nil, !composer.isVisible
+          else { return false }
+          cancelComputerInput()
+          emit(["event": "stop"])
+          return true
+        }
+        return stopped ? nil : e
+      }
+    #endif
     monitor = NSEvent.addGlobalMonitorForEvents(matching: [
       .keyDown, .leftMouseDown, .rightMouseDown, .scrollWheel,
     ]) { e in

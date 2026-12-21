@@ -7,7 +7,7 @@ import WebKit
   // These Core Animation interfaces are not public API. Keep the plain transparent
   // renderer on systems where the backing layer or the filter isn't available.
   private static let lensDiameter: CGFloat = 46
-  private static func makeLens() -> CALayer? {
+  private static func makeLens(in space: CGColorSpace) -> CALayer? {
     let create = NSSelectorFromString("filterWithType:")
     guard #available(macOS 26, *),
       let type = NSClassFromString("CABackdropLayer") as? CALayer.Type,
@@ -19,11 +19,12 @@ import WebKit
       filter.responds(to: NSSelectorFromString("inputKeys")),
       let keys = filter.value(forKey: "inputKeys") as? [String],
       Set(["inputMaskImage", "inputOffset", "inputAmount"]).isSubset(of: keys),
-      let map = radialMap()
+      let map = radialMap(in: space)
     else { return nil }
     filter.setValue(map, forKey: "inputMaskImage")
     filter.setValue(NSValue(point: NSPoint(x: 0.5, y: 0.5)), forKey: "inputOffset")
-    filter.setValue(-lensDiameter * 0.48, forKey: "inputAmount")
+    // Sample half the radius near the centre for roughly 2× magnification.
+    filter.setValue(-lensDiameter * 0.5, forKey: "inputAmount")
     let lens = type.init()
     lens.setValue(true, forKey: "windowServerAware")
     lens.setValue(1.0, forKey: "scale")
@@ -37,10 +38,10 @@ import WebKit
 
   // R and G encode signed X/Y displacement about 0.5; blue is the filter weight.
   // Ease to the unmodified desktop before the edge of the water highlight.
-  private static func radialMap() -> CGImage? {
+  private static func radialMap(in space: CGColorSpace) -> CGImage? {
     let n = 128
     guard let ctx = CGContext(data: nil, width: n, height: n, bitsPerComponent: 8,
-      bytesPerRow: n * 4, space: CGColorSpaceCreateDeviceRGB(),
+      bytesPerRow: n * 4, space: space,
       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
       let bytes = ctx.data?.assumingMemoryBound(to: UInt8.self) else { return nil }
     for y in 0..<n {
@@ -58,7 +59,7 @@ import WebKit
     }
     return ctx.makeImage()
   }
-  private let lens = PanelOrb.makeLens()
+  private var lens: CALayer?
   private let water = WKWebView(frame: .zero, configuration: {
     let configuration = WKWebViewConfiguration()
     configuration.websiteDataStore = .nonPersistent()
@@ -81,7 +82,9 @@ import WebKit
     water.navigationDelegate = self
     wantsLayer = true
     layerUsesCoreImageFilters = false
-    if let lens { layer?.insertSublayer(lens, at: 0) }
+    NSWorkspace.shared.notificationCenter.addObserver(
+      self, selector: #selector(spaceChanged), name: NSWorkspace.activeSpaceDidChangeNotification,
+      object: nil)
     addSubview(water)
     water.loadHTMLString(Self.document, baseURL: nil)
     setAccessibilityElement(true)
@@ -89,6 +92,31 @@ import WebKit
   }
   required init?(coder: NSCoder) { nil }
   override func hitTest(_ point: NSPoint) -> NSView? { nil }
+  override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); bindLens() }
+  override func viewDidChangeBackingProperties() {
+    super.viewDidChangeBackingProperties()
+    bindLens()
+  }
+  @objc private func spaceChanged() {
+    // Rebind the system backdrop even when the WebGL animation is paused.
+    bindLens()
+    if !live { refresh() }
+  }
+  private func bindLens() {
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    defer { CATransaction.commit() }
+    lens?.removeFromSuperlayer()
+    lens = nil
+    guard let window, let layer else { return }
+    // Mask channels are coordinates. Converting a generic RGB map to the
+    // display profile would mix X and Y and skew the magnified text.
+    let space = window.screen?.colorSpace?.cgColorSpace ?? CGColorSpaceCreateDeviceRGB()
+    guard let next = Self.makeLens(in: space) else { return }
+    next.position = CGPoint(x: bounds.midX, y: bounds.midY)
+    layer.insertSublayer(next, at: 0)
+    lens = next
+  }
   override func layout() {
     super.layout()
     lens?.position = CGPoint(x: bounds.midX, y: bounds.midY)
@@ -103,9 +131,10 @@ import WebKit
     water.loadHTMLString(Self.document, baseURL: nil)
   }
   override func viewDidHide() { super.viewDidHide(); refresh() }
-  override func viewDidUnhide() { super.viewDidUnhide(); refresh() }
+  override func viewDidUnhide() { super.viewDidUnhide(); bindLens(); refresh() }
   func setState(listening: Bool, working: Bool, hovered: Bool, blocked: Bool) {
-    alphaValue = blocked ? 0.55 : hovered ? 1 : 0.96
+    // Fading the backdrop itself would superimpose the unmagnified text.
+    water.alphaValue = blocked ? 0.55 : hovered ? 1 : 0.96
     let active = (listening || working) && !blocked
     if live != active {
       live = active
@@ -133,7 +162,7 @@ import WebKit
 <style>
 body{margin:0;background:transparent;overflow:hidden}
 canvas{width:100vw;height:100vh}
-#fallback{position:absolute;inset:21%;border-radius:50%;background:radial-gradient(circle at 30% 24%,#fff,#91c3df7a 18%,#598ba752 60%,#deffffbc)}
+#fallback{position:absolute;inset:21%;border-radius:50%;box-shadow:inset 0 0 4px #305b7c66,inset 1px 1px 2px #ffffffb0;background:radial-gradient(ellipse at 30% 24%,#fff,transparent 12%)}
 </style>
 <div id="fallback"></div><canvas width="192" height="192" id="waterView"></canvas>
 <script id="water" type="x-shader/x-fragment">#version 300 es
@@ -308,12 +337,20 @@ void main(){
   col+=weight*vec3(.002,.004,.007);
   col=bubbles(col,p,refract(ray,n,1./1.333),depth);
   col=expose(col);
-  float edge=pow(1.-clamp(abs(dot(ray,n)),0.,1.),1.25);
+  // Leave the centre clear. Limit the diffuse shading to a thin band
+  // inside the silhouette and let reflections cover it, not darken it.
+  float edge=clamp(1.-abs(dot(ray,n)),0.,1.);
+  float rim=smoothstep(.26,.72,edge);
   float light=max(col.r,max(col.g,col.b));
-  float glint=smoothstep(.105,.74,light);
-  float alpha=clamp(.21+.84*edge+glint,0.,1.);
-  vec3 shade=vec3(.055,.088,.122)*alpha;
-  pixel=vec4(min(shade+col*(glint+.42*edge+.12),vec3(alpha)),alpha);
+  float glint=smoothstep(.16,.78,light);
+  float arc=dot(n,normalize(vec3(-.65,.75,0.)));
+  float crest=smoothstep(.67,.9,edge);
+  float sparkle=pow(abs(arc),4.)*smoothstep(.29,.55,edge);
+  float shadow=.012+.34*rim;
+  vec3 tint=vec3(.08,.22,.34)*shadow;
+  float highlight=mix(.32*crest+.62*sparkle,1.,glint);
+  vec3 shine=mix(vec3(.93,.99,1.),col/max(.001,light),glint);
+  pixel=vec4(mix(tint,shine,highlight),mix(shadow,1.,highlight));
 }
 </script>
 <script>

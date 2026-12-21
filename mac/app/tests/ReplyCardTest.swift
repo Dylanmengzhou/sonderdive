@@ -51,6 +51,10 @@ enum ReplyCardTest {
     let card = ReplyCard()
     let hud = CGRect(x: display.frame.midX - 170, y: display.visibleFrame.maxY - 108,
                      width: 340, height: 100)
+    func overEdge(of rect: CGRect) -> CGRect {
+      CGRect(x: rect.midX < display.visibleFrame.midX ? rect.minX : rect.maxX - 120,
+             y: rect.midY - 50, width: 120, height: 100)
+    }
     func present(_ content: String, _ meta: [String: Any]) async {
       await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
         card.present(content, layout: meta, avoiding: hud, snapshot: { scene }) {
@@ -137,6 +141,16 @@ enum ReplyCardTest {
     let aside = card.companion!
     precondition(aside.isVisible && !aside.frame.intersects(card.frame))
     precondition(aside.bubbles.string == "不客气。" && card.frame == report && card.bubbles.page == 1)
+    let originalAside = aside.frame
+    card.hudMoved(to: hud)
+    precondition(card.frame == report && aside.frame == originalAside)
+    for obstacle in [overEdge(of: originalAside), overEdge(of: report)] {
+      card.hudMoved(to: obstacle)
+      precondition(card.companion === aside && aside.isVisible && card.bubbles.page == 1)
+      precondition(!card.frame.intersects(obstacle) && !aside.frame.intersects(obstacle))
+      precondition(!aside.frame.intersects(card.frame))
+    }
+    card.hudMoved(to: hud)
     card.beginInput()
     card.beginInput()
     card.endInput()
@@ -153,8 +167,11 @@ enum ReplyCardTest {
     precondition(card.bubbles.page == 1)
     button("关闭回复").performClick(nil)
     precondition(!card.isVisible && card.bubbles.string.isEmpty)
+    let restoreObstacle = overEdge(of: card.frame)
+    card.hudMoved(to: restoreObstacle)
+    precondition(!card.isVisible)
     card.restore()
-    precondition(card.isVisible && card.bubbles.page == 1)
+    precondition(card.isVisible && card.bubbles.page == 1 && !card.frame.intersects(restoreObstacle))
     let count = card.bubbles.pageCount
     for page in 2..<count {
       precondition(button("下一页").isEnabled)
@@ -174,6 +191,18 @@ enum ReplyCardTest {
     precondition(!card.isVisible && card.hasHistory)
     card.restore()
     precondition(card.isVisible && card.bubbles.string.hasPrefix("今日简报"))
+    // A drag can finish after a reply arrives but before its snapshot is ready.
+    let pendingObstacle = card.frame
+    card.dismiss()
+    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+      card.present("收到", layout: layout, avoiding: hud, snapshot: {
+        card.hudMoved(to: pendingObstacle)
+        return scene
+      }) { rect, _, _, _ in
+        precondition(card.isVisible && !rect.intersects(pendingObstacle))
+        continuation.resume()
+      }
+    }
     card.clearHistory()
     card.restore()
     precondition(!card.hasHistory && !card.isVisible && card.bubbles.string.isEmpty)

@@ -168,6 +168,22 @@ final class ReplyCard: NSPanel {
     companion = nil
   }
 
+  // Move only the windows. Rebuilding their contents would interrupt a
+  // pending reply, discard a companion or reset the reader's selection.
+  func hudMoved(to hud: CGRect) {
+    guard hasHistory else { return }
+    avoid([hud])
+    companion?.avoid([hud, frame])
+  }
+
+  private func avoid(_ updated: [CGRect]) {
+    obstacles = updated
+    guard isVisible, let screen, obstacles.contains(where: { $0.intersects(frame) }) else { return }
+    setFrameOrigin(ReplyPlacement.origin(image: nil, screen: screen.frame,
+      visible: screen.visibleFrame.insetBy(dx: 12, dy: 12), size: frame.size, focus: nil,
+      obstacles: obstacles, preferred: CGPoint(x: frame.minX, y: frame.maxY)))
+  }
+
   @objc func dismiss() {
     placement?.cancel()
     closeCompanion()
@@ -306,6 +322,7 @@ final class ReplyCard: NSPanel {
     let keep = isVisible && policy == "keep"
     if !keep { placement?.cancel() }
     closeCompanion()
+    obstacles = [hud] + extraObstacles
     history.append(Entry(text: content, style: ReplyStyle(styleFields)))
     if history.count > 20 {
       // Keep the entry the user is still reading even during long conversations.
@@ -330,7 +347,6 @@ final class ReplyCard: NSPanel {
     }
     folded = false
     index = history.count - 1
-    obstacles = [hud] + extraObstacles
     placement = Task { @MainActor [weak self] in
       let scene = await snapshot()
       guard !Task.isCancelled, let self else { return }
@@ -353,12 +369,18 @@ final class ReplyCard: NSPanel {
       let canvas = ReplyBubbles(frame: .zero)
       let size = self.measure(canvas, available: visible.size)
       let pointer = CGRect(x: mouse.x - 24, y: mouse.y - 24, width: 48, height: 48)
-      let protected = self.obstacles + [pointer]
-      let origin = await Task.detached(priority: .userInitiated) {
-        ReplyPlacement.origin(image: sample?.image, screen: screen, visible: visible,
-          size: size, focus: focus, obstacles: protected, preferred: suggested)
-      }.value
-      guard !Task.isCancelled else { return }
+      // The HUD can move while the background worker is scoring positions.
+      var origin: CGPoint
+      var sampled: [CGRect]
+      repeat {
+        sampled = self.obstacles
+        let protected = sampled + [pointer]
+        origin = await Task.detached(priority: .userInitiated) {
+          ReplyPlacement.origin(image: sample?.image, screen: screen, visible: visible,
+            size: size, focus: focus, obstacles: protected, preferred: suggested)
+        }.value
+        guard !Task.isCancelled else { return }
+      } while sampled != self.obstacles
       let pixel = target.backingScaleFactor
       let aligned = CGPoint(x: (origin.x * pixel).rounded() / pixel, y: (origin.y * pixel).rounded() / pixel)
       let rect = CGRect(origin: aligned, size: size)
@@ -367,6 +389,7 @@ final class ReplyCard: NSPanel {
         _ = self.measure(canvas, available: visible.size)
       }
       self.display(canvas, frame: rect)
+      self.companion?.avoid(self.obstacles + [self.frame])
       canvas.play()
       self.orderFrontRegardless()
       placed(self.frame, display, focus != nil, sample != nil)

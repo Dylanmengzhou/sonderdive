@@ -212,8 +212,7 @@ impl Message {
             "{} 动作流失败",
             self.api.name()
         );
-        // Only textual assistant output can enter the action decoder. Ignore
-        // thinking, signatures, reasoning_content and unknown event types.
+        // Only textual assistant output can enter the action decoder.
         let delta = match self.api {
             Api::Claude => match chunk["type"].as_str() {
                 Some("message_start") => {
@@ -223,6 +222,12 @@ impl Message {
                 Some("content_block_delta") if chunk["delta"]["type"] == "text_delta" => {
                     ensure!(!self.stopped, "Claude 响应顺序无效");
                     &chunk["delta"]["text"]
+                }
+                Some("content_block_delta") if chunk["delta"]["type"] == "thinking_delta" => {
+                    if !self.stopped {
+                        stream.reasoning_delta(&chunk["delta"]["thinking"], None);
+                    }
+                    return Ok(None);
                 }
                 Some("message_delta") => {
                     self.metadata(&chunk);
@@ -247,6 +252,7 @@ impl Message {
                     self.api.name()
                 );
                 let first = &choices[0];
+                stream.reasoning_delta(&first["delta"]["reasoning_content"], None);
                 if !first["finish_reason"].is_null() {
                     ensure!(
                         first["finish_reason"] == "stop",

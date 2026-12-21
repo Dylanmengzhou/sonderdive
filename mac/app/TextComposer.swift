@@ -42,7 +42,7 @@ private final class CommandEditor: NSTextView {
   private let hint = NSTextField(labelWithString: "")
   private let send = NSButton()
   private let submit: (String) -> Bool
-  private var top: CGFloat = 0
+  private weak var panel: NSWindow?
   private var draft: String { editor.string.trimmingCharacters(in: .whitespacesAndNewlines) }
 
   override var canBecomeKey: Bool { true }
@@ -73,6 +73,7 @@ private final class CommandEditor: NSTextView {
     scroll.drawsBackground = false
     scroll.hasVerticalScroller = false
     scroll.frame = NSRect(x: 16, y: 44, width: 384, height: 36)
+    scroll.autoresizingMask = .width
     editor.frame = NSRect(origin: .zero, size: scroll.contentSize)
     editor.isRichText = false
     editor.isAutomaticQuoteSubstitutionEnabled = false
@@ -101,7 +102,9 @@ private final class CommandEditor: NSTextView {
     hint.font = .systemFont(ofSize: 11)
     hint.textColor = .secondaryLabelColor
     hint.frame = NSRect(x: 16, y: 15, width: 340, height: 16)
+    hint.autoresizingMask = .width
     send.frame = NSRect(x: 372, y: 7, width: 34, height: 34)
+    send.autoresizingMask = .minXMargin
     send.isBordered = false
     send.image = NSImage(systemSymbolName: "arrow.up.circle.fill", accessibilityDescription: "发送")
     send.symbolConfiguration = .init(pointSize: 25, weight: .medium)
@@ -109,13 +112,14 @@ private final class CommandEditor: NSTextView {
     send.action = #selector(sendText)
     send.toolTip = "发送 · 回车"
     for v in [placeholder, scroll, hint, send] as [NSView] { material.addSubview(v) }
+    NotificationCenter.default.addObserver(self, selector: #selector(reposition(_:)),
+      name: NSWindow.didMoveNotification, object: nil)
+    NotificationCenter.default.addObserver(self, selector: #selector(reposition(_:)),
+      name: NSApplication.didChangeScreenParametersNotification, object: nil)
   }
 
   func present(below panel: NSWindow) {
-    guard let visible = (panel.screen ?? NSScreen.main)?.visibleFrame else { return }
-    top = min(visible.maxY, max(visible.minY + 204, panel.frame.minY + 8))
-    let left = max(visible.minX + 8, min(panel.frame.midX - frame.width / 2, visible.maxX - frame.width - 8))
-    setFrameOrigin(NSPoint(x: left, y: top - frame.height))
+    self.panel = panel
     refresh()
     makeKeyAndOrderFront(nil)
     makeFirstResponder(editor)
@@ -139,15 +143,31 @@ private final class CommandEditor: NSTextView {
     placeholder.isHidden = !editor.string.isEmpty
     hint.stringValue = tooLong ? "最多输入 8192 个字符" : "执行时本机录屏，不开麦   ·   ⇧ 回车换行   ·   Esc 收起"
     hint.textColor = tooLong ? .systemRed : .secondaryLabelColor
-    guard let layout = editor.layoutManager, let container = editor.textContainer else { return }
+    layoutEditor()
+  }
+  @objc private func reposition(_ note: Notification) {
+    guard isVisible, note.name != NSWindow.didMoveNotification || note.object as? NSWindow === panel else { return }
+    layoutEditor()
+  }
+  private func layoutEditor() {
+    guard let panel, let screen = panel.screen ?? NSScreen.main,
+      let layout = editor.layoutManager, let container = editor.textContainer else { return }
+    let bounds = screen.visibleFrame.insetBy(dx: 8, dy: 8)
+    let width = min(416, bounds.width)
+    if frame.width != width { setContentSize(NSSize(width: width, height: frame.height)) }
+    let left = max(bounds.minX, min(panel.frame.midX - width / 2, bounds.maxX - width))
+    // Choose the side for the fully expanded draft, so typing never flips the editor.
+    let below = panel.frame.minY - 4 - bounds.minY
+    let above = bounds.maxY - panel.frame.maxY - 4
+    let maxHeight: CGFloat = 204
+    let down = below >= maxHeight || below >= above
     layout.ensureLayout(for: container)
-    let height = min(146, max(36, ceil(max(layout.usedRect(for: container).maxY,
-                                          layout.extraLineFragmentRect.maxY)) + 2))
-    if frame.height != height + 58 {
-      setFrame(NSRect(x: frame.minX, y: top - height - 58, width: frame.width, height: height + 58),
-               display: true)
-    }
-    scroll.frame.size.height = height
+    let textHeight = ceil(max(layout.usedRect(for: container).maxY, layout.extraLineFragmentRect.maxY)) + 2
+    let height = max(94, min(textHeight + 58, maxHeight, max(below, above)))
+    let y = down ? panel.frame.minY - 4 - height : panel.frame.maxY + 4
+    let rect = NSRect(x: left, y: max(bounds.minY, min(y, bounds.maxY - height)), width: width, height: height)
+    if frame != rect { setFrame(rect, display: true) }
+    scroll.frame.size.height = height - 58
     placeholder.setFrameOrigin(NSPoint(x: 16, y: frame.height - 14 - placeholder.frame.height))
   }
   @objc private func sendText() {

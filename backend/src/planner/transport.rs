@@ -105,6 +105,10 @@ fn update(mut event: Value, stream: &mut Stream<'_>) -> Result<Update> {
             stream.push(delta, event.get("sequence_number"))?;
             Ok(Update::Continue)
         }
+        Some("response.reasoning_text.delta" | "response.reasoning_summary_text.delta") => {
+            stream.reasoning_delta(&event["delta"], event["sequence_number"].as_u64());
+            Ok(Update::Continue)
+        }
         Some("response.completed" | "response.incomplete") => {
             ensure!(event["response"].is_object(), "OpenAI 响应为空");
             Ok(Update::Response(event["response"].take()))
