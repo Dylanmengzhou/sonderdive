@@ -5,6 +5,19 @@ const protocol = {
   anthropic: ['https://api.anthropic.com/v1', '/messages', 'output_config.effort'],
   deepseek: ['https://api.deepseek.com', '/chat/completions', 'reasoning_effort']
 }
+// A preset for Responses. Keep the stored protocol and Keychain identity
+// identical to a manually configured entry for this endpoint.
+const tokrouter = {baseURL:'https://aigc.sankuai.com/v1', model:'tokrouter.gpt-6.2-sol-m17'}
+const routerModel = model => /^tokrouter\..+/.test(model.trim())
+
+function apiChoice(entry) {
+  if (entry.api === 'openai' && routerModel(entry.model)) {
+    try {
+      if (new URL(endpoint(entry)).href === tokrouter.baseURL + '/responses') return 'tokrouter'
+    } catch { /* The address may still be in progress. */ }
+  }
+  return entry.api
+}
 
 function uuid() {
   const bytes = crypto.getRandomValues(new Uint8Array(16))
@@ -107,7 +120,7 @@ export function modelScreen(invoke, ask) {
     cloud = library.cloudSpeech
     forget = false
     $('secret').value = ''
-    for (const key of ['name','model','api','baseURL']) $(key).value = draft[key]
+    for (const key of ['name','model','baseURL']) $(key).value = draft[key]
     $('heading').textContent = speech() ? '语音识别' : page === 'new' ? '添加模型' : draft.name || draft.model
     $('heading').title = $('heading').textContent
     $('rename').hidden = speech() || page === 'new'
@@ -158,7 +171,8 @@ export function modelScreen(invoke, ask) {
     }
     $('add').classList.toggle('selected',page === 'new')
     for (const e of library.entries) {
-      const summary = [...$('api').options].find(o => o.value === e.api)?.text
+      const choice = apiChoice(e)
+      const summary = [...$('api').options].find(o => o.value === choice)?.text
       add(e.id,local(e)?'computer':'layers',e.name || e.model,summary)
     }
     $('provider').textContent = library.cloudSpeech ? '火山引擎' : '本机识别'
@@ -219,9 +233,10 @@ export function modelScreen(invoke, ask) {
     feedback()
     const dirty = changed()
     const [base,suffix,param] = protocol[draft.api]
+    $('api').value = apiChoice(draft)
     $('baseURL').placeholder = base
     $('baseURL').title = endpoint(draft)
-    $('official').hidden = draft.api === 'chat' || draft.baseURL === base
+    $('official').hidden = draft.api === 'chat' || draft.baseURL === base || $('api').value === 'tokrouter'
     $('suffix').hidden = !draft.baseURL || draft.baseURL.trim().replace(/\/+$/, '').endsWith(suffix)
     $('suffix').textContent = '+ ' + suffix
     $('endpoint-change').hidden = !original.hasKey || sameEndpoint() || !!$('secret').value
@@ -292,9 +307,20 @@ export function modelScreen(invoke, ask) {
     }
   }
   $('api').onchange = () => {
-    const preset = !draft.baseURL || (draft.api !== 'chat' && draft.baseURL === protocol[draft.api][0])
-    draft.api = $('api').value
-    if (preset) $('baseURL').value = draft.api === 'chat' ? '' : protocol[draft.api][0]
+    const choice = $('api').value
+    const wasRouter = apiChoice(draft) === 'tokrouter'
+    const preset = wasRouter || !draft.baseURL || (draft.api !== 'chat' && draft.baseURL === protocol[draft.api][0])
+    if (choice === 'tokrouter') {
+      draft.api = 'openai'
+      $('baseURL').value = tokrouter.baseURL
+      if (!routerModel(draft.model)) $('model').value = draft.model = tokrouter.model
+      draft.selectedLevel = null
+      levels()
+    } else {
+      draft.api = choice
+      if (wasRouter && draft.model === tokrouter.model) $('model').value = draft.model = ''
+      if (preset) $('baseURL').value = choice === 'chat' ? '' : protocol[choice][0]
+    }
     $('baseURL').oninput()
   }
   $('official').onclick = () => { $('baseURL').value = protocol[draft.api][0]; $('baseURL').oninput() }

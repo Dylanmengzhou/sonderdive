@@ -11,6 +11,8 @@ use tokio_tungstenite::{
 
 pub(super) const OPENAI_RESPONSES: &str = "https://api.openai.com/v1/responses";
 
+const TOKROUTER_RESPONSES: &str = "https://aigc.sankuai.com/v1/responses";
+
 #[derive(Clone)]
 pub(super) struct Endpoint {
     pub url: reqwest::Url,
@@ -221,19 +223,37 @@ impl Sse {
     }
 }
 
-pub(super) async fn http(
+pub(super) fn responses_request(
     client: &reqwest::Client,
     profile: &Profile,
     mut body: Value,
-    stream: &mut Stream<'_>,
-) -> Result<Value> {
+) -> reqwest::RequestBuilder {
     body["stream"] = Value::Bool(true);
     let mut request = client.post(profile.endpoint.url.clone());
     if !profile.key.is_empty() {
         request = request.bearer_auth(&profile.key);
     }
-    let mut response = request
-        .json(&body)
+    // Route only this gateway's namespaced models. A model ID alone must
+    // never redirect a request or add headers to another provider.
+    if profile.provider == "openai"
+        && profile.endpoint.url.as_str() == TOKROUTER_RESPONSES
+        && profile
+            .model
+            .strip_prefix("tokrouter.")
+            .is_some_and(|id| !id.is_empty())
+    {
+        request = request.header("x-context-provider", "tokrouter");
+    }
+    request.json(&body)
+}
+
+pub(super) async fn http(
+    client: &reqwest::Client,
+    profile: &Profile,
+    body: Value,
+    stream: &mut Stream<'_>,
+) -> Result<Value> {
+    let mut response = responses_request(client, profile, body)
         .send()
         .await
         .map_err(|_| anyhow::anyhow!("无法连接 OpenAI HTTP 服务"))?;

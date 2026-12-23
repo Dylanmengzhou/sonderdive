@@ -186,7 +186,7 @@ form {justify-content:flex-end;gap:9px;margin-top:18px}
   .art .row {flex-wrap:wrap}
 }
 @media(max-width:550px){
-  #models {grid-template-columns:1fr;grid-template-rows:auto 1fr}
+  #models {grid-template-columns:minmax(0,1fr);grid-template-rows:auto 1fr}
   aside {padding:36px 12px 6px;display:flex;flex-direction:row;align-items:center;gap:5px}
   .brand,.library-label,#speech-link::before {display:none}
   #add,#speech-link {margin:0}

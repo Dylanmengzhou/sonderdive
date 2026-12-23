@@ -1111,3 +1111,109 @@ fn first_text_timing_skips_empty_chunks_and_uncommitted_retries() {
     stream.push("{", None).unwrap();
     assert!(stream.first_text_ms.unwrap() >= first);
 }
+
+#[test]
+fn tokrouter_header_is_scoped_to_the_exact_gateway_and_model_namespace() {
+    let client = reqwest::Client::new();
+    let model = "tokrouter.gpt-6.2-sol-m17";
+    let base = "https://aigc.sankuai.com/v1";
+    for (url, id, routed) in [
+        (base, model, true),
+        (
+            "https://AIGC.SANKUAI.COM:443/v1/responses/",
+            "tokrouter.another",
+            true,
+        ),
+        (base, "tokrouter.", false),
+        (base, "other.tokrouter.gpt-6.2-sol-m17", false),
+        (base, "gpt-6.2-sol", false),
+        ("https://api.openai.com/v1", model, false),
+        ("https://aigc.sankuai.com.invalid/v1", model, false),
+        ("https://aigc.sankuai.com:8443/v1", model, false),
+        ("https://aigc.sankuai.com/custom/v1", model, false),
+        ("http://127.0.0.1:1234/v1", model, false),
+    ] {
+        let p = Profile::parse(json!({
+            "provider":"openai","baseUrl":url,"model":id,"apiKey":"fixture-token"
+        }))
+        .unwrap();
+        let req = transport::responses_request(&client, &p, json!({"model":id,"input":"你好"}))
+            .build()
+            .unwrap();
+        assert_eq!(
+            req.headers()
+                .get("x-context-provider")
+                .map(|v| v.to_str().unwrap()),
+            routed.then_some("tokrouter"),
+            "{url} {id}"
+        );
+        if routed {
+            assert!(!p.official_responses());
+            assert_eq!(req.url().as_str(), "https://aigc.sankuai.com/v1/responses");
+            assert_eq!(req.headers()["authorization"], "Bearer fixture-token");
+            assert_eq!(req.headers()["content-type"], "application/json");
+            let body: Value =
+                serde_json::from_slice(req.body().unwrap().as_bytes().unwrap()).unwrap();
+            assert_eq!(body, json!({"model":id,"input":"你好","stream":true}));
+        }
+    }
+}
+
+#[tokio::test]
+async fn tokrouter_stream_keeps_planner_images_and_structured_actions() {
+    let p = Profile::parse(json!({
+        "provider":"openai", "baseUrl":"https://aigc.sankuai.com/v1/responses",
+        "model":"tokrouter.gpt-6.2-sol-m17", "apiKey":"fixture-only", "volcKey":"speech-only",
+        "screenInput":"image"
+    }))
+    .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut a = args();
+    a["image"] = json!("fixtureJPEG");
+    let shape = RequestShape::from_args(&a);
+    let body = protocol::configured_request(&a, shape, &p);
+    let mut req = transport::responses_request(&client, &p, body)
+        .build()
+        .unwrap();
+    // Substitute only the destination of the already built HTTPS request.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let local = format!(
+        "http://{}{}",
+        listener.local_addr().unwrap(),
+        req.url().path()
+    );
+    *req.url_mut() = local.parse().unwrap();
+    let text = r#"{"actions":[{"op":"done","text":"你好","focus":null}]}"#;
+    let data = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        delta(text),
+        json!({"type":"response.completed","response":response(text)})
+    );
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{}",
+        data.len(),
+        data
+    );
+    let ((headers, body), result) = timeout(Duration::from_secs(5), async {
+        tokio::join!(serve_once(&listener, &reply), client.execute(req))
+    })
+    .await
+    .unwrap();
+    assert!(headers.starts_with("POST /v1/responses HTTP/"));
+    let headers = headers.to_ascii_lowercase();
+    assert!(headers.contains("authorization: bearer fixture-only"));
+    assert!(headers.contains("x-context-provider: tokrouter"));
+    assert!(!headers.contains("speech-only"));
+    assert_eq!(body["model"], p.model);
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["text"]["format"]["type"], "json_schema");
+    assert!(body.get("reasoning").is_none());
+    assert!(body["input"].to_string().contains("fixtureJPEG"));
+    let events = StdMutex::new(Vec::new());
+    let emit = |v| events.lock().unwrap().push(v);
+    let mut stream = Stream::new(shape, &emit);
+    let bytes = result.unwrap().bytes().await.unwrap();
+    let done = Sse::default().push(&bytes, &mut stream).unwrap().unwrap();
+    completed(Ok(done), &mut stream).unwrap();
+    assert_eq!(events.lock().unwrap().last().unwrap()["text"], "你好");
+}
