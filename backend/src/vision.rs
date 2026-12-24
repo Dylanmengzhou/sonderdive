@@ -241,6 +241,19 @@ fn round(x: f64) -> f64 {
     (x * 1000.).round() / 1000.
 }
 impl Memory {
+    /// A waiting planner needs the whole desktop, even if the last gesture
+    /// tracked a small region. Reuse the pixels decoded by observe().
+    pub fn same_screen(&self, previous: &Self) -> bool {
+        match (&previous.current, &self.current) {
+            (Some(a), Some(b)) if a.view == b.view => {
+                Arc::ptr_eq(&a.pixels, &b.pixels)
+                    || Compare::between(a, b).diff(a.full).bounds.is_none()
+            }
+            (None, None) => self.undecoded.is_some() && self.undecoded == previous.undecoded,
+            _ => false,
+        }
+    }
+
     pub fn pace(&self) -> f64 {
         self.pace.max(1.)
     }
@@ -448,6 +461,53 @@ mod tests {
         }
         json!({"width":r.width,"height":r.height,"pid":pid,"displayID":1,"jpeg":encode(&rgb,r)})
     }
+    #[test]
+    fn wait_detects_small_changes_outside_the_last_gesture() {
+        let mut original = Memory::default();
+        original.observe(&panel(34, 1), &[], 1);
+        let drag = json!({"op":"drag","points":[[38,80],[70,80],[104,80]]});
+        original.observe(&panel(100, 1), &[drag], 2);
+        let snapshot = original.current.as_ref().unwrap();
+        let mut pixels = snapshot.pixels.as_ref().clone();
+        // A tiny indicator near the top right, outside the drag's region.
+        for y in 4..8 {
+            let i = 3 * (y * snapshot.full.width + 212);
+            pixels[i..i + 12].fill(0);
+        }
+        let mut frame = panel(100, 1);
+        frame["jpeg"] = json!(encode(&pixels, snapshot.full));
+        let mut candidate = original.clone();
+        assert!(!candidate.observe(&frame, &[], 3).changed);
+        assert!(!candidate.same_screen(&original));
+    }
+
+    #[test]
+    fn wait_ignores_jpeg_noise_but_not_a_new_surface_or_unknown_frame() {
+        let mut original = Memory::default();
+        original.observe(&panel(34, 1), &[], 1);
+        let snapshot = original.current.as_ref().unwrap();
+        let mut frame = panel(34, 1);
+        let mut pixels = snapshot.pixels.as_ref().clone();
+        pixels[..3 * snapshot.full.width * 16].fill(251);
+        frame["jpeg"] = json!(encode(&pixels, snapshot.full));
+        assert_ne!(frame["jpeg"], panel(34, 1)["jpeg"]);
+        let mut candidate = original.clone();
+        candidate.observe(&frame, &[], 2);
+        assert!(candidate.same_screen(&original));
+        frame["token"] = json!("new-window");
+        candidate.observe(&frame, &[], 3);
+        assert!(!candidate.same_screen(&original));
+        frame["jpeg"] = json!("invalid");
+        candidate.observe(&frame, &[], 4);
+        assert!(!candidate.same_screen(&original));
+        let unknown = candidate.clone();
+        candidate.observe(&frame, &[], 5);
+        assert!(candidate.same_screen(&unknown));
+        frame["jpeg"] = json!("other-invalid");
+        candidate.observe(&frame, &[], 6);
+        assert!(!candidate.same_screen(&unknown));
+    }
+
     #[test]
     fn checkpoints_follow_reversals_not_apps() {
         let mut m = Memory::default();

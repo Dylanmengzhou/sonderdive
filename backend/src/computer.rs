@@ -148,10 +148,25 @@ struct Prepared {
 }
 enum Signal {
     Observed(Tag, Result<Box<Prepared>, String>),
+    Unchanged(Tag),
     Piece(Tag, Value),
     End(Tag, Reply),
     Returned(Tag, Reply),
     Summary(u64, Value),
+}
+
+// seq, capture time and pointer motion alone don't change the task. The
+// desktop inventory or the outcome of a quit may change without new pixels.
+fn same_desktop(a: &Value, b: &Value) -> bool {
+    [
+        "app",
+        "bundle",
+        "workspace",
+        "displays",
+        "quitTargetRunning",
+    ]
+    .iter()
+    .all(|key| a[key] == b[key])
 }
 // A workspace change ends the current batch. A successful input receipt only
 // authorizes checking the new foreground, not assuming the switch succeeded.
@@ -204,6 +219,7 @@ struct Job {
     version: u64,
     goal: String,
     partial: bool,
+    saw_summary: bool,
     task: Option<JoinHandle<()>>,
     frame: Option<Arc<Value>>,
     meta: Value,
@@ -248,6 +264,9 @@ struct Turn {
     #[cfg(target_os = "macos")]
     pending_focus: Option<Value>,
     memory: Memory,
+    // Last successful final plan, armed only for a wait or one settling
+    // check after input. Skipped samples never replace its visual baseline.
+    watch: Option<Arc<Value>>,
     had_frame: bool,
     initial: Option<Arc<Value>>,
     acted_on: Vec<String>,
@@ -284,6 +303,7 @@ impl Turn {
             #[cfg(target_os = "macos")]
             pending_focus: None,
             memory: Memory::default(),
+            watch: None,
             had_frame: false,
             initial: None,
             acted_on: vec![],
@@ -428,6 +448,7 @@ impl Computer {
         t.log(json!({"event":"stream_cancelled","turn":turn,"posted":j.posted,"reason":why}));
     }
     fn revoke(&self, t: &mut Turn, why: &str) {
+        t.watch = None;
         while let Some(i) = t.jobs.keys().next().copied() {
             self.dismiss(t, i, why);
         }
@@ -587,6 +608,7 @@ impl Computer {
             version: t.version,
             goal: t.goal.clone(),
             partial: !t.is_final,
+            saw_summary: false,
             task: None,
             frame: None,
             meta: Value::Null,
@@ -607,6 +629,7 @@ impl Computer {
             self.plan(t, &mut job, frame, Value::Null, true);
         } else {
             let mut memory = t.memory.clone();
+            let watch = t.watch.clone();
             let (inputs, tx, partial) = (t.inputs.clone(), self.tx.clone(), job.partial);
             // Enqueue before spawning so cancelComputer cannot overtake a
             // frame request that may restore the foreground application.
@@ -622,26 +645,35 @@ impl Computer {
                         "没有收到可用的桌面画面"
                     );
                     let item = tokio::task::spawn_blocking(move || {
+                        let baseline = watch
+                            .filter(|old| same_desktop(old, &frame))
+                            .map(|_| memory.clone());
                         let report = memory.observe(&frame, &inputs, tag.1);
+                        if !report.changed
+                            && baseline.as_ref().is_some_and(|old| memory.same_screen(old))
+                        {
+                            return None;
+                        }
                         let visual = if partial {
                             Value::Null
                         } else {
                             memory.evidence()
                         };
-                        Box::new(Prepared {
+                        Some(Box::new(Prepared {
                             memory,
                             report,
                             visual,
                             frame: Arc::new(frame),
-                        })
+                        }))
                     })
                     .await?;
                     Ok::<_, anyhow::Error>(item)
                 };
-                let _ = tx.send(Signal::Observed(
-                    tag,
-                    prepare.await.map_err(|e| e.to_string()),
-                ));
+                let _ = tx.send(match prepare.await {
+                    Ok(None) => Signal::Unchanged(tag),
+                    Ok(Some(p)) => Signal::Observed(tag, Ok(p)),
+                    Err(e) => Signal::Observed(tag, Err(e.to_string())),
+                });
             }));
         }
         t.jobs.insert(t.round, job);
@@ -650,6 +682,7 @@ impl Computer {
         let tag = j.tag;
         let planner = self.planners[j.lane].clone();
         j.plan_start_ms = t.elapsed();
+        j.saw_summary = !t.audiovisual.is_null();
         j.meta = merge(
             planner.profile.public(),
             json!({"turn":tag.1,"app":frame["app"],"seq":frame["seq"],"width":frame["width"],"height":frame["height"],"partial":j.partial,"overlap":shared}),
@@ -695,21 +728,26 @@ impl Computer {
             let _ = tx.send(Signal::End(tag, done.map_err(|e| e.to_string())));
         }));
     }
-    fn signal(&mut self, t: &mut Turn, s: Signal) {
+    fn signal(&mut self, t: &mut Turn, s: Signal) -> Option<ComputerReply> {
         let tag = match &s {
             Signal::Summary(id, v) => {
                 if *id == t.id {
                     t.audiovisual = v.clone();
+                    if t.watch.take().is_some() && t.inputs.is_empty() {
+                        t.wake = None;
+                        t.schedule(0);
+                    }
                 }
-                return;
+                return None;
             }
             Signal::End(tag, _)
             | Signal::Observed(tag, _)
+            | Signal::Unchanged(tag)
             | Signal::Piece(tag, _)
             | Signal::Returned(tag, _) => *tag,
         };
         if t.id != tag.0 {
-            return;
+            return None;
         }
         let Some(mut j) = t.jobs.remove(&tag.1) else {
             // A correction invalidates queued actions immediately. The in-flight
@@ -729,10 +767,40 @@ impl Computer {
                     }
                 }
             }
-            return;
+            return None;
         };
         match s {
+            Signal::Unchanged(_) => {
+                // The job has already been removed, so schedule() can wake
+                // this same goal. A late AV summary must reach the planner.
+                if t.watch.is_none() {
+                    t.schedule(0);
+                    return None;
+                }
+                let waiting = t.inputs.is_empty();
+                t.log(json!({"event":"screen_unchanged","turn":tag.1,
+                    "reason":if waiting {"wait"} else {"settle"}}));
+                if waiting {
+                    match t.recovery.unchanged_wait() {
+                        Ok(Some(reason)) => {
+                            t.watch = None;
+                            t.replan(tag.1, reason);
+                            t.schedule(0);
+                        }
+                        Err(reason) => return Some(ComputerReply::failed(reason)),
+                        Ok(None) => t.schedule(2 * RETRY),
+                    }
+                } else {
+                    // One extra local check for delayed UI feedback. Keep
+                    // the input receipt for the real observation, even if
+                    // the screen stays static (e.g. copying to clipboard).
+                    t.watch = None;
+                    t.schedule(RETRY);
+                }
+                return None;
+            }
             Signal::Observed(_, Ok(p)) => {
+                let new_evidence = t.watch.take().is_some();
                 let Prepared {
                     frame,
                     memory,
@@ -740,7 +808,7 @@ impl Computer {
                     visual,
                 } = *p;
                 t.memory = memory;
-                let recovery = t.recovery.observe(&frame, &t.inputs, &report);
+                let recovery = t.recovery.observe(&frame, &t.inputs, &report, new_evidence);
                 if t.had_frame {
                     let observed = json!({"observed":true,"changed":report.changed,"app":frame["app"],"returnedTo":report.feedback["returnedTo"],"pathCoverage":report.feedback["pathCoverage"]});
                     #[cfg(target_os = "macos")]
@@ -776,7 +844,10 @@ impl Computer {
                 t.inputs.clear();
                 self.plan(t, &mut j, frame, visual, false);
             }
-            Signal::Observed(_, Err(e)) => j.ended = Some(Err(e)),
+            Signal::Observed(_, Err(e)) => {
+                t.watch = None;
+                j.ended = Some(Err(e));
+            }
             Signal::Piece(_, piece) if piece.get("assessment").is_some() => {
                 j.assessment = piece["assessment"].clone();
                 let best = t.memory.assess(&j.assessment);
@@ -865,6 +936,7 @@ impl Computer {
         if behind && !t.is_final {
             t.schedule(PACE);
         }
+        None
     }
     fn dispatch(&mut self, t: &mut Turn, turn: u64) {
         let job = &t.jobs[&turn];
@@ -1017,6 +1089,10 @@ impl Computer {
     fn complete(&self, t: &mut Turn, mut j: Job) -> Option<ComputerReply> {
         let turn = j.tag.1;
         let mut error = j.error.take();
+        let can_watch = !j.partial
+            && j.version == t.version
+            && (j.saw_summary || t.audiovisual.is_null())
+            && matches!(&j.ended, Some(Ok(reply)) if reply["incomplete"] != true);
         match j.ended.take().unwrap() {
             Err(e) => {
                 error.get_or_insert(e);
@@ -1062,6 +1138,9 @@ impl Computer {
         }
         if j.posted > 0 {
             t.failures = 0;
+            if can_watch && j.switching.is_none() {
+                t.watch = j.frame.take();
+            }
             if !j.partial || j.version != t.version || !t.memory.needs_change() {
                 t.schedule(if j.switching.is_some() { 550 } else { SETTLE });
             }
@@ -1076,7 +1155,8 @@ impl Computer {
                 match t.recovery.passive(op == "wait", entry) {
                     Ok(Some(reason)) => t.replan(turn, reason),
                     Err(reason) => return Some(ComputerReply::failed(reason)),
-                    _ => {}
+                    Ok(None) if can_watch && op == "wait" => t.watch = j.frame.take(),
+                    Ok(None) => {}
                 }
             }
             if op == "recall" {
@@ -1157,10 +1237,8 @@ impl Computer {
             self.posting = None;
         }
         let mut t = self.current.take()?;
-        if let Some(s) = signal {
-            self.signal(&mut t, s);
-        }
-        if let Some(mut reply) = self.drive(&mut t) {
+        let reply = signal.and_then(|s| self.signal(&mut t, s));
+        if let Some(mut reply) = reply.or_else(|| self.drive(&mut t)) {
             let (kind, text) = (&reply.kind, &reply.text);
             self.revoke(&mut t, "finished");
             if !t.is_final {

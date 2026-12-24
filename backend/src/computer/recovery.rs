@@ -6,8 +6,12 @@ use std::{
     collections::{HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
 };
+use tokio::time::Instant;
 
 const RECENT: usize = 8;
+const QUIET_MS: u64 = 5_000;
+const RECHECK: u8 = 3;
+const STALLED: &str = "多次重新检查后仍在重复等待或回看相同记录，没有获得新信息。";
 const REPLAN: &str = "这组操作已经重复，画面没有变化或又回到了原处。请根据当前画面重新分析，保留已完成的工作，换一种方法。";
 const WAITING: &str =
     "多次等待或回看同一条记录都没有得到新信息。请重新检查画面，尝试其他方法，或说明具体障碍。";
@@ -27,7 +31,7 @@ pub(super) struct Recovery {
     blocked: Vec<Vec<Value>>,
     idle: u8,
     recalled: HashSet<usize>,
-    waiting: bool,
+    waiting_until: Option<Instant>,
     wait_frames: VecDeque<u64>,
 }
 
@@ -61,35 +65,43 @@ impl Recovery {
         frame: &Value,
         inputs: &[Value],
         report: &Observation,
+        new_evidence: bool,
     ) -> Option<&'static str> {
         let view = json!([frame["pid"], frame["displayID"], frame["token"]]);
         let from = self.view.replace(view.clone())?;
+        let waiting = self.waiting_until.take().is_some();
         if inputs.is_empty() {
-            // Only a real screen change breaks a run of passive waits. A new
-            // timestamp on the same screenshot is not new information.
             if report.progress {
                 self.blocked.clear();
                 self.recent.clear();
-                if self.waiting {
-                    // A blinking cursor or alternating spinner is not a
-                    // series of new results. Retain no extra screen images.
-                    let mut hash = DefaultHasher::new();
-                    frame["jpeg"].as_str().hash(&mut hash);
-                    let fingerprint = hash.finish();
-                    if !self.wait_frames.contains(&fingerprint) {
-                        self.idle = 0;
-                    }
-                    if self.wait_frames.len() == RECENT {
-                        self.wait_frames.pop_front();
-                    }
-                    self.wait_frames.push_back(fingerprint);
-                }
             }
-            self.waiting = false;
+            // A result outside the last gesture's bounds can end a wait
+            // without proving that a previously blocked input succeeded.
+            if waiting && (report.progress || new_evidence) {
+                let mut hash = DefaultHasher::new();
+                for key in [
+                    "jpeg",
+                    "pid",
+                    "token",
+                    "displayID",
+                    "displays",
+                    "workspace",
+                    "quitTargetRunning",
+                ] {
+                    frame[key].hash(&mut hash);
+                }
+                let fingerprint = hash.finish();
+                if !self.wait_frames.contains(&fingerprint) {
+                    self.idle = 0;
+                }
+                if self.wait_frames.len() == RECENT {
+                    self.wait_frames.pop_front();
+                }
+                self.wait_frames.push_back(fingerprint);
+            }
             return None;
         }
         self.idle = 0;
-        self.waiting = false;
         self.wait_frames.clear();
         self.recalled.clear();
         self.blocked.clear();
@@ -134,17 +146,33 @@ impl Recovery {
         wait: bool,
         index: Option<usize>,
     ) -> Result<Option<&'static str>, &'static str> {
-        self.waiting = wait;
+        self.waiting_until = wait.then(|| super::after(QUIET_MS));
         self.idle = if index.is_some_and(|i| self.recalled.insert(i)) {
             1
         } else {
             self.idle.saturating_add(1)
         };
         match self.idle {
-            3 => Ok(Some(WAITING)),
-            6.. => Err("多次重新检查后仍在重复等待或回看相同记录，没有获得新信息。"),
+            RECHECK => Ok(Some(WAITING)),
+            6.. => Err(STALLED),
             _ => Ok(None),
         }
+    }
+
+    // Polling speed must not spend the model's passive decision budget.
+    // Allow one explicit strategy change on a persistently static screen.
+    pub(super) fn unchanged_wait(&mut self) -> Result<Option<&'static str>, &'static str> {
+        if self
+            .waiting_until
+            .is_some_and(|until| Instant::now() < until)
+        {
+            return Ok(None);
+        }
+        if self.idle >= RECHECK {
+            return Err(STALLED);
+        }
+        self.idle = RECHECK;
+        Ok(Some(WAITING))
     }
 
     pub(super) fn wait_ms(&self) -> u64 {

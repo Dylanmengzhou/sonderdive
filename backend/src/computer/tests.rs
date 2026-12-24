@@ -146,6 +146,18 @@ impl Rig {
         assert!(step.is_err(), "a pending planner was interrupted: {step:?}");
         assert!(self.c.active());
     }
+    async fn elapse_quiet_window(&mut self) {
+        self.until(|c| {
+            c.current
+                .as_ref()
+                .is_some_and(|t| t.watch.is_some() && t.wake.is_some())
+        })
+        .await;
+        // Advance the local wait, never the blocking image worker.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(6)).await;
+        tokio::time::resume();
+    }
     fn emit(&self, s: Signal) {
         self.c.tx.send(s).unwrap();
     }
@@ -932,6 +944,11 @@ async fn repeated_static_input_gets_replanning_opportunities_without_more_input(
 
 #[tokio::test]
 async fn a_different_batch_with_the_same_prefix_can_make_progress_after_recovery() {
+    // The screen stays put through the first two key presses, including
+    // any local settling checks. Only the new batch changes the fixture.
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let inputs = Arc::new(AtomicU64::new(0));
+    let screen = inputs.clone();
     let mut r = rig_with_frames(
         |n, _| match n {
             0 | 1 | 3 => vec![key()],
@@ -943,8 +960,11 @@ async fn a_different_batch_with_the_same_prefix_can_make_progress_after_recovery
             ],
             _ => vec![done()],
         },
-        ack,
-        |seq| frame(seq.saturating_sub(2).max(1)),
+        move |request| {
+            inputs.fetch_add(1, Ordering::Relaxed);
+            ack(request)
+        },
+        move |_| frame(screen.load(Ordering::Relaxed).saturating_sub(2) + 1),
     );
     r.confirm("继续处理");
     assert_eq!(r.finish().await, "已核对结果");
@@ -990,6 +1010,7 @@ async fn repeated_switches_between_two_apps_are_a_cycle_after_two_round_trips() 
 #[tokio::test]
 async fn unchanged_wait_and_same_recall_are_bounded_but_allow_replanning() {
     for op in [json!({"op":"wait"}), json!({"op":"recall","index":0})] {
+        let waiting = op["op"] == "wait";
         let mut r = rig_with_frames(
             move |n, _| {
                 if n < 7 {
@@ -999,19 +1020,180 @@ async fn unchanged_wait_and_same_recall_are_bounded_but_allow_replanning() {
                 }
             },
             ack,
-            |_| frame(1),
+            |seq| {
+                merge(
+                    frame(1),
+                    json!({"seq":seq,"at":seq*15,"cursor":{"x":seq,"y":9}}),
+                )
+            },
         );
         r.c.dialog
             .lines
             .push(json!({"role":"user","text":"之前的要求"}));
         r.confirm("继续处理");
+        if waiting {
+            r.elapse_quiet_window().await;
+            r.until(|c| c.current.as_ref().is_some_and(|t| t.round >= 3))
+                .await;
+            r.elapse_quiet_window().await;
+        }
         let result = r.response().await;
         assert_eq!(result.kind, "failed");
         assert!(r.actions().is_empty());
         let plans = r.plans();
-        assert_eq!(plans.len(), 6);
-        assert!(has_recovery(&plans[3]));
+        let events = r.events().await;
+        let count = |name: &str| events.iter().filter(|e| e["event"] == name).count();
+        assert_eq!(count("model_input"), plans.len());
+        assert_eq!(count("stream_end"), plans.len());
+        assert_eq!(count("screen_unchanged"), if waiting { 2 } else { 0 });
+        assert_eq!(plans.len(), if waiting { 2 } else { 6 });
+        assert!(has_recovery(&plans[if waiting { 1 } else { 3 }]));
+        assert_eq!(count("strategy_change"), 1);
     }
+}
+
+#[tokio::test]
+async fn local_wait_uses_the_last_sent_frame_and_wakes_on_change() {
+    let mut r = rig_with_frames(
+        |n, _| {
+            if n == 0 {
+                vec![json!({"op":"wait"})]
+            } else {
+                vec![done()]
+            }
+        },
+        ack,
+        |seq| frame(if seq < 7 { 1 } else { 2 }),
+    );
+    r.confirm("等页面刷新");
+    assert_eq!(r.finish().await, "已核对结果");
+    let plans = r.plans();
+    assert_eq!(plans.len(), 2);
+    assert_eq!(plans[1]["image"], frame(2)["jpeg"]);
+    assert!(!has_recovery(&plans[1]));
+    assert!(r.actions().is_empty());
+    let events = r.events().await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["event"] == "screen_unchanged" && e["reason"] == "wait")
+            .count(),
+        5
+    );
+}
+
+#[tokio::test]
+async fn delayed_ui_gets_one_local_retry_without_replaying_the_action() {
+    let mut r = rig_with_frames(
+        |n, _| if n == 0 { vec![key()] } else { vec![done()] },
+        ack,
+        |seq| frame(if seq < 3 { 1 } else { 2 }),
+    );
+    r.confirm("回车查看结果");
+    assert_eq!(r.finish().await, "已核对结果");
+    assert_eq!(r.actions(), vec![key()]);
+    let plans = r.plans();
+    assert_eq!(plans.len(), 2);
+    assert_eq!(plans[1]["image"], frame(2)["jpeg"]);
+    let history = plans[1]["history"].as_array().unwrap();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[0]["dispatched"], true);
+    assert_eq!(history[1]["changed"], true);
+    let events = r.events().await;
+    assert!(
+        events
+            .iter()
+            .any(|e| e["event"] == "screen_unchanged" && e["reason"] == "settle")
+    );
+}
+
+#[tokio::test]
+async fn desktop_context_can_change_without_any_pixel_change() {
+    for update in [
+        json!({"workspace":[{"pid":42}]}),
+        json!({"displays":[{"id":2}]}),
+        json!({"quitTargetRunning":false}),
+        json!({"pid":43,"token":"next-window"}),
+    ] {
+        let mut r = rig_with_frames(
+            |n, _| {
+                if n == 0 {
+                    vec![json!({"op":"wait"})]
+                } else {
+                    vec![done()]
+                }
+            },
+            ack,
+            move |seq| {
+                if seq == 1 {
+                    frame(1)
+                } else {
+                    merge(frame(1), update.clone())
+                }
+            },
+        );
+        r.confirm("检查窗口");
+        assert_eq!(r.finish().await, "已核对结果");
+        assert_eq!(r.plans().len(), 2);
+        assert!(
+            !r.events()
+                .await
+                .iter()
+                .any(|e| e["event"] == "screen_unchanged")
+        );
+    }
+}
+
+#[tokio::test]
+async fn fresh_summary_and_new_instructions_bypass_static_waits() {
+    let mut r = rig_with_frames(|_, _| vec![done()], ack, |_| frame(1));
+    r.confirm("继续");
+    let tag = r.hold(1).await;
+    r.emit(Signal::Summary(1, json!({"summary":"新的语音信息"})));
+    r.emit(Signal::Piece(tag, json!({"op":"wait"})));
+    r.close_stream(tag);
+    assert_eq!(r.finish().await, "已核对结果");
+    assert_eq!(r.plans()[0]["audiovisual"]["summary"], "新的语音信息");
+    r.c.begin(2);
+    r.confirm("继续");
+    assert_eq!(r.finish().await, "已核对结果");
+    assert_eq!(r.plans().len(), 2);
+    assert!(
+        !r.events()
+            .await
+            .iter()
+            .any(|e| e["event"] == "screen_unchanged")
+    );
+}
+
+#[tokio::test]
+async fn takeover_during_local_wait_cancels_the_poll() {
+    let mut r = rig_with_frames(
+        |n, _| {
+            if n == 0 {
+                vec![json!({"op":"wait"})]
+            } else {
+                vec![done()]
+            }
+        },
+        ack,
+        |_| frame(1),
+    );
+    r.confirm("等待");
+    r.until(|c| {
+        c.current
+            .as_ref()
+            .is_some_and(|t| t.round == 2 && t.wake.is_some())
+    })
+    .await;
+    r.c.cancel("manual");
+    assert!(r.c.deadline().is_none());
+    assert_eq!(r.plans().len(), 1);
+    r.c.begin(2);
+    r.confirm("看一下");
+    assert_eq!(r.finish().await, "已核对结果");
+    assert_eq!(r.plans()[1]["goal"], "看一下");
+    assert!(r.actions().is_empty());
 }
 
 #[tokio::test]
@@ -1204,12 +1386,13 @@ async fn text_and_voice_share_one_dialogue_and_planner() {
 async fn recovery_discards_a_truncated_alternative_before_posting() {
     let mut r = rig_with_frames(|_, _| vec![done()], ack, |_| frame(1));
     r.confirm("尝试修改");
-    for i in 1..=2 {
+    // Static post-input observations 2 and 4 stay local.
+    for i in [1, 3] {
         let tag = r.hold(i).await;
         r.emit(Signal::Piece(tag, key()));
         r.close_stream(tag);
     }
-    let tag = r.hold(3).await;
+    let tag = r.hold(5).await;
     r.emit(Signal::Piece(tag, drag()));
     r.emit(Signal::End(
         tag,
